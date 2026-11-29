@@ -192,6 +192,26 @@ impl Drop for Upstream {
     }
 }
 
+/// Anthropic compresses a reply whenever the client accepts gzip, as Claude Code does.
+fn like_anthropic(
+    gzip: bool,
+    content_type: &'static str,
+    body: String,
+) -> axum::response::Response {
+    if !gzip {
+        return ([("content-type", content_type)], body).into_response();
+    }
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(body.as_bytes()).unwrap();
+    let compressed = encoder.finish().unwrap();
+    (
+        [("content-type", content_type), ("content-encoding", "gzip")],
+        compressed,
+    )
+        .into_response()
+}
+
 /// Anthropic stand-in: any bearer starting with `Bearer dead` is out of quota, and
 /// `Bearer basic` has no `claude-mythos-*` models.
 async fn anthropic_upstream() -> Upstream {
@@ -207,6 +227,10 @@ async fn anthropic_upstream() -> Upstream {
         let opened = opened.clone();
         async move {
             let auth = req.headers()["authorization"].to_str().unwrap().to_string();
+            let gzip = req
+                .headers()
+                .get("accept-encoding")
+                .is_some_and(|value| value.to_str().unwrap().contains("gzip"));
             log.lock()
                 .unwrap()
                 .push((auth.clone(), req.headers().contains_key(POOL) || req.headers().contains_key(POLICY)));
@@ -217,13 +241,14 @@ async fn anthropic_upstream() -> Upstream {
                 return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"type":"error","error":{"type":"api_error","message":"flaky"}}))).into_response();
             }
             if auth.starts_with("Bearer refuse") {
-                return axum::Json(json!({"type": "message", "servedBy": auth, "model": model, "stop_reason": "refusal"})).into_response();
+                let reply = json!({"type": "message", "servedBy": auth, "model": model, "stop_reason": "refusal"});
+                return like_anthropic(gzip, "application/json", reply.to_string());
             }
             if auth.starts_with("Bearer tool-error") {
                 return axum::Json(json!({"type": "message", "servedBy": auth, "stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "t", "name": "report", "input": {"type": "error"}}]})).into_response();
             }
             if let Some(name) = auth.strip_prefix("Bearer sse-") {
-                return ([("content-type", "text/event-stream")], sse_reply(name)).into_response();
+                return like_anthropic(gzip, "text/event-stream", sse_reply(name).to_string());
             }
             if auth.starts_with("Bearer slow") {
                 let parts = futures_util::stream::unfold(0, move |step| {
@@ -1923,6 +1948,7 @@ async fn refusal_turn(
         .method("POST")
         .uri("/v1/messages")
         .header("content-type", "application/json")
+        .header("accept-encoding", "gzip, deflate, br, zstd")
         .header(POOL, pool(&[("a1", token), ("a2", "live-a2")]));
     if let Some(policy) = policy {
         request = request.header(POLICY, policy);
@@ -1937,10 +1963,22 @@ async fn refusal_turn(
         .get("x-claude-codex-served-by")
         .map(|value| value.to_str().unwrap().to_string())
         .unwrap_or_default();
+    let gzipped = response
+        .headers()
+        .get("content-encoding")
+        .is_some_and(|value| value == "gzip");
     let body = axum::body::to_bytes(response.into_body(), 100_000)
         .await
         .unwrap();
-    (status, served, body.to_vec())
+    if !gzipped {
+        return (status, served, body.to_vec());
+    }
+    use std::io::Read;
+    let mut plain = Vec::new();
+    flate2::read::GzDecoder::new(&body[..])
+        .read_to_end(&mut plain)
+        .unwrap();
+    (status, served, plain)
 }
 
 fn refusal_gateway(
