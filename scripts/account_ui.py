@@ -504,18 +504,25 @@ class Dashboard:
         db = self.database(self.config())
         if db is None:
             return {"rows": []}
+        present = {row[1] for row in db.execute("PRAGMA table_info(flows)")}
+        recorded = {"stop_reason", "refusal_category"} <= present
+        selected = COLUMNS + (", stop_reason, refusal_category" if recorded
+                              else ", NULL AS stop_reason, NULL AS refusal_category")
         where, values = ["1=1"], []
         if query.get("inference"):
             where.append("model IS NOT NULL")
         for text in query.get("q", "").split():
-            where.append("(client_host || ' ' || coalesce(client_user,'') || ' ' || coalesce(cwd,'') || ' ' || "
-                         "coalesce(launch_cwd,'') || ' ' || coalesce(account,'') || ' ' || coalesce(served_by,'') || ' ' || "
-                         "coalesce(model,'') || ' ' || url || ' ' || coalesce(status,'')) LIKE ?")
+            searchable = ("client_host || ' ' || coalesce(client_user,'') || ' ' || coalesce(cwd,'') || ' ' || "
+                          "coalesce(launch_cwd,'') || ' ' || coalesce(account,'') || ' ' || coalesce(served_by,'') || ' ' || "
+                          "coalesce(model,'') || ' ' || url || ' ' || coalesce(status,'')")
+            if recorded:
+                searchable += " || ' ' || coalesce(stop_reason,'') || ' ' || coalesce(refusal_category,'')"
+            where.append(f"({searchable}) LIKE ?")
             values.append(f"%{text}%")
         limit = min(int(query.get("limit", 200)), 1000)
-        rows = db.execute(f"SELECT {COLUMNS} FROM flows WHERE {' AND '.join(where)} ORDER BY started DESC LIMIT ?",
+        rows = db.execute(f"SELECT {selected} FROM flows WHERE {' AND '.join(where)} ORDER BY started DESC LIMIT ?",
                           [*values, limit]).fetchall()
-        names = COLUMNS.split(", ")
+        names = [*COLUMNS.split(", "), "stop_reason", "refusal_category"]
         return {"rows": [dict(zip(names, row), alias=alias_of(row[7])) for row in rows]}
 
     def sessions(self):
@@ -524,9 +531,14 @@ class Dashboard:
         cfg = self.config()
         forced = cfg.get("session_models", {})
         db = self.database(cfg)
+        present = {row[1] for row in db.execute("PRAGMA table_info(flows)")} if db else set()
+        recorded = {"stop_reason", "refusal_category"} <= present
+        latest = "stop_reason, refusal_category" if recorded else "NULL, NULL"
+        refusals = ("CASE WHEN count(stop_reason) = count(*) THEN sum(stop_reason = 'refusal') END"
+                    if recorded else "NULL")
         # SQLite fills the bare columns from the row holding max(started): the latest request.
         query = ("SELECT session_id, max(started), count(*), coalesce(client_host, client_ip), client_user, "
-                 "coalesce(cwd, launch_cwd), model, served_by, status FROM flows "
+                 f"coalesce(cwd, launch_cwd), model, served_by, status, {latest}, {refusals} FROM flows "
                  "WHERE session_id IS NOT NULL AND model IS NOT NULL AND {} GROUP BY session_id ORDER BY max(started) DESC")
         rows = db.execute(query.format("started > ?") + " LIMIT ?",
                           (time.time() - RECENT_SESSION_DAYS * 86400, RECENT_SESSION_LIMIT)).fetchall() if db else []
@@ -534,7 +546,8 @@ class Dashboard:
         extra = [sid for sid in forced if sid not in {row[0] for row in rows}]
         if db and extra:
             rows += db.execute(query.format(f"session_id IN ({','.join('?' * len(extra))})"), extra).fetchall()
-        names = ["session_id", "last_seen", "requests", "host", "user", "cwd", "requested_model", "served_by", "status"]
+        names = ["session_id", "last_seen", "requests", "host", "user", "cwd", "requested_model", "served_by", "status",
+                 "stop_reason", "refusal_category", "refusal_count"]
         sessions = [dict(zip(names, row), forced_model=forced.get(row[0])) for row in rows]
         seen = {row[0] for row in rows}
         sessions += [{"session_id": sid, "forced_model": model, "last_seen": None} for sid, model in forced.items()
@@ -676,6 +689,8 @@ class Dashboard:
                     value = json.dumps(self.restored(db, json.loads(value)), ensure_ascii=False, indent=1)
                 value = value[:400_000]
             out[key] = value
+        out.setdefault("stop_reason", None)
+        out.setdefault("refusal_category", None)
         return out
 
     def update(self, change):
