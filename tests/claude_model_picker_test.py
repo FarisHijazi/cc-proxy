@@ -14,6 +14,7 @@ SERVED = [
     "glm-5.4 (zai)",
     "kimi-k3 (kimi)",
     "agy:gemini-4-high (agy)",
+    "composer-2.5 (cursor)",
     "cursor-cli:grok-high (cursor-cli)",
 ]
 
@@ -79,13 +80,14 @@ def test_writes_every_non_claude_model_through_the_symlink_keeping_other_setting
     assert link.is_symlink()
     saved = json.loads(real.read_text())
     assert saved["theme"] == "dark" and saved["modelPicker"]["replaceBuiltInOptions"] is False
-    assert models(real) == ["mine", "glm-5.4", "kimi-k3", "agy:gemini-4-high", "cursor-cli:grok-high"]
+    assert models(real) == [
+        "mine", "glm-5.4", "kimi-k3", "agy:gemini-4-high", "composer-2.5", "cursor-cli:grok-high"]
     assert saved["modelPicker"]["options"][1] == {
         "model": "glm-5.4", "label": "glm-5.4 (zai)", "description": "zai via cc-proxy"}
     assert len(list(real.parent.glob("settings.json.bak-model-picker-*"))) == 1
 
 
-def test_generates_exact_model_agents_for_claude_and_other_backends_but_not_cursor_cli(tmp_path, run):
+def test_generates_exact_model_agents_only_for_handback_capable_backends(tmp_path, run):
     link, real = settings_file(tmp_path, {})
     run(link)
 
@@ -93,7 +95,6 @@ def test_generates_exact_model_agents_for_claude_and_other_backends_but_not_curs
         "claude-mythos-5-2": "claude-mythos-5-2",
         "glm-5-4": "glm-5.4",
         "kimi-k3": "kimi-k3",
-        "agy-gemini-4-high": "agy:gemini-4-high",
     }
     assert {path.stem for path in agent_files(real).glob("*.md")} == set(expected)
     for name, model in expected.items():
@@ -104,7 +105,6 @@ def test_generates_exact_model_agents_for_claude_and_other_backends_but_not_curs
             "model": model,
         }
         assert "Complete the assigned task independently" in path.read_text()
-    assert not list(agent_files(real).glob("*cursor-cli*"))
 
 
 def test_second_run_changes_nothing_and_makes_no_backup(tmp_path, run):
@@ -147,7 +147,7 @@ def test_sanitized_name_collision_refuses_all_writes(tmp_path, run):
     link, real = settings_file(tmp_path, {"theme": "dark"})
     before = real.read_text()
     with pytest.raises(ValueError, match="collision.*foo-bar"):
-        run(link, models=["foo.bar (kimi)", "foo-bar (agy)"])
+        run(link, models=["foo.bar (kimi)", "foo-bar (gemini)"])
     assert real.read_text() == before
     assert not agent_files(real).exists()
     assert not list(real.parent.glob("settings.json.bak-*"))

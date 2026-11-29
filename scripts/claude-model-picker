@@ -7,8 +7,8 @@
 The menu is `modelPicker.options` in $CLAUDE_CONFIG_DIR/settings.json (default ~/.claude).
 The proxy is reached the way claude-accounts reaches it: the accounts file's `via` and `via_ca`.
 Rows this script wrote before and rows for ids the proxy serves are replaced; every other row
-and settings key is kept. Every served model except cursor-cli also gets a generated agent beside
-the resolved settings file. A failed fetch leaves settings and agents untouched and exits 1.
+and settings key is kept. Every served model on a handback-capable backend also gets a generated
+agent beside the resolved settings file. A failed fetch leaves settings and agents untouched and exits 1.
 """
 
 import argparse
@@ -23,6 +23,7 @@ from pathlib import Path
 
 router = __import__("runpy").run_path(str(Path(__file__).resolve().with_name("claude-account-router")))
 MARK = " via cc-proxy"
+NO_SUBAGENT_HANDBACK = {"agy", "cursor", "cursor-cli"}
 
 
 def synced(settings, rows):
@@ -70,7 +71,7 @@ def sync_agents(settings_file, served, dry_run):
     desired = {}
     for item in served:
         model, separator, backend = item.rpartition(" (")
-        if not separator or backend.removesuffix(")") == "cursor-cli":
+        if not separator or backend.removesuffix(")") in NO_SUBAGENT_HANDBACK:
             continue
         name = re.sub(r"[^a-z0-9]+", "-", model.lower()).strip("-")
         if not name:
