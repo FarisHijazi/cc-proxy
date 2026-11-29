@@ -62,8 +62,9 @@ SERVED_BY_HEADER = "x-claude-codex-served-by"
 UNUSABLE_RETRY_S = 300
 # How the first account of a session is chosen (accounts file "balance.strategy"):
 # session = the placeholder's own alias, prefer = "balance.prefer" for everyone,
-# round-robin / least-sessions = spread new sessions, then stick to that account.
-STRATEGIES = {"session", "prefer", "round-robin", "least-sessions"}
+# round-robin / least-sessions = spread new sessions, then stick to that account,
+# fastest = the best recent "balance.metric" (tokens/s or TTFT) for the requested model, then stick.
+STRATEGIES = {"session", "prefer", "round-robin", "least-sessions", "fastest"}
 SESSION_HEADER = "x-claude-code-session-id"
 # The accounts file's "session_models" (session id -> model id, set in the dashboard) for the
 # router, which applies it before choosing a provider. Only this addon sets it; the router strips it.
@@ -84,6 +85,11 @@ GrantsUnavailable, PostgresGrants, read_key, write_private_json = (
 CodexKeeper, CODEX_NAME = _grants["CodexKeeper"], _grants["CODEX_NAME"]
 _spend = runpy.run_path(str(Path(__file__).with_name("account_key_spend.py")))
 month_spend, month_start = _spend["month_spend"], _spend["month_start"]
+_insights = runpy.run_path(str(Path(__file__).with_name("account_insights.py")), run_name="account_insights")
+speeds, speed_options, base_model = _insights["speeds"], _insights["speed_options"], _insights["base_model"]
+# "fastest" re-reads the speeds this often (a window can be a day of rows); older than SPEED_STALE_S is unknown.
+SPEED_EVERY_S = 60
+SPEED_STALE_S = 300
 # A budgeted alias's month-to-date spend is re-read this often, off the event loop; older than
 # SPEND_STALE_S (or never read) is unknown, never zero; a reading at or over the budget stays valid until the month
 # ends, because spend only grows inside a month.
@@ -220,6 +226,14 @@ def renew_in_background(slot, stale):
         logging.warning(f"renewing cswap slot {slot} failed: {type(error).__name__}")
 
 
+def requested_model(flow):
+    try:
+        body = json.loads(flow.request.content or b"{}")
+        return body.get("model") if isinstance(body, dict) else None
+    except (ValueError, UnicodeDecodeError):
+        return None
+
+
 def key_hash(key):
     return hashlib.sha256(key.encode()).hexdigest()
 
@@ -255,7 +269,7 @@ class PostgresAffinity:
     def __init__(self, dsn, namespace):
         self.dsn, self.namespace = dsn, namespace
 
-    def choose(self, inject, alias, session, pinned):
+    def choose(self, inject, alias, session, pinned, model=None):
         try:
             import psycopg
             from psycopg.types.json import Jsonb
@@ -276,7 +290,7 @@ class PostgresAffinity:
                 now, = conn.execute("SELECT extract(epoch FROM clock_timestamp())::float8").fetchone()
                 inject.sticky = {s: e for s, e in state["sessions"].items() if e[1] > now - STICKY_IDLE_S}
                 inject.turn = state["turn"]
-                chosen = inject._start(alias, session, pinned, now)
+                chosen = inject._start(alias, session, pinned, now, model)
                 conn.execute(
                     "UPDATE ccp_affinity SET state = %s WHERE namespace = %s",
                     (Jsonb({"sessions": inject.sticky, "turn": inject.turn}), self.namespace),
@@ -354,6 +368,9 @@ class AccountInject:
         self.fetching = {}
         self.epoch = {}
         self.strategy, self.prefer = "session", None
+        self.metric, self.window_minutes = "tps", 60
+        # account -> {"all": stat, "models": {model: stat}} (account_insights.speeds), and when it was read.
+        self.speeds, self.speeds_at, self.speed_thread = {}, 0, None
         self.sticky, self.turn = {}, -1
         self.chrome = None
         self.upstream = None
@@ -464,9 +481,6 @@ class AccountInject:
         self.api_keys = {k["sha256"]: k["name"] for k in data.get("api_keys", [])}
         self.keys, self.preferred = key_accounts(data.get("api_key_accounts", {}), accounts)
         self.budgets = max_budgets(data.get("max_budget_usd", {}))
-        if self.budgets and self.spend_thread is None:
-            self.spend_thread = threading.Thread(target=self.track_spend, daemon=True, name="spend")
-            self.spend_thread.start()
         self.main = data.get("main")
         if not set(self.renamed.values()) <= set(self.accounts):
             raise ValueError("renamed must point at configured aliases")
@@ -475,6 +489,13 @@ class AccountInject:
         self.prefer = balance.get("prefer")
         if self.strategy not in STRATEGIES or self.strategy == "prefer" and self.prefer not in self.accounts:
             raise ValueError(f"invalid balance {balance!r}")
+        self.metric, self.window_minutes = speed_options(balance)
+        if self.budgets and self.spend_thread is None:
+            self.spend_thread = threading.Thread(target=self.track_spend, daemon=True, name="spend")
+            self.spend_thread.start()
+        if self.strategy == "fastest" and self.speed_thread is None:
+            self.speed_thread = threading.Thread(target=self.track_speeds, daemon=True, name="speeds")
+            self.speed_thread.start()
         self.chrome_profiles_file = Path(
             data.get("chrome_profiles_file", self.chrome_profiles_file)
         ).expanduser()
@@ -497,6 +518,22 @@ class AccountInject:
             except Exception as error:  # noqa: BLE001 - the spend goes stale, so it reads as unknown
                 logging.warning(f"reading spend failed: {type(error).__name__}")
             time.sleep(SPEND_EVERY_S)
+
+    def track_speeds(self):
+        """Keep the speeds "fastest" ranks by fresh, off the event loop. Its own thread because a month-spend read
+        can take minutes on a large database without the account index; this one reads only the window through
+        the `flows_started` index. Unread or stale speeds are unknown, so "fastest" keeps file order."""
+        while True:
+            if self.strategy == "fastest" and self.traffic_db:
+                try:
+                    db = sqlite3.connect(f"file:{Path(self.traffic_db).expanduser()}?mode=ro", uri=True, timeout=30)
+                    try:
+                        self.speeds, self.speeds_at = speeds(db, self.window_minutes), time.time()
+                    finally:
+                        db.close()
+                except Exception as error:  # noqa: BLE001 - the speeds go stale, so "fastest" keeps file order
+                    logging.warning(f"reading speeds failed: {type(error).__name__}")
+            time.sleep(SPEED_EVERY_S)
 
     def budget_left(self, alias):
         """USD left of the alias's "max_budget_usd" this month (at most 0 once reached), or None without
@@ -598,14 +635,17 @@ class AccountInject:
     def name(self, alias):
         return self.renamed.get(alias, alias)
 
-    def start(self, alias, session, pinned=False):
+    def start(self, alias, session, pinned=False, model=None):
         """The ONLY first-account selector, optionally serialized across proxy workers."""
         if self.affinity is not None:
-            return self.affinity.choose(self, alias, session, pinned)
-        return self._start(alias, session, pinned)
+            # Parse the body before the shared row lock, never inside it.
+            known = model() if model and self.strategy == "fastest" else None
+            return self.affinity.choose(self, alias, session, pinned, lambda: known)
+        return self._start(alias, session, pinned, model=model)
 
-    def _start(self, alias, session, pinned=False, now=None):
-        """Sessions keep their account because prompt caches are per account."""
+    def _start(self, alias, session, pinned=False, now=None, model=None):
+        """Sessions keep their account because prompt caches are per account.
+        `model()` returns the requested model id; only "fastest" calls it, and only when it picks."""
         if pinned:
             return alias
         if self.strategy == "prefer":
@@ -615,12 +655,15 @@ class AccountInject:
         now = time.time() if now is None else now
         self.sticky = {s: e for s, e in self.sticky.items() if e[1] > now - STICKY_IDLE_S}
         entry = self.sticky.get(session)
-        if entry is None or entry[0] not in self.accounts or self.standing(entry[0]) == "over":
+        if entry is None or entry[0] not in self.accounts or entry[0] in self.disabled \
+                or self.standing(entry[0]) == "over":
             names = [n for n in self.accounts if n not in self.disabled] or list(self.accounts)
             names = [n for n in names if self.standing(n) != "over"] or names
             if self.strategy == "round-robin":
                 self.turn = (self.turn + 1) % len(names)
                 chosen = names[self.turn]
+            elif self.strategy == "fastest":
+                chosen = self.fastest(names, model() if model else None, now)
             else:  # least-sessions; ties keep accounts-file order
                 load = {name: 0 for name in names}
                 for name, _ in self.sticky.values():
@@ -630,11 +673,27 @@ class AccountInject:
         self.sticky[session] = (entry[0], now)
         return entry[0]
 
-    def pool(self, alias, session=None, pinned=False):
+    def fastest(self, names, model, now):
+        """The account with the best recent speed for `model` (else across all its models); hot and unusable
+        accounts after the rest, unmeasured ones after measured ones, file order on ties."""
+        fresh = self.speeds if now - self.speeds_at <= SPEED_STALE_S else {}
+
+        def speed(name):
+            entry = fresh.get(name) or {}
+            value = (entry.get("models", {}).get(base_model(model)) or {}).get(self.metric)
+            return value if value is not None else (entry.get("all") or {}).get(self.metric)
+
+        def rank(name):
+            value = speed(name)
+            return (self.hot(name), self.unusable.get(name, 0) > now, value is None,
+                    0 if value is None else -value if self.metric == "tps" else value)
+        return min(names, key=rank)
+
+    def pool(self, alias, session=None, pinned=False, model=None):
         """Every usable login, the session's starting account first, then file order.
         A pinned placeholder (`+pin`) starts on its own alias, ignoring the balance.
         A preferred Console key goes before them all (except when pinned), other keys after."""
-        alias = self.start(alias, session, pinned)
+        alias = self.start(alias, session, pinned, model)
         names = [alias, *(a for a in self.accounts if a != alias and a not in self.disabled)]
         # An account at its own "failover_at" ceiling or "max_budget_usd" is not offered at all, pinned or preferred alike.
         # One whose standing is unknown goes after those known to be under it, and accounts at the
@@ -917,7 +976,21 @@ class AccountInject:
             {"content-type": "application/json"},
         )
 
+    def awaits_body(self, flow):
+        """Whether "fastest" must see the request body (the model) before choosing; request() then resumes."""
+        if self.strategy == "fastest" and flow.request.method == "POST" and flow.request.raw_content is None \
+                and flow.request.path.split("?")[0] in MODEL_PATHS:
+            flow.metadata["account_awaits_body"] = True
+        return flow.metadata.get("account_awaits_body", False)
+
+    def request(self, flow):
+        if flow.metadata.pop("account_awaits_body", False):
+            return self.requestheaders(flow)  # a coroutine when shared affinity is on; mitmproxy awaits it
+        return None
+
     async def shared_requestheaders(self, flow):
+        if self.awaits_body(flow):
+            return
         headers = flow.request.headers
         supplied = headers.get("authorization", "")
         key = headers.get("x-api-key", "") or supplied.removeprefix("Bearer ")
@@ -941,7 +1014,8 @@ class AccountInject:
         await asyncio.wrap_future(future)
 
     def requestheaders(self, flow):
-        self.requestheaders_local(flow)
+        if not self.awaits_body(flow):
+            self.requestheaders_local(flow)
 
     def requestheaders_local(self, flow):
         # Only this addon may name the pool; a client-supplied one never survives.
@@ -985,7 +1059,9 @@ class AccountInject:
                     raise ValueError(f"unknown account alias {alias!r}")
                 flow.metadata["account_private"] = private
                 pinned = "pin" in placeholder.split("+")[1:]
-                pool = self.pool(alias, flow.request.headers.get(SESSION_HEADER), pinned)
+                forced = flow.request.headers.get(SESSION_MODEL_HEADER)
+                pool = self.pool(alias, flow.request.headers.get(SESSION_HEADER), pinned,
+                                 lambda: forced or requested_model(flow))
                 # A Console key never rides on the request itself: the router sends it per attempt.
                 login = next((m["authorization"] for m in pool if "authorization" in m), None)
                 if login:

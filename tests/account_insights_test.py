@@ -207,3 +207,48 @@ def test_future_started_rows_do_not_inflate_any_metrics(db):
     result = insights(db, 1, NOW)
     assert result["total"]["requests"] == 0
     assert result["health"]["models"] == []
+
+
+speeds_module = runpy.run_path(str(scripts / "account_insights.py"))
+speeds, speed_options = speeds_module["speeds"], speeds_module["speed_options"]
+
+
+def test_speeds_per_account_and_model_over_the_window(db):
+    flow(db, "1", 60)  # 500 tokens over 10 s after a 1 s TTFT
+    flow(db, "2", 120, ttft=3.0, duration=5.0, tokens=(1, 0, 400))  # 200 tok/s
+    flow(db, "3", 180, model="claude-opus-5-5[1m]", ttft=2.0, duration=7.0, tokens=(1, 0, 100))  # 20 tok/s
+    flow(db, "4", 60, served="b@example.com/claude-haiku-5", model="claude-haiku-5", ttft=0.5, duration=2.5,
+         tokens=(1, 0, 300), account="proxy-account-b@example.com")
+    flow(db, "5", 30, served="codex/gpt-6.1-sol", model="claude-opus-5-5")
+    flow(db, "old", 2 * 3600)
+    flow(db, "count", 60, url="https://api.anthropic.com/v1/messages/count_tokens")
+    flow(db, "refused", 60, status=429, ttft=0.1)
+    result = speeds(db, 60, NOW)
+    assert set(result) == {"a@example.com", "b@example.com", "codex"}
+    a = result["a@example.com"]
+    assert a["models"] == {"claude-opus-5-5": {"tps": 50.0, "ttft": 2.0, "samples": 3}}, "median, [1m] folded in"
+    assert a["all"] == a["models"]["claude-opus-5-5"]
+    assert result["b@example.com"]["models"] == {"claude-haiku-5": {"tps": 150.0, "ttft": 0.5, "samples": 1}}
+    assert "claude-opus-5-5" not in result["codex"]["models"], "keyed by the model that answered"
+    assert speeds(db, 1.5, NOW)["a@example.com"]["all"]["samples"] == 1, "the window narrows the samples"
+
+
+def test_speeds_of_nothing_and_of_untimeable_calls_are_absent_not_zero(db):
+    assert speeds(db, 60, NOW) == {}
+    flow(db, "instant", 60, ttft=1.0, duration=1.0)  # zero generation time: a TTFT but no tokens/s
+    flow(db, "silent", 50, ttft=1.0, tokens=(1, 0, 0))  # no output tokens
+    flow(db, "unstreamed", 40, ttft=None)  # no first token at all
+    entry = speeds(db, 60, NOW)["a@example.com"]["models"]["claude-opus-5-5"]
+    assert entry == {"tps": None, "ttft": 1.0, "samples": 2}
+    old = sqlite3.connect(":memory:")
+    old.execute("CREATE TABLE flows (id TEXT, started REAL, model TEXT)")
+    assert speeds(old, 60, NOW) == {}, "a database from before timings were recorded"
+
+
+def test_speed_options_defaults_and_refusals():
+    assert speed_options({}) == ("tps", 60)
+    assert speed_options({"metric": "ttft", "window_minutes": 1440}) == ("ttft", 1440)
+    for bad in ({"metric": "speed"}, {"window_minutes": 0}, {"window_minutes": 1441}, {"window_minutes": 2.5},
+                {"window_minutes": False}, {"window_minutes": None}):
+        with pytest.raises(ValueError):
+            speed_options(bad)

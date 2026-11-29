@@ -341,8 +341,17 @@ resends history). Attempts with a fallback after them run inside
 or Codex's own 429 backoff stalls the chain for minutes. No `cswap switch` is needed;
 cswap remains the credential owner rather than the request selector. The accounts
 file's `balance` (`session` | `prefer` + `prefer` alias | `round-robin` |
-`least-sessions`) picks only a session's first account, keyed by
-`x-claude-code-session-id`; never rotate individual requests (per-account caches). Aliases are
+`least-sessions` | `fastest`) picks only a session's first account, keyed by
+`x-claude-code-session-id`; never rotate individual requests (per-account caches).
+`fastest` starts on the account with the best recent `balance.metric` (`tps` default, or `ttft`) over
+`balance.window_minutes` (default 60, at most 1440) for the requested model, else that account's speed across all
+models; unmeasured accounts go after measured ones in file order, hot/unusable ones last, and disabled or over-ceiling
+ones are skipped. `account_insights.speeds()` is the ONLY speed computation (median output tokens / (finished -
+first_token) and first_token - started, successful calls, per answering account and model); the dashboard's
+per-account speed table and `account_inject`'s own `speeds` thread (every 60 s, stale after 300 s; not the spend
+thread, whose month reads take minutes on the live DB without `flows_answered_account`) both call it. It reads only
+the window through `flows_started` (measured 0.8 s cold on the 25 GB live DB), and `speed_options()` validates the options for both. The model is in the body,
+so under `fastest` a model call is chosen in mitmproxy's `request` hook instead of `requestheaders`. Aliases are
 emails (pattern shared by the three launcher scripts); the proxy file's `renamed` maps old aliases
 that running sessions still send. A client's `main` sets the login claude.ai sees (artifacts,
 Remote Control, `/usage`); `balance.prefer` only picks inference. Read

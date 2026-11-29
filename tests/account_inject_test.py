@@ -382,6 +382,146 @@ def test_idle_sessions_are_released(monkeypatch):
     assert session_pool(inject, "new")[0] == "a", "the idle session no longer counts"
 
 
+def stat(tps=None, ttft=None, samples=3):
+    return {"tps": tps, "ttft": ttft, "samples": samples}
+
+
+def fastest(monkeypatch, measured, metric="tps"):
+    inject = addon(monkeypatch, [])
+    inject.accounts = {"a": "1", "b": "2", "c": "3", "d": "4"}
+    inject.strategy, inject.metric = "fastest", metric
+    inject.speeds, inject.speeds_at = measured, time.time()
+    return inject
+
+
+def model_pool(inject, session, model="claude-opus-5-5", alias="a"):
+    """A model call as mitmproxy delivers it: headers first (no body yet), then the body."""
+    flow = inference(f"Bearer proxy-account-{alias}")
+    flow.request.headers[module.SESSION_HEADER] = session
+    flow.request.data.content = None
+    inject.requestheaders(flow)
+    flow.request.content = json.dumps({"model": model, "messages": []}).encode()
+    inject.request(flow)
+    return [entry["alias"] for entry in json.loads(flow.request.headers[module.POOL_HEADER])]
+
+
+def test_fastest_starts_on_the_highest_tokens_per_second_for_the_requested_model(monkeypatch):
+    inject = fastest(monkeypatch, {
+        "a": {"all": stat(90), "models": {"claude-opus-5-5": stat(20), "claude-haiku-5": stat(200)}},
+        "b": {"all": stat(40), "models": {"claude-opus-5-5": stat(40)}},
+        "c": {"all": stat(30), "models": {"claude-opus-5-5": stat(30)}},
+    })
+    assert model_pool(inject, "s1", "claude-opus-5-5[1m]")[0] == "b", "[1m] is the same model"
+    assert model_pool(inject, "s2", "claude-haiku-5")[0] == "a"
+    inject.speeds["c"]["models"]["claude-opus-5-5"] = stat(99)
+    assert model_pool(inject, "s1", "claude-opus-5-5")[0] == "b", "a session keeps its account"
+
+
+def test_fastest_falls_back_to_an_accounts_speed_across_models(monkeypatch):
+    inject = fastest(monkeypatch, {
+        "a": {"all": stat(25), "models": {"claude-opus-5-5": stat(25)}},
+        "b": {"all": stat(80), "models": {"claude-haiku-5": stat(80)}},
+    })
+    assert model_pool(inject, "s1")[0] == "b", "b never served opus, but is faster overall"
+
+
+def test_fastest_tries_unmeasured_accounts_after_measured_ones_in_file_order(monkeypatch):
+    inject = fastest(monkeypatch, {"c": {"all": stat(5), "models": {}}})
+    assert model_pool(inject, "s1") == ["c", "a", "b", "d"]
+    inject.speeds = {}
+    assert model_pool(inject, "s2")[0] == "a", "nothing measured: file order"
+    inject.speeds, inject.speeds_at = {"c": {"all": stat(5), "models": {}}}, time.time() - module.SPEED_STALE_S - 1
+    assert model_pool(inject, "s3")[0] == "a", "stale speeds are unknown"
+
+
+def test_fastest_skips_excluded_accounts(monkeypatch):
+    measured = {n: {"all": stat(v), "models": {}} for n, v in (("a", 10), ("b", 90), ("c", 80), ("d", 70))}
+    inject = fastest(monkeypatch, measured)
+    inject.disabled = {"b"}
+    inject.failover_at, inject.usage = {"c": 50}, {"c": {"5h": (60, time.time() + 3600, time.time())}}
+    inject.unusable = {"d": time.time() + 60}
+    assert model_pool(inject, "s1")[0] == "a", "disabled, over its ceiling and unusable all lose"
+    inject.disabled, inject.failover_at, inject.unusable = set(), {}, {}
+    inject.fallback = {"threshold": 50}
+    inject.usage = {"b": {"5h": (70, time.time() + 3600, time.time())}}
+    assert model_pool(inject, "s2")[0] == "c", "an account at the usage threshold goes after cooler ones"
+
+
+def test_fastest_moves_a_session_whose_account_left_the_pool(monkeypatch):
+    inject = fastest(monkeypatch, {"a": {"all": stat(90), "models": {}}, "b": {"all": stat(50), "models": {}}})
+    assert model_pool(inject, "s1")[0] == "a"
+    inject.disabled = {"a"}
+    assert model_pool(inject, "s1")[0] == "b"
+
+
+def test_fastest_by_ttft_starts_on_the_lowest(monkeypatch):
+    inject = fastest(monkeypatch, {
+        "a": {"all": stat(90, 3.0), "models": {}},
+        "b": {"all": stat(10, 0.4), "models": {}},
+        "c": {"all": stat(50, None), "models": {}},
+    }, metric="ttft")
+    assert model_pool(inject, "s1")[:2] == ["b", "a"]
+
+
+def test_fastest_reads_the_model_only_once_the_body_arrives(monkeypatch):
+    inject = fastest(monkeypatch, {"b": {"all": stat(10), "models": {"claude-opus-5-5": stat(50)}},
+                                   "c": {"all": stat(40), "models": {}}})
+    flow = inference("Bearer proxy-account-a")
+    flow.request.headers[module.SESSION_HEADER] = "s1"
+    flow.request.data.content = None
+    inject.requestheaders(flow)
+    assert flow.request.headers["authorization"] == "Bearer proxy-account-a", "nothing chosen before the body"
+    assert module.POOL_HEADER not in flow.request.headers
+    flow.request.content = json.dumps({"model": "claude-opus-5-5"}).encode()
+    inject.request(flow)
+    assert flow.request.headers["authorization"] == "Bearer real-2"
+    inject.strategy = "round-robin"
+    other = inference("Bearer proxy-account-a")
+    other.request.data.content = None
+    inject.requestheaders(other)
+    assert other.request.headers["authorization"] == "Bearer real-1", "other strategies choose at the headers"
+
+
+def test_the_speed_reader_reads_the_window_from_the_traffic_database(monkeypatch, tmp_path):
+    import runpy
+    import sqlite3
+    schema = runpy.run_path(str(Path(__file__).parents[1] / "scripts/account_traffic.py"))["SCHEMA"]
+    path = tmp_path / "traffic.sqlite3"
+    db = sqlite3.connect(path)
+    db.executescript(schema)
+    now = time.time()
+    db.execute("INSERT INTO flows (id, started, finished, first_token, model, served_by, status, url, output_tokens) "
+               "VALUES ('1', ?, ?, ?, 'claude-opus-5-5', 'b/claude-opus-5-5', 200, '/v1/messages', 400)",
+               (now - 600, now - 590, now - 598))
+    db.commit()
+    inject = addon(monkeypatch, [])
+    inject.strategy, inject.traffic_db, inject.window_minutes = "fastest", str(path), 60
+    monkeypatch.setattr(module.time, "sleep", lambda s: (_ for _ in ()).throw(StopIteration))
+    with pytest.raises(StopIteration):
+        inject.track_speeds()
+    assert inject.speeds["b"]["models"]["claude-opus-5-5"]["tps"] == 50.0
+    assert time.time() - inject.speeds_at < 5
+
+
+def test_balance_speed_options_are_read_and_bad_ones_refused(monkeypatch, tmp_path):
+    inject = addon(monkeypatch, [])
+    monkeypatch.setattr(module.AccountInject, "track_speeds", lambda self: None)
+    path = tmp_path / "accounts.json"
+    path.write_text(json.dumps({"accounts": {"a": 1}, "balance": {"strategy": "fastest"}}))
+    inject.read_accounts(path)
+    assert (inject.strategy, inject.metric, inject.window_minutes) == ("fastest", "tps", 60)
+    assert inject.speed_thread is not None and inject.spend_thread is None, "its own reader, off the event loop"
+    path.write_text(json.dumps({"accounts": {"a": 1}, "balance": {"strategy": "fastest", "metric": "ttft",
+                                                                  "window_minutes": 15}}))
+    inject.read_accounts(path)
+    assert (inject.metric, inject.window_minutes) == ("ttft", 15)
+    for bad in ({"metric": "latency"}, {"window_minutes": 0}, {"window_minutes": 1441}, {"window_minutes": "60"},
+                {"window_minutes": True}, {"window_minutes": 1.5}):
+        path.write_text(json.dumps({"accounts": {"a": 1}, "balance": {"strategy": "fastest", **bad}}))
+        with pytest.raises(ValueError):
+            inject.read_accounts(path)
+
+
 def test_balance_is_read_from_the_accounts_file(monkeypatch, tmp_path):
     import pytest
 

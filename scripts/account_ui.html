@@ -371,7 +371,8 @@ function renderRouting() {
   const b = state.balance, names = subscriptions().map((a) => a.alias);
   const hint = {session: "each machine starts on its own main account",
     prefer: "every session starts on one account", "round-robin": "new sessions take turns",
-    "least-sessions": "new sessions go to the least busy account"}[b.strategy];
+    "least-sessions": "new sessions go to the least busy account",
+    fastest: "new sessions go to the account answering their model fastest lately; unmeasured accounts after measured ones"}[b.strategy];
   $("routing").innerHTML = `
     <div class="row">
       <span class="small muted">New sessions</span>
@@ -379,6 +380,14 @@ function renderRouting() {
       ${b.strategy === "prefer" ? `<select id="prefer">${names.map((n) => `<option ${n === b.prefer ? "selected" : ""}>${esc(n)}</option>`).join("")}</select>` : ""}
       <span class="small muted">${esc(hint)}</span>
     </div>
+    ${b.strategy === "fastest" ? `<div class="row" style="margin-top:10px">
+      <span class="small muted">Rank by</span>
+      <select id="metric" aria-label="Speed metric">${[["tps", "highest tokens/s"], ["ttft", "lowest time to first token"]].map(([v, label]) =>
+        `<option value="${v}" ${v === (b.metric || "tps") ? "selected" : ""}>${label}</option>`).join("")}</select>
+      <span class="small muted">over the last</span>
+      <input type="number" id="window" min="1" max="1440" step="1" style="width:80px" value="${b.window_minutes ?? 60}" aria-label="Speed window in minutes">
+      <span class="small muted">minutes</span>
+    </div>` : ""}
     <div class="row" style="margin-top:10px">
       <span class="small muted">Keep recorded traffic for</span>
       <input type="number" id="days" min="1" style="width:70px" value="${state.traffic_days ?? ""}" placeholder="ever">
@@ -386,9 +395,11 @@ function renderRouting() {
     </div>
     <p class="small muted" style="margin:10px 0 0">Sessions stick to their account; when it fails, the request walks the Failover chain below.</p>`;
   $("routing").querySelectorAll("[data-s]").forEach((btn) => btn.onclick = () =>
-    save({balance: {strategy: btn.dataset.s, prefer: btn.dataset.s === "prefer" ? (b.prefer || names[0]) : undefined}}));
-  const prefer = $("prefer");
-  if (prefer) prefer.onchange = () => save({balance: {strategy: "prefer", prefer: prefer.value}});
+    save({balance: {...b, strategy: btn.dataset.s, prefer: btn.dataset.s === "prefer" ? (b.prefer || names[0]) : undefined}}));
+  const prefer = $("prefer"), metric = $("metric"), minutes = $("window");
+  if (prefer) prefer.onchange = () => save({balance: {...b, strategy: "prefer", prefer: prefer.value}});
+  if (metric) metric.onchange = () => save({balance: {...b, metric: metric.value}});
+  if (minutes) minutes.onchange = () => save({balance: {...b, window_minutes: Number(minutes.value)}});
   $("days").onchange = (e) => save({traffic_days: e.target.value ? Number(e.target.value) : null});
 }
 
@@ -492,6 +503,15 @@ function accountBody(a) {
       ${windows.length && a.usage_at ? `<div class="small muted">from its last reply, ${ago(a.usage_at)} ago</div>` : ""}`;
 }
 
+// Recent speed per model (account_insights.speeds); nothing until it is read, and only models with samples.
+function speedRows(a) {
+  const models = Object.entries(a.speed?.models || {}).sort(([, x], [, y]) => y.samples - x.samples);
+  if (!models.length) return "";
+  const cell = (v, f) => v == null ? "" : f(v);
+  return `<table class="speed" style="margin-top:8px"><thead><tr><th>Model, last ${state.balance.window_minutes ?? 60} min</th><th>tok/s</th><th>TTFT</th><th>calls</th></tr></thead><tbody>
+    ${models.map(([m, s]) => `<tr><td>${esc(m)}</td><td>${cell(s.tps, rate)}</td><td>${cell(s.ttft, secs)}</td><td>${s.samples}</td></tr>`).join("")}</tbody></table>`;
+}
+
 const pendingCeilings = {};
 // The proxy routes on the 5h and 7d windows every reply reports; the model-specific weekly ones are shown only.
 const CEILING_WINDOWS = ["five_hour", "seven_day"];
@@ -550,6 +570,7 @@ function renderAccounts() {
         ${a.token_only ? `<span class="badge" title="claude setup-token: model calls only, no usage or profile API">setup-token</span>` : ""}
       </div>
       ${accountBody(a)}
+      ${speedRows(a)}
       ${ceilingRow(a)}
       ${budgetRow(a)}
       <div class="card-foot">
@@ -593,7 +614,7 @@ function renderAccounts() {
   });
   $("accounts").querySelectorAll("[data-up]").forEach((x) => x.onclick = () => moveTo(+x.dataset.up, +x.dataset.up - 1));
   $("accounts").querySelectorAll("[data-down]").forEach((x) => x.onclick = () => moveTo(+x.dataset.down, +x.dataset.down + 1));
-  $("accounts").querySelectorAll("[data-prefer]").forEach((x) => x.onclick = () => save({balance: {strategy: "prefer", prefer: x.dataset.prefer}}));
+  $("accounts").querySelectorAll("[data-prefer]").forEach((x) => x.onclick = () => save({balance: {...b, strategy: "prefer", prefer: x.dataset.prefer}}));
   $("accounts").querySelectorAll("[data-key-preference]").forEach((x) => x.onchange = () =>
     save({api_key_accounts: {[x.dataset.keyPreference]: {preferred: x.value === "true"}}}));
   $("accounts").querySelectorAll("[data-alias]").forEach((x) => x.onchange = () => {

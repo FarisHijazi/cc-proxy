@@ -30,7 +30,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 HERE = Path(__file__).resolve().parent
-STRATEGIES = ["session", "prefer", "round-robin", "least-sessions"]
+STRATEGIES = ["session", "prefer", "round-robin", "least-sessions", "fastest"]
 WINDOWS = ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"]
 CACHE_S = 60
 # Equivalence groups travel in a request header, so keep them small. Defaults come from the router (src/fallback.rs).
@@ -56,7 +56,8 @@ kimi_quota = runpy.run_path(str(HERE / "account_kimi_quota.py"), run_name="accou
 codex_quota = runpy.run_path(str(HERE / "account_codex_quota.py"), run_name="account_codex_quota")["codex_quota"]
 agy_quota = runpy.run_path(str(HERE / "account_agy_quota.py"), run_name="account_agy_quota")["agy_quota"]
 RemoteLinks = runpy.run_path(str(HERE / "account_remote_links.py"), run_name="account_remote_links")["RemoteLinks"]
-insights = runpy.run_path(str(HERE / "account_insights.py"), run_name="account_insights")["insights"]
+_insights = runpy.run_path(str(HERE / "account_insights.py"), run_name="account_insights")
+insights, speeds, speed_options = _insights["insights"], _insights["speeds"], _insights["speed_options"]
 Metrics = runpy.run_path(str(HERE / "account_metrics.py"), run_name="account_metrics")["Metrics"]
 INSIGHTS_CACHE_S = 10
 INSIGHTS_MAX_HOURS = 24  # a week of rows was measured at 48 s cold on the live 18 GB database
@@ -400,6 +401,15 @@ class Dashboard:
             return None
         return sqlite3.connect(f"file:{path}?mode=ro", uri=True)
 
+    def speeds(self, cfg, minutes):
+        """Each account's recent tokens/s and TTFT, per model (account_insights.speeds); None without a database."""
+        db = self.database(cfg)
+        try:
+            return speeds(db, minutes) if db else None
+        finally:
+            if db:
+                db.close()
+
     def state_part(self, key, read, progressive, ttl=CACHE_S):
         """One request-driven refresh per part; stale values stay usable while it runs."""
         with self.state_lock:
@@ -433,6 +443,11 @@ class Dashboard:
         listed = part("providers", self.providers)
         providers = {"reachable": None if listed is None else False, "models": {}, "catalog": {},
                      "fallback_defaults": None, **(listed or {}), "loading": listed is None}
+        try:
+            window = speed_options(cfg.get("balance", {}))[1]
+        except ValueError:  # a hand-edited bad balance must not take the whole dashboard down
+            window = 60
+        measured = part(("speeds", cfg.get("traffic_db"), window), lambda: self.speeds(cfg, window), INSIGHTS_CACHE_S)
         accounts = []
         for alias, slot in cfg["accounts"].items():
             value = part(("account", alias), lambda a=alias, s=slot: self.account(a, s, cfg))
@@ -443,6 +458,10 @@ class Dashboard:
             accounts.append({"alias": alias, "kind": "api_key", "usage": {}, "spend_usd": None,
                              "loading": value is None, **(value or {}),
                              "preferred": member.get("preferred") is True, "disabled": alias in cfg.get("disabled", [])})
+        for account in accounts:
+            # None = not read yet or no traffic database; a measured account lists only models with samples.
+            account["speed"] = None if measured is None or "error" in measured \
+                else measured.get(account["alias"], {"all": None, "models": {}})
         if providers.get("loading"):
             quota = recorded = None
             pending += ["quota", "provider_usage"]
@@ -672,7 +691,8 @@ class Dashboard:
                 raise ValueError("unknown strategy")
             if balance["strategy"] == "prefer" and balance.get("prefer") not in aliases:
                 raise ValueError("prefer must name an account")
-            cfg["balance"] = {k: v for k, v in balance.items() if k in ("strategy", "prefer")}
+            speed_options(balance)
+            cfg["balance"] = {k: v for k, v in balance.items() if k in ("strategy", "prefer", "metric", "window_minutes")}
         if "disabled" in change:
             if not set(change["disabled"]) <= {*aliases, *cfg.get("api_key_accounts", {})}:
                 raise ValueError("disabled must name accounts")
