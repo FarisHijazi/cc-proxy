@@ -1,5 +1,5 @@
 //! A Console API key as a pool member: sent as `x-api-key`, tried first when it leads the pool, and
-//! dropped until next month once its credit or workspace spend limit runs out.
+//! dropped for five minutes (then re-probed) once its credit or workspace spend limit runs out.
 use axum::{
     Router,
     body::Body,
