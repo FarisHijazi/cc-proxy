@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write the proxy's non-Claude models into Claude Code's /model menu.
+"""Write the proxy's models into Claude Code's /model menu and user agents.
 
   claude-model-picker [--dry-run]
   claude-model-picker --via http://HOST:PORT --via-ca CA.pem   (a --serve host, no accounts-file "via")
@@ -7,12 +7,14 @@
 The menu is `modelPicker.options` in $CLAUDE_CONFIG_DIR/settings.json (default ~/.claude).
 The proxy is reached the way claude-accounts reaches it: the accounts file's `via` and `via_ca`.
 Rows this script wrote before and rows for ids the proxy serves are replaced; every other row
-and settings key is kept. A failed fetch leaves settings.json untouched and exits 1.
+and settings key is kept. Every served model except cursor-cli also gets a generated agent beside
+the resolved settings file. A failed fetch leaves settings and agents untouched and exits 1.
 """
 
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -31,6 +33,80 @@ def synced(settings, rows):
         if row.get("model") not in served and not str(row.get("description", "")).endswith(MARK)
     ]
     return {**settings, "modelPicker": {**picker, "options": kept + rows}}
+
+
+def agent_text(name, model):
+    description = f"General-purpose subagent using {model}{MARK}"
+    return (
+        "---\n"
+        f"name: {json.dumps(name)}\n"
+        f"description: {json.dumps(description)}\n"
+        f"model: {json.dumps(model)}\n"
+        "---\n\n"
+        "Complete the assigned task independently, use tools when useful, and return a concise result.\n"
+    )
+
+
+def generated_agent(text):
+    header = text.partition("\n---\n")[0] if text.startswith("---\n") else ""
+    match = re.search(r"(?m)^description: (.+)$", header)
+    if not match:
+        return False
+    try:
+        description = json.loads(match.group(1))
+    except ValueError:
+        return False
+    return isinstance(description, str) and description.endswith(MARK)
+
+
+def write_agent(path, text):
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=f".{path.name}.", delete=False) as out:
+        out.write(text)
+    os.replace(out.name, path)
+
+
+def sync_agents(settings_file, served, dry_run):
+    directory = settings_file.resolve().parent / "agents"
+    desired = {}
+    for item in served:
+        model, separator, backend = item.rpartition(" (")
+        if not separator or backend.removesuffix(")") == "cursor-cli":
+            continue
+        name = re.sub(r"[^a-z0-9]+", "-", model.lower()).strip("-")
+        if not name:
+            raise ValueError(f"cannot derive an agent name from model id {model!r}")
+        if name in desired and desired[name] != model:
+            raise ValueError(
+                f"sanitized agent name collision: {desired[name]!r} and {model!r} both become {name!r}")
+        desired[name] = model
+
+    updates, skipped = {}, []
+    for name, model in desired.items():
+        path = directory / f"{name}.md"
+        existing = path.read_text() if path.exists() else None
+        if existing is not None and not generated_agent(existing):
+            skipped.append(path)
+        elif existing != agent_text(name, model):
+            updates[path] = agent_text(name, model)
+    stale = [
+        path for path in directory.glob("*.md")
+        if path.stem not in desired and generated_agent(path.read_text())
+    ]
+
+    for path in skipped:
+        print(f"{path}: skipped (hand-written)")
+    for path in sorted(updates):
+        print(f"{path}: {'would write' if dry_run else 'written'} agent")
+    for path in sorted(stale):
+        print(f"{path}: {'would remove' if dry_run else 'removed'} stale generated agent")
+    if dry_run:
+        return
+    if updates:
+        directory.mkdir(parents=True, exist_ok=True)
+        for path, text in updates.items():
+            write_agent(path, text)
+    for path in stale:
+        path.unlink()
 
 
 def write(path, settings):
@@ -64,11 +140,12 @@ def main():
     with open(os.devnull, "w") as quiet:
         proxy, tunnel = router["reach"](candidates, quiet)
     try:
-        rows = router["served_rows"](router["served_models"](proxy, str(Path(ca).expanduser())))
+        served = router["served_models"](proxy, str(Path(ca).expanduser()))
+        rows = router["served_rows"](served)
     finally:
         if tunnel:
             tunnel.terminate()
-    if not rows:
+    if not served:
         raise RuntimeError(f"the proxy at {proxy} listed no models; {args.settings_file} left unchanged")
 
     settings = json.loads(args.settings_file.read_text())
@@ -76,6 +153,7 @@ def main():
     before = {row.get("model") for row in settings.get("modelPicker", {}).get("options", [])}
     after = {row["model"] for row in updated["modelPicker"]["options"]}
     summary = f"{len(rows)} proxy models; +{len(after - before)} -{len(before - after)}"
+    sync_agents(args.settings_file, served, args.dry_run)
     if updated == settings:
         print(f"{args.settings_file}: unchanged ({summary})")
     elif args.dry_run:
