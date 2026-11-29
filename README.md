@@ -936,6 +936,14 @@ The `Agent` tool's own `model` override is a fixed enum and cannot reach these
 ids, so an ad-hoc *"spawn a gemini subagent"* with no definition file falls back
 to a Claude model — the definition file is what makes it stick.
 
+`scripts/claude-model-picker` generates one general-purpose agent per served
+model on a handback-capable backend, Claude models included, in `agents/` beside
+the resolved settings file. It updates and prunes only files marked
+`via cc-proxy` and preserves and reports hand-written same-name agents.
+Cursor, cursor-cli, and agy are excluded: live runs on 2026-11-29 returned no
+`SubagentHandback` report from four Cursor API variants or agy, matching the
+cursor-cli limitation below. Their models remain available for normal sessions.
+
 **`cursor-cli` does not work as a subagent.** It routes — Claude Code reports
 `agent:custom:<name>` against `cursor-cli-ask`, and `cursor-agent --mode ask`
 processes do spawn — but no run has ever handed a result back. Three attempts,

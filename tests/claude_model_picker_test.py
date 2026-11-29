@@ -9,7 +9,14 @@ from pathlib import Path
 import pytest
 
 SCRIPT = Path(__file__).parents[1] / "scripts/claude-model-picker"
-SERVED = ["claude-opus-5 (anthropic)", "glm-5.4 (zai)", "kimi-k3 (kimi)", "agy:gemini-4-high (agy)"]
+SERVED = [
+    "claude-mythos-5-2 (anthropic)",
+    "glm-5.4 (zai)",
+    "kimi-k3 (kimi)",
+    "agy:gemini-4-high (agy)",
+    "composer-2.5 (cursor)",
+    "cursor-cli:grok-high (cursor-cli)",
+]
 
 
 @pytest.fixture
@@ -50,6 +57,18 @@ def models(path):
     return [row["model"] for row in json.loads(path.read_text())["modelPicker"]["options"]]
 
 
+def frontmatter(path):
+    header = path.read_text().split("---")[1]
+    return {
+        key: json.loads(value)
+        for key, value in (line.split(": ", 1) for line in header.splitlines() if line)
+    }
+
+
+def agent_files(real):
+    return real.parent / "agents"
+
+
 def test_writes_every_non_claude_model_through_the_symlink_keeping_other_settings(tmp_path, run):
     link, real = settings_file(tmp_path, {"theme": "dark", "modelPicker": {"replaceBuiltInOptions": False, "options": [
         {"model": "mine", "label": "Mine"},
@@ -61,18 +80,41 @@ def test_writes_every_non_claude_model_through_the_symlink_keeping_other_setting
     assert link.is_symlink()
     saved = json.loads(real.read_text())
     assert saved["theme"] == "dark" and saved["modelPicker"]["replaceBuiltInOptions"] is False
-    assert models(real) == ["mine", "glm-5.4", "kimi-k3", "agy:gemini-4-high"]
+    assert models(real) == [
+        "mine", "glm-5.4", "kimi-k3", "agy:gemini-4-high", "composer-2.5", "cursor-cli:grok-high"]
     assert saved["modelPicker"]["options"][1] == {
         "model": "glm-5.4", "label": "glm-5.4 (zai)", "description": "zai via cc-proxy"}
     assert len(list(real.parent.glob("settings.json.bak-model-picker-*"))) == 1
+
+
+def test_generates_exact_model_agents_only_for_handback_capable_backends(tmp_path, run):
+    link, real = settings_file(tmp_path, {})
+    run(link)
+
+    expected = {
+        "claude-mythos-5-2": "claude-mythos-5-2",
+        "glm-5-4": "glm-5.4",
+        "kimi-k3": "kimi-k3",
+    }
+    assert {path.stem for path in agent_files(real).glob("*.md")} == set(expected)
+    for name, model in expected.items():
+        path = agent_files(real) / f"{name}.md"
+        assert frontmatter(path) == {
+            "name": name,
+            "description": f"General-purpose subagent using {model} via cc-proxy",
+            "model": model,
+        }
+        assert "Complete the assigned task independently" in path.read_text()
 
 
 def test_second_run_changes_nothing_and_makes_no_backup(tmp_path, run):
     link, real = settings_file(tmp_path, {})
     run(link)
     written = real.read_text()
+    agents = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in agent_files(real).iterdir()}
     run(link)
     assert real.read_text() == written
+    assert {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in agent_files(real).iterdir()} == agents
     assert len(list(real.parent.glob("settings.json.bak-model-picker-*"))) == 1
 
 
@@ -81,6 +123,34 @@ def test_a_removed_backend_disappears_on_the_next_run(tmp_path, run):
     run(link)
     run(link, models=["glm-5.4 (zai)"])
     assert models(real) == ["glm-5.4"]
+    assert {path.name for path in agent_files(real).iterdir()} == {"glm-5-4.md"}
+
+
+def test_hand_written_agents_are_preserved_and_reported(tmp_path, run, capsys):
+    link, real = settings_file(tmp_path, {})
+    agent_files(real).mkdir()
+    same_name = agent_files(real) / "kimi-k3.md"
+    unrelated = agent_files(real) / "my-reviewer.md"
+    same_name.write_text("my same-name agent\n")
+    unrelated.write_text("my unrelated agent\n")
+
+    run(link)
+
+    assert same_name.read_text() == "my same-name agent\n"
+    assert unrelated.read_text() == "my unrelated agent\n"
+    output = capsys.readouterr().out
+    assert f"{same_name}: skipped (hand-written)" in output
+    assert (agent_files(real) / "glm-5-4.md").exists()
+
+
+def test_sanitized_name_collision_refuses_all_writes(tmp_path, run):
+    link, real = settings_file(tmp_path, {"theme": "dark"})
+    before = real.read_text()
+    with pytest.raises(ValueError, match="collision.*foo-bar"):
+        run(link, models=["foo.bar (kimi)", "foo-bar (gemini)"])
+    assert real.read_text() == before
+    assert not agent_files(real).exists()
+    assert not list(real.parent.glob("settings.json.bak-*"))
 
 
 def test_dry_run_writes_nothing(tmp_path, run, capsys):
@@ -89,14 +159,18 @@ def test_dry_run_writes_nothing(tmp_path, run, capsys):
     assert json.loads(real.read_text()) == {"theme": "dark"}
     assert "+ glm-5.4" in capsys.readouterr().out
     assert not list(real.parent.glob("settings.json.bak-*"))
+    assert not agent_files(real).exists()
 
 
-def test_an_unreachable_proxy_leaves_settings_untouched(tmp_path, run):
+def test_an_unreachable_proxy_leaves_settings_and_agents_untouched(tmp_path, run):
     link, real = settings_file(tmp_path, {"modelPicker": {"options": [{"model": "glm-5.4"}]}})
+    run(link)
     before = real.read_text()
+    agents_before = {path: path.read_bytes() for path in agent_files(real).iterdir()}
     with pytest.raises(RuntimeError, match="left unchanged"):
         run(link, models=[])
     assert real.read_text() == before
+    assert {path: path.read_bytes() for path in agent_files(real).iterdir()} == agents_before
 
 
 def test_the_command_exits_non_zero_when_the_proxy_cannot_be_asked(tmp_path):
@@ -108,3 +182,4 @@ def test_the_command_exits_non_zero_when_the_proxy_cannot_be_asked(tmp_path):
     assert result.returncode == 1
     assert "left unchanged" in result.stderr
     assert settings.read_text() == "{}"
+    assert not (tmp_path / "agents").exists()
