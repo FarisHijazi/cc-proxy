@@ -79,10 +79,60 @@ def test_settings_are_saved_with_a_backup_and_other_keys_kept(tmp_path):
     assert oct(accounts.stat().st_mode & 0o777) == "0o600"
 
 
+def test_fastest_and_its_options_are_saved(tmp_path):
+    board, _ = dashboard(tmp_path)
+    saved = board.update({"balance": {"strategy": "fastest", "metric": "ttft", "window_minutes": 30, "weights": [1]}})
+    assert saved["balance"] == {"strategy": "fastest", "metric": "ttft", "window_minutes": 30}
+    saved = board.update({"balance": {"strategy": "round-robin", "metric": "ttft", "window_minutes": 30}})
+    assert saved["balance"] == {"strategy": "round-robin", "metric": "ttft", "window_minutes": 30}, \
+        "options survive a switch to another strategy"
+    assert "fastest" in ui["STRATEGIES"]
+
+
+def test_state_shows_each_accounts_recent_speed_per_model(tmp_path):
+    import sqlite3
+    import time as clock
+    traffic = runpy.run_path(str(Path(__file__).parents[1] / "scripts/account_traffic.py"))
+    db_path = tmp_path / "traffic.sqlite3"
+    db = sqlite3.connect(db_path)
+    db.executescript(traffic["SCHEMA"])
+    now = clock.time()
+    db.execute("INSERT INTO flows (id, started, finished, first_token, model, served_by, status, url, output_tokens) "
+               "VALUES ('1', ?, ?, ?, 'claude-opus-5-5', 'a/claude-opus-5-5', 200, '/v1/messages', 400)",
+               (now - 600, now - 590, now - 598))
+    db.commit()
+    path = tmp_path / "accounts.json"
+    path.write_text(json.dumps({"accounts": {"a": 1, "b": 2}, "traffic_db": str(db_path),
+                                "balance": {"strategy": "fastest", "window_minutes": 30}}))
+    board = ui["Dashboard"].__new__(ui["Dashboard"])
+    board.accounts_file, board.api_base = path, None
+    board.proxy = ui["urlsplit"]("http://127.0.0.1:9")
+    board.cache, board.state_jobs, board.state_lock = {}, {}, threading.Lock()
+    board.state_pool = ThreadPoolExecutor(4)
+    board.providers = lambda: {"reachable": True, "models": {}, "catalog": {}, "fallback_defaults": {"chains": {}}}
+    board.provider_quota, board.recorded_provider_usage = dict, lambda cfg: None
+    board.account = lambda alias, slot, cfg: {"alias": alias, "usage": {}}
+    try:
+        accounts = {a["alias"]: a for a in board.state()["accounts"]}
+        assert accounts["a"]["speed"]["models"] == {"claude-opus-5-5": {"tps": 50.0, "ttft": 2.0, "samples": 1}}
+        assert accounts["b"]["speed"] == {"all": None, "models": {}}, "measured nothing: no rows, never zeros"
+        cfg = json.loads(path.read_text())
+        path.write_text(json.dumps({**cfg, "balance": {"strategy": "fastest", "window_minutes": 5}}))
+        assert board.state()["accounts"][0]["speed"]["models"] == {}, "the configured window applies"
+        path.write_text(json.dumps({**cfg, "traffic_db": None}))
+        assert board.state()["accounts"][0]["speed"] is None, "no database: unknown"
+    finally:
+        board.state_pool.shutdown()
+
+
 @pytest.mark.parametrize("change", [
     {"order": ["a"]},
     {"balance": {"strategy": "random"}},
     {"balance": {"strategy": "prefer", "prefer": "nobody"}},
+    {"balance": {"strategy": "fastest", "metric": "latency"}},
+    {"balance": {"strategy": "fastest", "window_minutes": 0}},
+    {"balance": {"strategy": "fastest", "window_minutes": 1441}},
+    {"balance": {"strategy": "fastest", "window_minutes": "60"}},
     {"disabled": ["nobody"]},
     {"traffic_days": 0},
     {"fallback": {"threshold": 0}},
