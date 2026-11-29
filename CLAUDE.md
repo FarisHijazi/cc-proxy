@@ -348,8 +348,9 @@ file's `balance` (`session` | `prefer` + `prefer` alias | `round-robin` |
 models; unmeasured accounts go after measured ones in file order, hot/unusable ones last, and disabled or over-ceiling
 ones are skipped. `account_insights.speeds()` is the ONLY speed computation (median output tokens / (finished -
 first_token) and first_token - started, successful calls, per answering account and model); the dashboard's
-per-account speed table and `account_inject`'s traffic-reader thread (the spend thread, re-reading speeds every
-60 s, stale after 300 s) both call it, and `speed_options()` validates the options for both. The model is in the body,
+per-account speed table and `account_inject`'s own `speeds` thread (every 60 s, stale after 300 s; not the spend
+thread, whose month reads take minutes on the live DB without `flows_answered_account`) both call it. It reads only
+the window through `flows_started` (measured 0.8 s cold on the 25 GB live DB), and `speed_options()` validates the options for both. The model is in the body,
 so under `fastest` a model call is chosen in mitmproxy's `request` hook instead of `requestheaders`. Aliases are
 emails (pattern shared by the three launcher scripts); the proxy file's `renamed` maps old aliases
 that running sessions still send. A client's `main` sets the login claude.ai sees (artifacts,

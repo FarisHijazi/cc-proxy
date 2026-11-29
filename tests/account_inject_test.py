@@ -482,14 +482,35 @@ def test_fastest_reads_the_model_only_once_the_body_arrives(monkeypatch):
     assert other.request.headers["authorization"] == "Bearer real-1", "other strategies choose at the headers"
 
 
+def test_the_speed_reader_reads_the_window_from_the_traffic_database(monkeypatch, tmp_path):
+    import runpy
+    import sqlite3
+    schema = runpy.run_path(str(Path(__file__).parents[1] / "scripts/account_traffic.py"))["SCHEMA"]
+    path = tmp_path / "traffic.sqlite3"
+    db = sqlite3.connect(path)
+    db.executescript(schema)
+    now = time.time()
+    db.execute("INSERT INTO flows (id, started, finished, first_token, model, served_by, status, url, output_tokens) "
+               "VALUES ('1', ?, ?, ?, 'claude-opus-5-5', 'b/claude-opus-5-5', 200, '/v1/messages', 400)",
+               (now - 600, now - 590, now - 598))
+    db.commit()
+    inject = addon(monkeypatch, [])
+    inject.strategy, inject.traffic_db, inject.window_minutes = "fastest", str(path), 60
+    monkeypatch.setattr(module.time, "sleep", lambda s: (_ for _ in ()).throw(StopIteration))
+    with pytest.raises(StopIteration):
+        inject.track_speeds()
+    assert inject.speeds["b"]["models"]["claude-opus-5-5"]["tps"] == 50.0
+    assert time.time() - inject.speeds_at < 5
+
+
 def test_balance_speed_options_are_read_and_bad_ones_refused(monkeypatch, tmp_path):
     inject = addon(monkeypatch, [])
-    monkeypatch.setattr(module.AccountInject, "track_spend", lambda self: None)
+    monkeypatch.setattr(module.AccountInject, "track_speeds", lambda self: None)
     path = tmp_path / "accounts.json"
     path.write_text(json.dumps({"accounts": {"a": 1}, "balance": {"strategy": "fastest"}}))
     inject.read_accounts(path)
     assert (inject.strategy, inject.metric, inject.window_minutes) == ("fastest", "tps", 60)
-    assert inject.spend_thread is not None, "fastest reads speeds off the event loop"
+    assert inject.speed_thread is not None and inject.spend_thread is None, "its own reader, off the event loop"
     path.write_text(json.dumps({"accounts": {"a": 1}, "balance": {"strategy": "fastest", "metric": "ttft",
                                                                   "window_minutes": 15}}))
     inject.read_accounts(path)

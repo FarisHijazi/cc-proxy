@@ -370,7 +370,7 @@ class AccountInject:
         self.strategy, self.prefer = "session", None
         self.metric, self.window_minutes = "tps", 60
         # account -> {"all": stat, "models": {model: stat}} (account_insights.speeds), and when it was read.
-        self.speeds, self.speeds_at = {}, 0
+        self.speeds, self.speeds_at, self.speed_thread = {}, 0, None
         self.sticky, self.turn = {}, -1
         self.chrome = None
         self.upstream = None
@@ -490,16 +490,19 @@ class AccountInject:
         if self.strategy not in STRATEGIES or self.strategy == "prefer" and self.prefer not in self.accounts:
             raise ValueError(f"invalid balance {balance!r}")
         self.metric, self.window_minutes = speed_options(balance)
-        if (self.budgets or self.strategy == "fastest") and self.spend_thread is None:
-            self.spend_thread = threading.Thread(target=self.track_spend, daemon=True, name="traffic-reader")
+        if self.budgets and self.spend_thread is None:
+            self.spend_thread = threading.Thread(target=self.track_spend, daemon=True, name="spend")
             self.spend_thread.start()
+        if self.strategy == "fastest" and self.speed_thread is None:
+            self.speed_thread = threading.Thread(target=self.track_speeds, daemon=True, name="speeds")
+            self.speed_thread.start()
         self.chrome_profiles_file = Path(
             data.get("chrome_profiles_file", self.chrome_profiles_file)
         ).expanduser()
 
     def track_spend(self):
-        """Keep each budgeted alias's month-to-date spend, and the speeds "fastest" ranks by, fresh, reading the
-        traffic database read-only. Without one both stay unknown and "fastest" keeps file order; the proxy still serves."""
+        """Keep each budgeted alias's month-to-date spend fresh, reading the traffic database read-only.
+        Without one the spend stays unknown; the proxy still serves."""
         while True:
             if not self.traffic_db:
                 time.sleep(SPEND_EVERY_S)
@@ -510,13 +513,27 @@ class AccountInject:
                 try:
                     for alias in list(self.budgets):
                         self.spend[alias] = (month_spend(db, alias), time.time())
-                    if self.strategy == "fastest" and time.time() - self.speeds_at >= SPEED_EVERY_S:
-                        self.speeds, self.speeds_at = speeds(db, self.window_minutes), time.time()
                 finally:
                     db.close()
             except Exception as error:  # noqa: BLE001 - the spend goes stale, so it reads as unknown
                 logging.warning(f"reading spend failed: {type(error).__name__}")
             time.sleep(SPEND_EVERY_S)
+
+    def track_speeds(self):
+        """Keep the speeds "fastest" ranks by fresh, off the event loop. Its own thread because a month-spend read
+        can take minutes on a large database without the account index; this one reads only the window through
+        the `flows_started` index. Unread or stale speeds are unknown, so "fastest" keeps file order."""
+        while True:
+            if self.strategy == "fastest" and self.traffic_db:
+                try:
+                    db = sqlite3.connect(f"file:{Path(self.traffic_db).expanduser()}?mode=ro", uri=True, timeout=30)
+                    try:
+                        self.speeds, self.speeds_at = speeds(db, self.window_minutes), time.time()
+                    finally:
+                        db.close()
+                except Exception as error:  # noqa: BLE001 - the speeds go stale, so "fastest" keeps file order
+                    logging.warning(f"reading speeds failed: {type(error).__name__}")
+            time.sleep(SPEED_EVERY_S)
 
     def budget_left(self, alias):
         """USD left of the alias's "max_budget_usd" this month (at most 0 once reached), or None without
