@@ -638,7 +638,9 @@ class AccountInject:
     def start(self, alias, session, pinned=False, model=None):
         """The ONLY first-account selector, optionally serialized across proxy workers."""
         if self.affinity is not None:
-            return self.affinity.choose(self, alias, session, pinned, model)
+            # Parse the body before the shared row lock, never inside it.
+            known = model() if model and self.strategy == "fastest" else None
+            return self.affinity.choose(self, alias, session, pinned, lambda: known)
         return self._start(alias, session, pinned, model=model)
 
     def _start(self, alias, session, pinned=False, now=None, model=None):

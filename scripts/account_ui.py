@@ -443,7 +443,10 @@ class Dashboard:
         listed = part("providers", self.providers)
         providers = {"reachable": None if listed is None else False, "models": {}, "catalog": {},
                      "fallback_defaults": None, **(listed or {}), "loading": listed is None}
-        window = speed_options(cfg.get("balance", {}))[1]
+        try:
+            window = speed_options(cfg.get("balance", {}))[1]
+        except ValueError:  # a hand-edited bad balance must not take the whole dashboard down
+            window = 60
         measured = part(("speeds", cfg.get("traffic_db"), window), lambda: self.speeds(cfg, window), INSIGHTS_CACHE_S)
         accounts = []
         for alias, slot in cfg["accounts"].items():
