@@ -336,12 +336,13 @@ class Dashboard:
             "token_only": token_only,
             "error": None if token_only else error,
             "disabled": alias in cfg.get("disabled", []),
-            "spend_usd": self.spend(alias, cfg),
+            "spend_usd": self.spend(alias, cfg) if alias in cfg.get("max_budget_usd", {}) else None,
         }
 
     def spend(self, alias, cfg):
         """USD the proxy spent through the alias this month, as its "max_budget_usd" counts it;
-        None (unknown) without a traffic database."""
+        None (unknown) without a traffic database. Read only for keys and budgeted accounts: each read
+        is a month-long query."""
         db = self.database(cfg)
         try:
             return round(month_spend(db, alias), 4) if db else None

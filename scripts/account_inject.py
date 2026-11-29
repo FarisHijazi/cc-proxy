@@ -82,9 +82,11 @@ GrantsUnavailable, PostgresGrants, read_key, write_private_json = (
     _grants[n] for n in ("GrantsUnavailable", "PostgresGrants", "read_key", "write_private_json")
 )
 CodexKeeper, CODEX_NAME = _grants["CodexKeeper"], _grants["CODEX_NAME"]
-month_spend = runpy.run_path(str(Path(__file__).with_name("account_key_spend.py")))["month_spend"]
+_spend = runpy.run_path(str(Path(__file__).with_name("account_key_spend.py")))
+month_spend, month_start = _spend["month_spend"], _spend["month_start"]
 # A budgeted alias's month-to-date spend is re-read this often, off the event loop; older than
-# SPEND_STALE_S (or never read) is unknown, never zero.
+# SPEND_STALE_S (or never read) is unknown, never zero; a reading at or over the budget stays valid until the month
+# ends, because spend only grows inside a month.
 SPEND_EVERY_S = 10
 SPEND_STALE_S = 60
 # A below-ceiling reading older than this no longer proves the account is under its "failover_at" ceiling:
@@ -508,8 +510,10 @@ class AccountInject:
         """Against the alias's own "max_budget_usd": "over", "unknown" or "clear" (also when it has none)."""
         if alias not in self.budgets:
             return "clear"
-        left = self.budget_left(alias)
-        return "unknown" if left is None else "over" if left <= 0 else "clear"
+        spent, read_at = self.spend.get(alias, (None, 0))
+        if spent is not None and spent >= self.budgets[alias] and month_start(read_at) == month_start():
+            return "over"
+        return "clear" if self.budget_left(alias) is not None else "unknown"
 
     def key_member(self, alias):
         """The pool entry of a key, or None while its budget is used up or its spend is unknown."""

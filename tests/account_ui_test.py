@@ -181,6 +181,11 @@ def test_spend_is_read_for_subscription_accounts_too(tmp_path):
     db.close()
     assert board.spend("a", {"traffic_db": str(db_path)}) == pytest.approx(4.0), "1M input tokens at opus list price"
     assert board.spend("b", {"traffic_db": str(db_path)}) == 0
+    board.fetch = lambda alias, path: {}
+    board.last_reply = lambda alias, cfg: ({}, None)
+    budgeted = {"traffic_db": str(db_path), "max_budget_usd": {"a": 10}}
+    assert board.account("a", "1", budgeted)["spend_usd"] == pytest.approx(4.0)
+    assert board.account("b", "2", budgeted)["spend_usd"] is None, "no month-long query for an unbudgeted account"
 
 
 def test_the_global_chain_names_any_provider_and_keeps_per_family_overrides(tmp_path):

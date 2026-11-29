@@ -20,7 +20,7 @@ const ACCOUNTS = [
   { alias: "under@example.com", email: "under@example.com", slot: 2, usage: {}, spend_usd: 12.5 },
   { alias: "unknown@example.com", email: "unknown@example.com", slot: 3, usage: {}, spend_usd: null },
   { alias: "loading@example.com", email: "loading@example.com", slot: 4, usage: {}, spend_usd: null, loading: true },
-  { alias: "none@example.com", email: "none@example.com", slot: 5, usage: {}, spend_usd: 3 },
+  { alias: "none@example.com", email: "none@example.com", slot: 5, usage: {}, spend_usd: null },
 ];
 const card = (page, alias) => page.locator("#accounts .card", { hasText: alias });
 const text = async (page, alias) => (await card(page, alias).locator(".budget").innerText()).replace(/\s+/g, " ");
@@ -50,7 +50,7 @@ try {
   assert.doesNotMatch(await text(page, "unknown@example.com"), /\$0\.00|(^|[^0-9])0%/, "unknown is never shown as zero");
   assert.match(await text(page, "loading@example.com"), /Loading month-to-date spend/);
   assert.doesNotMatch(await text(page, "loading@example.com"), /unknown|of \$20/, "no verdict before spend loads");
-  assert.match(await text(page, "none@example.com"), /Max budget off.*\$3\.00 this month through the proxy · no budget set/);
+  assert.match(await text(page, "none@example.com"), /Max budget off.*Off: no budget\./);
   assert(await card(page, "none@example.com").locator("[data-budget]").isDisabled(), "field is inert while off");
   await page.unrouteAll();
 

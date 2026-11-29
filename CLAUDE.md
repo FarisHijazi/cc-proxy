@@ -328,9 +328,12 @@ It is not an exact budget: the crossing reply and in-flight requests overshoot.
 Per alias, subscription or Console key alike, `max_budget_usd` (`{alias: USD > 0}`, the dashboard's "Max budget";
 absent = none) caps what THIS proxy spent through it since the 1st, 00:00 UTC (`month_spend`, API list prices, so a
 subscription's figure is a USD equivalent). `AccountInject.standing()` combines it with `failover_at`: at/over either
-is "over" (dropped from pools and `_start`, pinned and preferred too); spend unknown or stale is "unknown", which
-demotes a subscription like an unknown ceiling and leaves a key out entirely (`key_member`). A pool member with a
-known budget carries `budget_usd` left, so the router skips any request that might not fit (below).
+is "over" (dropped from pools and `_start`, pinned and preferred too; a reading at/over the budget stays "over" until
+the month ends, since spend only grows); otherwise spend unknown or stale is "unknown", which demotes a subscription
+like an unknown ceiling and leaves a key out entirely (`key_member`). A pool member with a known budget carries
+`budget_usd` left, so the router skips any request that might not fit (below). Each spend read is a month-long query
+(about 2 minutes per alias on ftower's 25 GB DB while `flows_answered_account` is missing), so the dashboard reads
+spend only for keys and budgeted accounts.
 Never relay the pool header upstream, never retry after
 output, and never send a thread delta to another account (refuse so Claude Code
 resends history). Attempts with a fallback after them run inside

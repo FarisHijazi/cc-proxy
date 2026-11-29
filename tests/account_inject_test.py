@@ -1207,6 +1207,19 @@ def test_a_subscription_under_its_budget_stays_and_carries_what_is_left(monkeypa
     assert pool[0]["budget_usd"] == pytest.approx(0.5) and "budget_usd" not in pool[1]
 
 
+def test_a_reached_budget_outlives_a_stale_reading_until_the_month_ends(monkeypatch, tmp_path):
+    inject = subscription_budget(monkeypatch, tmp_path, None)
+    now = time.time()
+    inject.spend["a"] = (60.0, now - module.SPEND_STALE_S - 1)
+    inject.spend["b"] = (1.0, now - module.SPEND_STALE_S - 1)
+    inject.budgets["b"] = 50.0
+    if module.month_start(now - module.SPEND_STALE_S - 1) == module.month_start(now):
+        assert inject.standing("a") == "over", "spend only grows inside a month"
+    assert inject.standing("b") == "unknown", "an old reading under the budget proves nothing"
+    monkeypatch.setattr(module.time, "time", lambda: now + 32 * 86400)
+    assert inject.standing("a") == "unknown", "a new month resets the spend, so the old reading is unknown"
+
+
 def test_a_subscription_whose_spend_is_unknown_is_demoted_not_dropped(monkeypatch, tmp_path):
     inject = subscription_budget(monkeypatch, tmp_path, None)
     assert inject.standing("a") == "unknown"
