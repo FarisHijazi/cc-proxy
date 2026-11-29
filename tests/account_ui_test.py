@@ -3,7 +3,9 @@
 import io
 import json
 import runpy
+import sqlite3
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -24,7 +26,7 @@ def dashboard(tmp_path):
 def test_progressive_state_returns_controls_before_spend_finishes_and_coalesces_reads(tmp_path):
     path = tmp_path / "accounts.json"
     path.write_text(json.dumps({"main": "a", "accounts": {}, "api_key_accounts": {
-        "console": {"key": "fake", "preferred": True, "monthly_budget_usd": 180}}, "disabled": []}))
+        "console": {"key": "fake", "preferred": True}}, "max_budget_usd": {"console": 180}, "disabled": []}))
     board = ui["Dashboard"].__new__(ui["Dashboard"])
     board.accounts_file, board.api_base = path, None
     board.proxy = ui["urlsplit"]("http://127.0.0.1:9")
@@ -49,7 +51,7 @@ def test_progressive_state_returns_controls_before_spend_finishes_and_coalesces_
             current = board.state(progressive=True)
             assert current["accounts"][0]["spend_usd"] is None
         card = first["accounts"][0]
-        assert card["loading"] and card["budget_usd"] == 180 and card["preferred"]
+        assert card["loading"] and first["max_budget_usd"] == {"console": 180} and card["preferred"]
         assert reads == ["console"], "polls must not queue duplicate monthly scans"
         cfg = json.loads(path.read_text())
         cfg["disabled"] = ["console"]
@@ -99,6 +101,12 @@ def test_settings_are_saved_with_a_backup_and_other_keys_kept(tmp_path):
     {"failover_at": {"a": True}},
     {"failover_at": {"a": "20"}},
     {"failover_at": {"nobody": 20}},
+    {"max_budget_usd": {"a": 0}},
+    {"max_budget_usd": {"a": -1}},
+    {"max_budget_usd": {"a": True}},
+    {"max_budget_usd": {"a": "20"}},
+    {"max_budget_usd": {"a": float("inf")}},
+    {"max_budget_usd": {"nobody": 20}},
 ])
 def test_invalid_settings_are_refused_and_nothing_is_written(tmp_path, change):
     board, accounts = dashboard(tmp_path)
@@ -141,6 +149,44 @@ def test_failover_at_is_saved_per_account_cleared_and_never_applies_to_keys(tmp_
     with pytest.raises(TypeError):
         board.update({"failover_at": ["a"]})
     assert accounts.read_text() == before
+
+def test_max_budget_is_saved_per_account_or_key_and_cleared(tmp_path):
+    board, accounts = dashboard(tmp_path)
+    cfg = json.loads(accounts.read_text())
+    cfg["api_key_accounts"] = {"console": {"key": "fake"}}
+    accounts.write_text(json.dumps(cfg))
+    assert board.update({"max_budget_usd": {"a": 50, "console": 180.5}})["max_budget_usd"] == {"a": 50, "console": 180.5}
+    assert board.update({"max_budget_usd": {"a": None}})["max_budget_usd"] == {"console": 180.5}, "a patch touches only named aliases"
+    saved = board.update({"max_budget_usd": {"console": None}})
+    assert "max_budget_usd" not in saved, "no budgets leaves the key out"
+    assert saved["api_key_accounts"] == {"console": {"key": "fake"}}
+    before = accounts.read_text()
+    with pytest.raises(TypeError):
+        board.update({"max_budget_usd": ["a"]})
+    assert accounts.read_text() == before
+
+
+def test_spend_is_read_for_subscription_accounts_too(tmp_path):
+    board, _ = dashboard(tmp_path)
+    cfg = {"traffic_db": str(tmp_path / "missing.sqlite3")}
+    assert board.spend("a", cfg) is None, "no traffic database: unknown, never zero"
+    db_path = tmp_path / "traffic.sqlite3"
+    db = sqlite3.connect(db_path)
+    db.execute("CREATE TABLE flows (started REAL, status INTEGER, served_by TEXT, url TEXT, input_tokens INTEGER,"
+               " cache_read_tokens INTEGER, output_tokens INTEGER, cache_write_tokens INTEGER,"
+               " cache_write_1h_tokens INTEGER, response_body BLOB)")
+    db.execute("INSERT INTO flows VALUES (?, 200, 'a/claude-opus-5-5', '/v1/messages', 1000000, 0, 0, 0, 0, NULL)",
+               (time.time(),))
+    db.commit()
+    db.close()
+    assert board.spend("a", {"traffic_db": str(db_path)}) == pytest.approx(4.0), "1M input tokens at opus list price"
+    assert board.spend("b", {"traffic_db": str(db_path)}) == 0
+    board.fetch = lambda alias, path: {}
+    board.last_reply = lambda alias, cfg: ({}, None)
+    budgeted = {"traffic_db": str(db_path), "max_budget_usd": {"a": 10}}
+    assert board.account("a", "1", budgeted)["spend_usd"] == pytest.approx(4.0)
+    assert board.account("b", "2", budgeted)["spend_usd"] is None, "no month-long query for an unbudgeted account"
+
 
 def test_the_global_chain_names_any_provider_and_keeps_per_family_overrides(tmp_path):
     board, _ = dashboard(tmp_path)
@@ -369,7 +415,7 @@ def test_a_console_key_account_is_shown_and_toggled_but_its_key_never_leaves_the
     card = board.key_account("console", saved)
     assert card == {"alias": "console", "kind": "api_key", "preferred": True, "disabled": True,
                     "usage": {}, "usage_at": None, "token_only": False, "error": None,
-                    "slot": None, "email": None, "plan": "api key", "spend_usd": None, "budget_usd": None}
+                    "slot": None, "email": None, "plan": "api key", "spend_usd": None}
     assert "sk-ant" not in json.dumps(card)
     with pytest.raises(ValueError):
         board.update({"balance": {"strategy": "prefer", "prefer": "console"}})

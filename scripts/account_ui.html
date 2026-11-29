@@ -406,17 +406,28 @@ function meter(name, w) {
 const isRun = (t) => t === "accounts" || /^accounts:\d+$/.test(t);
 // Console API keys sit outside the draggable order: a preferred one leads every pool, the rest follow it.
 const subscriptions = () => state.accounts.filter((a) => a.kind !== "api_key");
-// Spend is only what this proxy sent through the key since the 1st (UTC); null means unknown, never zero.
-function keySpend(a) {
-  if (a.loading) return `<div class="small muted">Loading month-to-date spend…${a.budget_usd == null ? "" : ` · $${a.budget_usd.toFixed(2)} monthly budget still applies`}</div>`;
-  if (a.spend_usd == null) return `<div class="small muted">spend unknown: no traffic database to read it from${a.budget_usd == null ? "" : ` · $${a.budget_usd.toFixed(2)} monthly budget still applies`}</div>`;
-  const spent = `$${a.spend_usd.toFixed(2)}`;
-  if (a.budget_usd == null) return `<div class="small muted">${spent} this month through the proxy · no budget set</div>`;
-  const pct = Math.min(100, a.spend_usd / a.budget_usd * 100), level = pct >= 90 ? "bad" : pct >= 70 ? "warn" : "";
-  return `<div class="meter"><span class="muted">month</span>
-    <div class="track" title="Stops using the key before this budget; resets on the 1st, UTC"><div class="fill ${level}" style="width:${pct}%"></div></div>
-    <span>${Math.round(pct)}%</span></div>
-    <div class="small muted">${spent} of $${a.budget_usd.toFixed(2)} this month through the proxy; other users of the key are not counted</div>`;
+// Spend is only what this proxy sent through the alias since the 1st (UTC); null means unknown, never zero.
+const pendingBudgets = {};
+const usd = (n) => `$${n.toFixed(2)}`;
+function budgetOf(a) { return state.max_budget_usd?.[a.alias] ?? null; }
+function budgetRow(a) {
+  const budget = budgetOf(a), on = budget != null, label = esc(a.email || a.alias);
+  let status;
+  // Spend is read only for keys and budgeted accounts (each read is a month-long query).
+  if (!on && a.kind !== "api_key") status = "Off: no budget.";
+  else if (a.loading) status = "Loading month-to-date spend…";
+  else if (a.spend_usd == null) status = `Spend unknown: not read yet, or no traffic database.${on ? (a.kind === "api_key" ? " Not used until it is known." : " Tried after accounts known to be under their budget.") : ""}`;
+  else if (!on) status = `${usd(a.spend_usd)} this month through the proxy · no budget set`;
+  else status = `${usd(a.spend_usd)} of ${usd(budget)} this month through the proxy${a.spend_usd >= budget ? `: <span style="color:var(--warn)">budget reached, skipped even when pinned or preferred until the 1st (UTC)</span>` : ""}.`;
+  const pct = on && a.spend_usd != null ? Math.min(100, a.spend_usd / budget * 100) : null;
+  return `<div class="budget" style="margin-top:8px">
+    <div class="row"><span class="small">Max budget <strong>${on ? `${usd(budget)} a month` : "off"}</strong></span><span class="spacer"></span>
+      <input type="number" min="0.01" step="0.01" inputmode="decimal" style="width:8em" value="${on ? budget : ""}" placeholder="USD" data-budget="${esc(a.alias)}" aria-label="Max monthly budget in USD for ${label}" ${on ? "" : "disabled"}>
+      <label class="switch" title="${on ? "Leaves the pool once this proxy has spent this much through it this month" : "No budget"}"><input type="checkbox" data-budget-on="${esc(a.alias)}" ${on ? "checked" : ""}><span></span></label></div>
+    ${pct == null ? "" : `<div class="meter"><span class="muted">month</span>
+      <div class="track" title="Resets on the 1st, UTC"><div class="fill ${pct >= 90 ? "bad" : pct >= 70 ? "warn" : ""}" style="width:${pct}%"></div></div>
+      <span>${Math.round(pct)}%</span></div>`}
+    <div class="small muted">${status} Counted at API list prices from what this proxy sent; other users of the ${a.kind === "api_key" ? "key" : "account"} are not counted.</div></div>`;
 }
 function keyCard(a) {
   return `<div class="card ${a.disabled ? "off" : ""} ${a.preferred && !a.disabled ? "pref" : ""}">
@@ -431,9 +442,9 @@ function keyCard(a) {
         <span class="badge" title="Console API key: billed per token; falls back when its credit or spend limit runs out">api key</span>
       </div>
       <div class="small muted">${a.preferred ? "Before subscription accounts in unpinned pools." : "After subscription accounts in the Claude pool; other providers follow Routing."} Priority only changes order, not availability. Pinned sessions and existing fallback affinity still apply. Budget and upstream credit limits always apply; billing failures fall back.</div>
-      ${keySpend(a)}
+      ${budgetRow(a)}
       <div class="card-foot">
-        <span class="small muted">${a.disabled ? "Disabled: never tried" : a.budget_usd != null && a.spend_usd == null ? "Budget unknown: not usable" : a.budget_usd != null && a.spend_usd >= a.budget_usd ? "Budget reached: not usable" : "Enabled; upstream credit not verified"}</span><span class="spacer"></span>
+        <span class="small muted">${a.disabled ? "Disabled: never tried" : budgetOf(a) != null && !a.loading && a.spend_usd == null ? "Budget unknown: not usable" : budgetOf(a) != null && a.spend_usd >= budgetOf(a) ? "Budget reached: not usable" : "Enabled; upstream credit not verified"}</span><span class="spacer"></span>
         <label class="switch" title="${a.disabled ? "Off: never tried" : "In rotation"}"><input type="checkbox" data-alias="${esc(a.alias)}" ${a.disabled ? "" : "checked"}><span></span></label>
       </div></div>`;
 }
@@ -503,6 +514,8 @@ function ceilingRow(a) {
 }
 
 function renderAccounts() {
+  // A poll must not wipe a budget being typed.
+  if (document.activeElement?.matches?.("#accounts [data-budget]")) return;
   const b = state.balance, threshold = state.fallback.threshold ?? null, items = fallbackItems();
   const live = items.filter((x) => !x.off).length;
   let rank = 0;
@@ -538,6 +551,7 @@ function renderAccounts() {
       </div>
       ${accountBody(a)}
       ${ceilingRow(a)}
+      ${budgetRow(a)}
       <div class="card-foot">
         <span class="small muted">${off ? "off: never tried" : `#${n} of ${live}`} · Claude slot ${esc(a.slot)}</span><span class="spacer"></span>
         <button data-up="${i}" ${i === 0 ? "disabled" : ""} title="Try earlier">↑</button>
@@ -603,6 +617,25 @@ function renderAccounts() {
   $("accounts").querySelectorAll("[data-ceiling]").forEach((x) => {
     x.oninput = () => { $("accounts").querySelector(`[data-ceiling-label="${CSS.escape(x.dataset.ceiling)}"]`).textContent = x.value + "%"; };
     x.onchange = () => saveCeiling(x.dataset.ceiling, +x.value);
+  });
+  const saveBudget = async (alias, value) => {
+    pendingBudgets[alias] = value;
+    while (saving) await new Promise((resolve) => setTimeout(resolve, 50));
+    if (!Object.keys(pendingBudgets).length) return;
+    const change = {...pendingBudgets};
+    Object.keys(change).forEach((k) => delete pendingBudgets[k]);
+    await save({max_budget_usd: change});
+  };
+  // Switching a budget on only opens its field: nothing is saved until an amount is typed.
+  $("accounts").querySelectorAll("[data-budget-on]").forEach((x) => x.onchange = () => {
+    const field = $("accounts").querySelector(`[data-budget="${CSS.escape(x.dataset.budgetOn)}"]`);
+    if (x.checked) { field.disabled = false; field.focus(); } else saveBudget(x.dataset.budgetOn, null);
+  });
+  $("accounts").querySelectorAll("[data-budget]").forEach((x) => x.onchange = () => {
+    if (x.value === "") return;
+    if (!(+x.value > 0)) return showError("A budget must be a positive USD amount.");
+    x.blur();
+    saveBudget(x.dataset.budget, +x.value);
   });
   $("accounts").querySelectorAll("[data-backend]").forEach((x) => x.onchange = () => {
     const i = +x.dataset.backend, next = items.filter((_, j) => j !== i);

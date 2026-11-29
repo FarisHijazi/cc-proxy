@@ -1,4 +1,4 @@
-"""A Console key's month-to-date spend: official prices times each reply's exact usage."""
+"""An alias's month-to-date spend: official prices times each reply's exact usage."""
 
 import ast
 import calendar

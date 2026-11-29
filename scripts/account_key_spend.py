@@ -1,4 +1,4 @@
-"""Month-to-date spend of a Console API key, from the traffic database and official prices.
+"""Month-to-date spend of an account or Console API key alias, from the traffic database and official prices.
 
 Prices live only in `anthropic_prices.json` (the router reads the same file to estimate a request).
 Spend is what the proxy sent through the key; anything else using the same key is not seen here.

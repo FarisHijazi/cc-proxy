@@ -1146,7 +1146,7 @@ def test_a_malformed_key_account_is_refused(monkeypatch, tmp_path, key_accounts)
 
 
 def budgeted(monkeypatch, tmp_path, spend):
-    inject = with_key(monkeypatch, tmp_path, {"key": FAKE_KEY, "preferred": True, "monthly_budget_usd": 180},
+    inject = with_key(monkeypatch, tmp_path, {"key": FAKE_KEY, "preferred": True}, max_budget_usd={"console": 180},
                       traffic_db=str(tmp_path / "traffic.sqlite3"))
     if spend is not None:
         inject.spend["console"] = spend
@@ -1168,17 +1168,65 @@ def test_a_key_whose_spend_is_unknown_or_at_its_budget_is_left_out(monkeypatch, 
     assert pool[0]["primary"] is True, "the session's subscription owns the thread instead"
 
 
-@pytest.mark.parametrize("member", [{"monthly_budget_usd": 0}, {"monthly_budget_usd": -5}, {"monthly_budget_usd": "180"},
-                                    {"monthly_budget_usd": True}])
-def test_a_malformed_budget_is_refused(monkeypatch, tmp_path, member):
+@pytest.mark.parametrize("budgets", [{"a": 0}, {"a": -5}, {"a": "180"}, {"a": True}, ["a"]])
+def test_a_malformed_budget_is_refused(monkeypatch, tmp_path, budgets):
     with pytest.raises(ValueError):
-        with_key(monkeypatch, tmp_path, {"key": FAKE_KEY, **member}, traffic_db=str(tmp_path / "t.sqlite3"))
+        with_key(monkeypatch, tmp_path, {"key": FAKE_KEY}, max_budget_usd=budgets, traffic_db=str(tmp_path / "t.sqlite3"))
+
+
+def test_the_legacy_key_budget_is_refused_rather_than_silently_dropped(monkeypatch, tmp_path):
+    with pytest.raises(ValueError, match="max_budget_usd") as error:
+        with_key(monkeypatch, tmp_path, {"key": FAKE_KEY, "monthly_budget_usd": 180})
+    assert FAKE_KEY not in str(error.value)
 
 
 def test_a_budget_without_a_traffic_database_leaves_the_key_out_but_the_proxy_serving(monkeypatch, tmp_path):
     # deploy-main.py's canary drops traffic_db; refusing the file there (or on a restart) took mitmdump down.
-    inject = with_key(monkeypatch, tmp_path, {"key": FAKE_KEY, "preferred": True, "monthly_budget_usd": 180})
+    inject = with_key(monkeypatch, tmp_path, {"key": FAKE_KEY, "preferred": True}, max_budget_usd={"console": 180})
     assert [e["alias"] for e in pool_of(inject)[1]] == ["a", "b"]
+
+
+def subscription_budget(monkeypatch, tmp_path, spend, **config):
+    inject = with_key(monkeypatch, tmp_path, {"key": FAKE_KEY}, max_budget_usd={"a": 50},
+                      traffic_db=str(tmp_path / "traffic.sqlite3"), **config)
+    if spend is not None:
+        inject.spend["a"] = (spend, time.time())
+    return inject
+
+
+def test_a_subscription_at_its_budget_leaves_every_pool_pinned_or_preferred(monkeypatch, tmp_path):
+    inject = subscription_budget(monkeypatch, tmp_path, 50.0, balance={"strategy": "prefer", "prefer": "a"})
+    for placeholder in ("Bearer proxy-account-a", "Bearer proxy-account-a+pin"):
+        _, pool = pool_of(inject, placeholder)
+        assert [(e["alias"], e["primary"]) for e in pool] == [("b", True), ("console", False)]
+
+
+def test_a_subscription_under_its_budget_stays_and_carries_what_is_left(monkeypatch, tmp_path):
+    _, pool = pool_of(subscription_budget(monkeypatch, tmp_path, 49.5))
+    assert [e["alias"] for e in pool] == ["a", "b", "console"]
+    assert pool[0]["budget_usd"] == pytest.approx(0.5) and "budget_usd" not in pool[1]
+
+
+def test_a_reached_budget_outlives_a_stale_reading_until_the_month_ends(monkeypatch, tmp_path):
+    inject = subscription_budget(monkeypatch, tmp_path, None)
+    now = time.time()
+    inject.spend["a"] = (60.0, now - module.SPEND_STALE_S - 1)
+    inject.spend["b"] = (1.0, now - module.SPEND_STALE_S - 1)
+    inject.budgets["b"] = 50.0
+    if module.month_start(now - module.SPEND_STALE_S - 1) == module.month_start(now):
+        assert inject.standing("a") == "over", "spend only grows inside a month"
+    assert inject.standing("b") == "unknown", "an old reading under the budget proves nothing"
+    monkeypatch.setattr(module.time, "time", lambda: now + 32 * 86400)
+    assert inject.standing("a") == "unknown", "a new month resets the spend, so the old reading is unknown"
+
+
+def test_a_subscription_whose_spend_is_unknown_is_demoted_not_dropped(monkeypatch, tmp_path):
+    inject = subscription_budget(monkeypatch, tmp_path, None)
+    assert inject.standing("a") == "unknown"
+    assert [e["alias"] for e in pool_of(inject, "Bearer proxy-account-b")[1]] == ["b", "a", "console"]
+    _, own = pool_of(inject, "Bearer proxy-account-a", session="s2")
+    assert [e["alias"] for e in own] == ["a", "b", "console"], "the session's own account still answers"
+    assert "budget_usd" not in own[0]
 
 
 def bridge_reply(inject, flow, kind, *, from_client=False, injected=False):

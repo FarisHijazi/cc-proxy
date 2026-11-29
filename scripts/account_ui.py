@@ -140,6 +140,23 @@ def checked_failover_at(current, change, aliases):
     return result
 
 
+def checked_max_budget(current, change, aliases):
+    """Apply {account or key alias: positive USD a month, or None to clear} to "max_budget_usd"."""
+    if not isinstance(change, dict):
+        raise TypeError("max_budget_usd maps account aliases to a USD amount or null")
+    result = {a: usd for a, usd in current.items() if a in aliases}
+    for alias, usd in change.items():
+        if alias not in aliases:
+            raise ValueError(f"max_budget_usd names {alias!r}, which is not an account")
+        if usd is None:
+            result.pop(alias, None)
+        elif not isinstance(usd, bool) and isinstance(usd, (int, float)) and 0 < usd < 1e9:
+            result[alias] = usd
+        else:
+            raise ValueError("max_budget_usd must be a positive USD amount, or null")
+    return result
+
+
 def checked_session_models(current, change):
     """Apply {session id: model id, or None to clear} to the "session_models" mapping."""
     if not isinstance(change, dict):
@@ -319,25 +336,29 @@ class Dashboard:
             "token_only": token_only,
             "error": None if token_only else error,
             "disabled": alias in cfg.get("disabled", []),
+            "spend_usd": self.spend(alias, cfg) if alias in cfg.get("max_budget_usd", {}) else None,
         }
 
-    def key_account(self, alias, cfg):
-        """A Console API key in the pool: shown and switchable like an account, its key never leaves the file.
-        `spend_usd` is what the proxy spent through it this month; None (unknown) without a traffic database."""
-        member = cfg["api_key_accounts"][alias]
+    def spend(self, alias, cfg):
+        """USD the proxy spent through the alias this month, as its "max_budget_usd" counts it;
+        None (unknown) without a traffic database. Read only for keys and budgeted accounts: each read
+        is a month-long query."""
         db = self.database(cfg)
         try:
-            spent = round(month_spend(db, alias), 4) if db else None
+            return round(month_spend(db, alias), 4) if db else None
         finally:
             if db:
                 db.close()
+
+    def key_account(self, alias, cfg):
+        """A Console API key in the pool: shown and switchable like an account, its key never leaves the file."""
+        member = cfg["api_key_accounts"][alias]
         return {
             "alias": alias, "kind": "api_key", "slot": None, "email": None, "plan": "api key",
             "preferred": member.get("preferred") is True,
             "usage": {}, "usage_at": None, "token_only": False, "error": None,
             "disabled": alias in cfg.get("disabled", []),
-            "spend_usd": spent,
-            "budget_usd": member.get("monthly_budget_usd"),
+            "spend_usd": self.spend(alias, cfg),
         }
 
     def recorded_provider_usage(self, cfg):
@@ -415,12 +436,12 @@ class Dashboard:
         accounts = []
         for alias, slot in cfg["accounts"].items():
             value = part(("account", alias), lambda a=alias, s=slot: self.account(a, s, cfg))
-            accounts.append({"alias": alias, "slot": slot, "usage": {}, "loading": value is None,
+            accounts.append({"alias": alias, "slot": slot, "usage": {}, "spend_usd": None, "loading": value is None,
                              **(value or {}), "disabled": alias in cfg.get("disabled", [])})
         for alias, member in cfg.get("api_key_accounts", {}).items():
             value = part(("key", alias), lambda a=alias: self.key_account(a, cfg))
             accounts.append({"alias": alias, "kind": "api_key", "usage": {}, "spend_usd": None,
-                             "loading": value is None, **(value or {}), "budget_usd": member.get("monthly_budget_usd"),
+                             "loading": value is None, **(value or {}),
                              "preferred": member.get("preferred") is True, "disabled": alias in cfg.get("disabled", [])})
         if providers.get("loading"):
             quota = recorded = None
@@ -443,6 +464,7 @@ class Dashboard:
             "renamed": cfg.get("renamed", {}),
             "fallback": cfg.get("fallback", {}),
             "failover_at": cfg.get("failover_at", {}),
+            "max_budget_usd": cfg.get("max_budget_usd", {}),
             "session_models": cfg.get("session_models", {}),
             "api_base": self.api_base,
             "api_keys": [{k: v for k, v in key.items() if k != "sha256"} for key in cfg.get("api_keys", [])],
@@ -675,6 +697,13 @@ class Dashboard:
                 cfg["failover_at"] = failover_at
             else:
                 cfg.pop("failover_at", None)
+        if "max_budget_usd" in change:
+            budgets = checked_max_budget(cfg.get("max_budget_usd", {}), change["max_budget_usd"],
+                                         {*aliases, *cfg.get("api_key_accounts", {})})
+            if budgets:
+                cfg["max_budget_usd"] = budgets
+            else:
+                cfg.pop("max_budget_usd", None)
         if "session_models" in change:
             session_models = checked_session_models(cfg.get("session_models", {}), change["session_models"])
             if session_models:

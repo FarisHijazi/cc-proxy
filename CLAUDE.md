@@ -324,7 +324,16 @@ left. Readings are per proxy process (lost on restart, not shared between affini
 a reply without a reset header is assumed to last the full window. Reply headers carry only 5h/7d (measured);
 model-specific weekly windows are dashboard-only. "Unknown" (no reading, or a below-ceiling reading older than
 `USAGE_FRESH_S` with no reset since) demotes only accounts other than the session's own, never reads as 0%.
-It is not an exact budget: the crossing reply and in-flight requests overshoot. Console API keys keep their dollar budget only.
+It is not an exact budget: the crossing reply and in-flight requests overshoot.
+Per alias, subscription or Console key alike, `max_budget_usd` (`{alias: USD > 0}`, the dashboard's "Max budget";
+absent = none) caps what THIS proxy spent through it since the 1st, 00:00 UTC (`month_spend`, API list prices, so a
+subscription's figure is a USD equivalent). `AccountInject.standing()` combines it with `failover_at`: at/over either
+is "over" (dropped from pools and `_start`, pinned and preferred too; a reading at/over the budget stays "over" until
+the month ends, since spend only grows); otherwise spend unknown or stale is "unknown", which demotes a subscription
+like an unknown ceiling and leaves a key out entirely (`key_member`). A pool member with a known budget carries
+`budget_usd` left, so the router skips any request that might not fit (below). Each spend read is a month-long query
+(about 2 minutes per alias on ftower's 25 GB DB while `flows_answered_account` is missing), so the dashboard reads
+spend only for keys and budgeted accounts.
 Never relay the pool header upstream, never retry after
 output, and never send a thread delta to another account (refuse so Claude Code
 resends history). Attempts with a fallback after them run inside
@@ -338,15 +347,16 @@ emails (pattern shared by the three launcher scripts); the proxy file's `renamed
 that running sessions still send. A client's `main` sets the login claude.ai sees (artifacts,
 Remote Control, `/usage`); `balance.prefer` only picks inference. Read
 `docs/devlog/claude_20261024-quota-fallback.md` on demand (plain path).
-Console API keys: the `--serve` accounts file's `api_key_accounts` (`{alias: {"key", "preferred",
-"monthly_budget_usd"}}`, never in the repo or a client) adds pool members of kind `api_key`. A `preferred` key leads
+Console API keys: the `--serve` accounts file's `api_key_accounts` (`{alias: {"key", "preferred"}}`, never in the
+repo or a client; a leftover `monthly_budget_usd` is refused: it moved to `max_budget_usd`) adds pool members of kind `api_key`. A `preferred` key leads
 every unpinned pool and owns the thread (`primary`); `balance` still orders the subscriptions after it; other keys
 go after them. `account_inject` never puts a key on the request itself, only in the pool; `PoolAccount::sign` sends
 it as `x-api-key` without `Authorization`, with `accept-encoding: identity` (Claude Code's OAuth betas and body
 fields were measured to work with a key). **Budget:** `scripts/account_key_spend.py` prices each answered reply
 (traffic DB `*_tokens` columns, incl. `cache_write_tokens`/`cache_write_1h_tokens`) with `scripts/anthropic_prices.json`,
-the only price table (the router `include_str!`s it). `account_inject` re-reads the month's spend every 10 s off the
-event loop and leaves the key out while it is unknown, older than a minute or at the budget; otherwise the pool
+the only price table (the router `include_str!`s it). `account_inject` re-reads every budgeted alias's month spend
+every 10 s off the event loop (one thread, started when the file first has a budget); older than a minute is unknown.
+A budgeted key is left out while its spend is unknown or at the budget; otherwise the pool
 member carries `budget_usd` left, and `key_budget::estimate_usd` (whole prompt at the 1-hour cache-write price plus
 up to 8,192 output tokens) skips any request that might not fit. Spend is only what the proxy sent: other users of
 the key are invisible (Anthropic's cost report needs an Admin key). A key's `billing_error`, a 400 saying its credit
@@ -433,7 +443,7 @@ The Nix-pinned compiler still needs atomic `fetch_update`; keep its deprecation 
 Clients: `scripts/claude-accounts` reads `via` (tried in order by `reach()`, wstunnel `tunnel` entries) and `via_ca`
 from the accounts file; profiles are cached a day in `<state>/profiles.json`. Run Python tests with `uv run --no-project`.
 Dashboard: `scripts/account_ui.py` + `account_ui.html` (stdlib server, no build). It writes only `order`, `balance`,
-`disabled`, `traffic_days`, `fallback`, `failover_at`, `session_models`, `api_keys`, and existing `api_key_accounts` members' `preferred` boolean in the accounts file (privately: it may hold a Console key); usage comes through the proxy with placeholders. The Accounts view's Console API key priority selector changes ordering only; it never edits keys/budgets or implies upstream credit is available. `disabled` accounts are
+`disabled`, `traffic_days`, `fallback`, `failover_at`, `max_budget_usd`, `session_models`, `api_keys`, and existing `api_key_accounts` members' `preferred` boolean in the accounts file (privately: it may hold a Console key); usage comes through the proxy with placeholders. The Accounts view's Console API key priority selector changes ordering only; it never edits keys or budgets or implies upstream credit is available. `disabled` accounts are
 skipped by `AccountInject.pool()`/`start()`. See `docs/devlog/claude_20261027-dashboard.md` (plain path).
 The browser uses `/api/state?progressive=1`: config and controls arrive first; account usage, key spend,
 model catalog and vendor quota settle independently through the existing dashboard cache with one
