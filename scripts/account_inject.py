@@ -83,8 +83,8 @@ GrantsUnavailable, PostgresGrants, read_key, write_private_json = (
 )
 CodexKeeper, CODEX_NAME = _grants["CodexKeeper"], _grants["CODEX_NAME"]
 month_spend = runpy.run_path(str(Path(__file__).with_name("account_key_spend.py")))["month_spend"]
-# A budgeted key's month-to-date spend is re-read this often, off the event loop; older than
-# SPEND_STALE_S (or never read) leaves the key out of the pool, because unknown spend is not zero.
+# A budgeted alias's month-to-date spend is re-read this often, off the event loop; older than
+# SPEND_STALE_S (or never read) is unknown, never zero.
 SPEND_EVERY_S = 10
 SPEND_STALE_S = 60
 # A below-ceiling reading older than this no longer proves the account is under its "failover_at" ceiling:
@@ -285,26 +285,31 @@ class PostgresAffinity:
 
 
 def key_accounts(section, accounts):
-    """The accounts file's "api_key_accounts": {alias: {"key", "preferred", "monthly_budget_usd"}}.
-    Errors never quote a key."""
+    """The accounts file's "api_key_accounts": {alias: {"key", "preferred"}}. Errors never quote a key."""
     if not isinstance(section, dict):
         raise ValueError("api_key_accounts maps aliases to {key, preferred}")
-    keys, preferred, budgets = {}, [], {}
+    keys, preferred = {}, []
     for alias, member in section.items():
         if not ALIAS.fullmatch(alias) or alias in accounts:
             raise ValueError(f"api_key_accounts alias {alias!r} is invalid or also a subscription account")
         if not isinstance(member, dict) or not isinstance(member.get("key"), str) \
                 or not CONSOLE_KEY.fullmatch(member["key"]) or not isinstance(member.get("preferred", False), bool):
             raise ValueError(f"api_key_accounts {alias!r} needs a single-token key and a boolean preferred")
+        if "monthly_budget_usd" in member:
+            raise ValueError(f"api_key_accounts {alias!r} monthly_budget_usd moved to max_budget_usd")
         keys[alias] = member["key"]
         if member.get("preferred"):
             preferred.append(alias)
-        budget = member.get("monthly_budget_usd")
-        if budget is not None:
-            if isinstance(budget, bool) or not isinstance(budget, (int, float)) or budget <= 0:
-                raise ValueError(f"api_key_accounts {alias!r} monthly_budget_usd must be a positive number")
-            budgets[alias] = float(budget)
-    return keys, preferred, budgets
+    return keys, preferred
+
+
+def max_budgets(section):
+    """The accounts file's "max_budget_usd": {account or key alias: positive USD this proxy may spend a month}."""
+    if not isinstance(section, dict) or not all(
+            isinstance(alias, str) and not isinstance(usd, bool) and isinstance(usd, (int, float)) and usd > 0
+            for alias, usd in section.items()):
+        raise ValueError("max_budget_usd maps aliases to a positive USD amount")
+    return {alias: float(usd) for alias, usd in section.items()}
 
 
 def failover_ceilings(section):
@@ -358,7 +363,7 @@ class AccountInject:
         self.api_keys, self.main = {}, None
         # alias -> Console API key, and the aliases tried before any subscription ("api_key_accounts").
         self.keys, self.preferred = {}, []
-        # alias -> monthly USD cap, and alias -> (USD spent this month, when it was read).
+        # alias -> monthly USD cap ("max_budget_usd"), and alias -> (USD spent this month, when it was read).
         self.budgets, self.spend, self.spend_thread = {}, {}, None
         # alias -> {window: (utilization %, reset epoch, seen epoch)}, each window from the latest reply carrying it.
         self.usage = {}
@@ -412,9 +417,6 @@ class AccountInject:
             self.read_accounts(Path(ctx.options.proxy_accounts_file))
         except (OSError, ValueError, KeyError, AttributeError):
             raise exceptions.OptionsError("Invalid proxy accounts file") from None
-        if self.budgets and self.spend_thread is None:
-            self.spend_thread = threading.Thread(target=self.track_spend, daemon=True, name="key-spend")
-            self.spend_thread.start()
         if self.grants is not None:
             try:
                 self.grants.reconcile_all()
@@ -458,7 +460,11 @@ class AccountInject:
             raise ValueError("session_models maps session ids to model ids")
         self.session_models = dict(session_models)
         self.api_keys = {k["sha256"]: k["name"] for k in data.get("api_keys", [])}
-        self.keys, self.preferred, self.budgets = key_accounts(data.get("api_key_accounts", {}), accounts)
+        self.keys, self.preferred = key_accounts(data.get("api_key_accounts", {}), accounts)
+        self.budgets = max_budgets(data.get("max_budget_usd", {}))
+        if self.budgets and self.spend_thread is None:
+            self.spend_thread = threading.Thread(target=self.track_spend, daemon=True, name="spend")
+            self.spend_thread.start()
         self.main = data.get("main")
         if not set(self.renamed.values()) <= set(self.accounts):
             raise ValueError("renamed must point at configured aliases")
@@ -472,8 +478,8 @@ class AccountInject:
         ).expanduser()
 
     def track_spend(self):
-        """Keep each budgeted key's month-to-date spend fresh, reading the traffic database read-only.
-        Without one the spend stays unknown, so a budgeted key is never used; the proxy still serves."""
+        """Keep each budgeted alias's month-to-date spend fresh, reading the traffic database read-only.
+        Without one the spend stays unknown; the proxy still serves."""
         while True:
             if not self.traffic_db:
                 time.sleep(SPEND_EVERY_S)
@@ -486,20 +492,32 @@ class AccountInject:
                         self.spend[alias] = (month_spend(db, alias), time.time())
                 finally:
                     db.close()
-            except Exception as error:  # noqa: BLE001 - the spend goes stale and the key leaves the pool
-                logging.warning(f"reading key spend failed: {type(error).__name__}")
+            except Exception as error:  # noqa: BLE001 - the spend goes stale, so it reads as unknown
+                logging.warning(f"reading spend failed: {type(error).__name__}")
             time.sleep(SPEND_EVERY_S)
+
+    def budget_left(self, alias):
+        """USD left of the alias's "max_budget_usd" this month (at most 0 once reached), or None without
+        a budget or while its spend is unknown or stale."""
+        spent, read_at = self.spend.get(alias, (None, 0))
+        if alias not in self.budgets or spent is None or time.time() - read_at > SPEND_STALE_S:
+            return None
+        return round(self.budgets[alias] - spent, 6)
+
+    def budget_standing(self, alias):
+        """Against the alias's own "max_budget_usd": "over", "unknown" or "clear" (also when it has none)."""
+        if alias not in self.budgets:
+            return "clear"
+        left = self.budget_left(alias)
+        return "unknown" if left is None else "over" if left <= 0 else "clear"
 
     def key_member(self, alias):
         """The pool entry of a key, or None while its budget is used up or its spend is unknown."""
-        member = {"alias": alias, "kind": "api_key", "api_key": self.keys[alias], "primary": False}
-        if alias not in self.budgets:
-            return member
-        spent, read_at = self.spend.get(alias, (None, 0))
-        if spent is None or time.time() - read_at > SPEND_STALE_S or spent >= self.budgets[alias]:
+        if self.budget_standing(alias) != "clear":
             return None
-        member["budget_usd"] = round(self.budgets[alias] - spent, 6)
-        return member
+        left = self.budget_left(alias)
+        return {"alias": alias, "kind": "api_key", "api_key": self.keys[alias], "primary": False,
+                **({} if left is None else {"budget_usd": left})}
 
     def reload_accounts(self):
         # Added accounts join the fallback pool without restarting the proxy.
@@ -614,7 +632,7 @@ class AccountInject:
         A preferred Console key goes before them all (except when pinned), other keys after."""
         alias = self.start(alias, session, pinned)
         names = [alias, *(a for a in self.accounts if a != alias and a not in self.disabled)]
-        # An account at its own "failover_at" ceiling is not offered at all, pinned or preferred alike.
+        # An account at its own "failover_at" ceiling or "max_budget_usd" is not offered at all, pinned or preferred alike.
         # One whose standing is unknown goes after those known to be under it, and accounts at the
         # global usage threshold go last: still a fallback, never a first choice.
         # The starting account keeps "primary", so its thread deltas never move.
@@ -635,8 +653,9 @@ class AccountInject:
             if self.unusable.get(name, 0) > time.time():
                 continue
             try:
+                left = self.budget_left(name)
                 pool.append({"alias": name, "authorization": "Bearer " + self.token(name),
-                             "primary": name == alias or inherit})
+                             "primary": name == alias or inherit, **({} if left is None else {"budget_usd": left})})
                 inherit = False
             except StillFetching as error:
                 fetching = error  # not broken: it joins the pool once its fetch lands
@@ -654,6 +673,12 @@ class AccountInject:
             used >= float(threshold) and reset > now for used, reset, _ in self.usage.get(alias, {}).values())
 
     def standing(self, alias):
+        """Against the account's own "max_budget_usd" and "failover_at" ceiling: "over" if either is reached,
+        else "unknown" if either cannot be told, else "clear"."""
+        found = {self.budget_standing(alias), self.ceiling_standing(alias)}
+        return next(s for s in ("over", "unknown", "clear") if s in found)
+
+    def ceiling_standing(self, alias):
         """Against the account's own "failover_at" ceiling: "over", "unknown" or "clear" (also when it has none).
         Over means a provider-reported window is at or above it; the reply that crossed it, and requests
         already in flight, still went through, so this is a ceiling on routing, not an exact budget."""

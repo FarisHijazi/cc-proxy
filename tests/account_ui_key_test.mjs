@@ -13,7 +13,7 @@ const { chromium } = createRequire(join(root, "x.js"))("playwright");
 const html = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../scripts/account_ui.html"), "utf8");
 
 const KEY = { alias: "console-key", kind: "api_key", preferred: true, slot: null, email: null, plan: "api key",
-  usage: {}, usage_at: null, token_only: false, error: null, disabled: false, spend_usd: 150.5, budget_usd: 180 };
+  usage: {}, usage_at: null, token_only: false, error: null, disabled: false, spend_usd: 150.5 };
 const ACCOUNTS = [
   { alias: "a@example.com", email: "a@example.com", slot: 1, usage: {} },
   { alias: "b@example.com", email: "b@example.com", slot: 2, usage: {} },
@@ -27,7 +27,7 @@ try {
   let accounts = structuredClone(ACCOUNTS), releaseState;
   const firstState = new Promise((resolve) => { releaseState = resolve; });
   const state = () => ({
-    accounts, balance: { strategy: "prefer", prefer: "a@example.com" }, strategies: ["session", "prefer"], fallback: {},
+    accounts, balance: { strategy: "prefer", prefer: "a@example.com" }, strategies: ["session", "prefer"], fallback: {}, max_budget_usd: { "console-key": 180 },
     fallback_defaults: { chains: { claude: ["accounts", "codex"] }, tiers: [] },
     providers: { reachable: true, models: { codex: ["gpt-6.1-sol"] }, catalog: { codex: { label: "Codex", family: "codex", models: ["gpt-6.1-sol"] } } },
     proxy: { address: "x:1", up: true }, db: { path: null, bytes: 0, disk_free: 1 }, traffic_days: null,
@@ -66,7 +66,7 @@ try {
   await page.waitForFunction(() => document.querySelectorAll("#accounts .card").length > 0);
   assert.deepEqual(posts[0].order, ["b@example.com", "a@example.com"], "the key never enters the account order");
 
-  await first.locator(".switch span").click();
+  await first.locator(".card-foot .switch span").click();
   await page.waitForFunction(() => document.querySelector("#accounts .card").classList.contains("off"));
   assert.deepEqual(posts[1].disabled, ["console-key"], "the switch turns the key off");
 

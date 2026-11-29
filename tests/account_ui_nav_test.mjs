@@ -27,9 +27,9 @@ async function open(browser, size, { defaults = DEFAULTS, failFirst = false, sta
   const state = () => ({
     accounts: [{ alias: "a@example.com", email: "a@example.com", slot: 1, usage: {}, loading: progressive },
       ...(progressiveCase ? [{alias: "console", kind: "api_key", usage: {}, loading: progressive,
-        spend_usd: progressive ? null : 12.5, budget_usd: 180, preferred: false}] : [])], balance: { strategy: "session" },
+        spend_usd: progressive ? null : 12.5, preferred: false}] : [])], balance: { strategy: "session" },
     pending: progressive ? ["providers", "quota", "provider_usage"] : [],
-    strategies: ["session"], traffic_days: null, fallback, fallback_defaults: defaults,
+    strategies: ["session"], traffic_days: null, fallback, fallback_defaults: defaults, max_budget_usd: { console: 180 },
     providers: { loading: progressive, reachable: progressive ? null : true, models: { anthropic: ["claude-opus-5-5"], codex: ["gpt-6.1-sol"], cursor: [], "cursor-cli": [], gemini: [], kimi: [], grok: [] }, fallback_defaults: defaults },
     proxy: { address: "x:1", up: true }, db: { path: null, bytes: 0, disk_free: 1 },
   });
@@ -66,7 +66,7 @@ try {
     assert.match(await page.locator('#models').innerText(), /Loading/);
     assert.doesNotMatch(await page.locator('#accounts').innerText(), /no usage reported|\$0\.00|router unreachable/);
     assert.match(await page.locator('#accounts').innerText(), /Loading month-to-date spend/);
-    assert.match(await page.locator('#accounts').innerText(), /180\.00 monthly budget/);
+    assert.match(await page.locator('#accounts').innerText(), /Max budget \$180\.00 a month/);
     assert.equal(await page.locator('#accounts input[data-alias="console"]').isEnabled(), true);
     assert(!seen.some(p => ["/api/usage", "/api/sessions", "/api/traffic", "/api/stats"].includes(p)), "hidden views must not scan on startup");
     settle();
