@@ -192,10 +192,12 @@ impl Drop for Upstream {
     }
 }
 
-/// Anthropic stand-in: any bearer starting with `Bearer dead` is out of quota, and
-/// `Bearer basic` has no `claude-mythos-*` models.
 /// Anthropic compresses a reply whenever the client accepts gzip, as Claude Code does.
-fn like_anthropic(gzip: bool, content_type: &'static str, body: String) -> axum::response::Response {
+fn like_anthropic(
+    gzip: bool,
+    content_type: &'static str,
+    body: String,
+) -> axum::response::Response {
     if !gzip {
         return ([("content-type", content_type)], body).into_response();
     }
@@ -203,9 +205,15 @@ fn like_anthropic(gzip: bool, content_type: &'static str, body: String) -> axum:
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     encoder.write_all(body.as_bytes()).unwrap();
     let compressed = encoder.finish().unwrap();
-    ([("content-type", content_type), ("content-encoding", "gzip")], compressed).into_response()
+    (
+        [("content-type", content_type), ("content-encoding", "gzip")],
+        compressed,
+    )
+        .into_response()
 }
 
+/// Anthropic stand-in: any bearer starting with `Bearer dead` is out of quota, and
+/// `Bearer basic` has no `claude-mythos-*` models.
 async fn anthropic_upstream() -> Upstream {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let flaky = Arc::new(AtomicBool::new(false));
