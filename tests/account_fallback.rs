@@ -306,6 +306,17 @@ fn sse_reply(name: &str) -> String {
     match name {
         "done" => format!("{SSE_START}{SSE_END}"),
         "spaced-refusal" => format!("{SSE_START}{}{stop}", delta("refusal")),
+        "safeguards" => format!(
+            "{SSE_START}event: ping\ndata: {{\"type\":\"ping\"}}\n\nevent: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"refusal\",\"stop_details\":{{\"type\":\"refusal\",\"category\":\"general_harms\"}}}},\"usage\":{{\"output_tokens\":0}}}}\n\n{stop}"
+        ),
+        "text" | "late-refusal" => format!(
+            "{SSE_START}event: ping\ndata: {{\"type\":\"ping\"}}\n\nevent: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\nevent: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"hi\"}}}}\n\nevent: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n{}{stop}",
+            delta(if name == "text" {
+                "end_turn"
+            } else {
+                "refusal"
+            })
+        ),
         "spaced-done" => format!("{SSE_START}{}{stop}", delta("end_turn")),
         "truncated" => format!("{SSE_START}{}", delta("end_turn")),
         "unterminated" => format!(
@@ -1895,4 +1906,181 @@ async fn a_conversation_returns_to_its_requested_model_once_that_model_recovers(
         ["kimi-k3.1-pro"; 4],
         "kimi is asked first on every turn"
     );
+}
+
+const ON_REFUSAL: &str = r#"{"on_refusal":["glm-5.4","kimi-k3.1-pro"]}"#;
+
+/// One streamed (or JSON) turn: status, served-by header, raw reply bytes.
+async fn refusal_turn(
+    router: Router,
+    token: &str,
+    policy: Option<&str>,
+    stream: bool,
+) -> (StatusCode, String, Vec<u8>) {
+    let mut payload = hi("claude-opus-5-5");
+    payload["stream"] = json!(stream);
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/v1/messages")
+        .header("content-type", "application/json")
+        .header(POOL, pool(&[("a1", token), ("a2", "live-a2")]));
+    if let Some(policy) = policy {
+        request = request.header(POLICY, policy);
+    }
+    let response = router
+        .oneshot(request.body(Body::from(payload.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let served = response
+        .headers()
+        .get("x-claude-codex-served-by")
+        .map(|value| value.to_str().unwrap().to_string())
+        .unwrap_or_default();
+    let body = axum::body::to_bytes(response.into_body(), 100_000)
+        .await
+        .unwrap();
+    (status, served, body.to_vec())
+}
+
+fn refusal_gateway(
+    base: &str,
+    glm: StatusCode,
+    kimi: StatusCode,
+) -> (Router, Arc<Stub>, Arc<Stub>) {
+    let glm = stub("zai", "glm-5.4", glm);
+    let kimi = stub("kimi", "kimi-k3.1-pro", kimi);
+    (gateway(base, vec![glm.clone(), kimi.clone()]), glm, kimi)
+}
+
+#[tokio::test]
+async fn a_refusal_before_content_is_rerun_on_the_first_refusal_model() {
+    for (token, stream) in [
+        ("sse-safeguards", true),
+        ("sse-spaced-refusal", true),
+        ("refuse", false),
+    ] {
+        let upstream = anthropic_upstream().await;
+        let (router, glm, kimi) = refusal_gateway(&upstream.base, StatusCode::OK, StatusCode::OK);
+        let (status, served, body) = refusal_turn(router, token, Some(ON_REFUSAL), stream).await;
+        assert_eq!(status, StatusCode::OK, "{token}");
+        assert_eq!(served, "zai/glm-5.4", "{token}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["servedBy"],
+            "zai"
+        );
+        assert_eq!(*glm.seen.lock().unwrap(), ["glm-5.4"]);
+        assert!(kimi.seen.lock().unwrap().is_empty());
+        assert_eq!(
+            seen_auths(&upstream),
+            [format!("Bearer {token}")],
+            "neither retried nor sent to another account"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_failing_refusal_model_hands_over_to_the_next() {
+    for failure in [StatusCode::TOO_MANY_REQUESTS, StatusCode::BAD_REQUEST] {
+        let upstream = anthropic_upstream().await;
+        let (router, glm, kimi) = refusal_gateway(&upstream.base, failure, StatusCode::OK);
+        let (status, served, _) =
+            refusal_turn(router, "sse-safeguards", Some(ON_REFUSAL), true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(served, "kimi/kimi-k3.1-pro");
+        assert_eq!(glm.seen.lock().unwrap().len(), 1);
+        assert_eq!(*kimi.seen.lock().unwrap(), ["kimi-k3.1-pro"]);
+    }
+}
+
+#[tokio::test]
+async fn when_every_refusal_model_fails_the_original_refusal_is_returned_unchanged() {
+    for (token, stream) in [("sse-safeguards", true), ("refuse", false)] {
+        let upstream = anthropic_upstream().await;
+        let (router, _, kimi) = refusal_gateway(
+            &upstream.base,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::TOO_MANY_REQUESTS,
+        );
+        let (status, served, body) =
+            refusal_turn(router.clone(), token, Some(ON_REFUSAL), stream).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(served, "a1/claude-opus-5-5");
+        assert_eq!(kimi.seen.lock().unwrap().len(), 1);
+        let (_, _, direct) = refusal_turn(router, token, None, stream).await;
+        assert_eq!(
+            body, direct,
+            "{token}: the refusal reached the client byte for byte"
+        );
+        if stream {
+            assert_eq!(body, sse_reply("safeguards").into_bytes());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_after_content_or_without_configuration_passes_through_unchanged() {
+    for (token, policy) in [
+        ("sse-late-refusal", Some(ON_REFUSAL)),
+        ("sse-safeguards", None),
+        ("sse-safeguards", Some(r#"{"on_refusal":[]}"#)),
+    ] {
+        let upstream = anthropic_upstream().await;
+        let (router, glm, kimi) = refusal_gateway(&upstream.base, StatusCode::OK, StatusCode::OK);
+        let (status, served, body) = refusal_turn(router, token, policy, true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(served, "a1/claude-opus-5-5");
+        assert_eq!(
+            body,
+            sse_reply(token.strip_prefix("sse-").unwrap()).into_bytes()
+        );
+        assert!(glm.seen.lock().unwrap().is_empty() && kimi.seen.lock().unwrap().is_empty());
+    }
+    let upstream = anthropic_upstream().await;
+    let (router, glm, _) = refusal_gateway(&upstream.base, StatusCode::OK, StatusCode::OK);
+    let (_, served, body) = refusal_turn(router, "refuse", None, false).await;
+    assert_eq!(served, "a1/claude-opus-5-5");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["stop_reason"],
+        "refusal"
+    );
+    assert!(glm.seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn normal_replies_stay_byte_identical_with_refusal_models_configured() {
+    for (token, stream) in [("sse-text", true), ("sse-done", true), ("live-a1", false)] {
+        let upstream = anthropic_upstream().await;
+        let (router, glm, _) = refusal_gateway(&upstream.base, StatusCode::OK, StatusCode::OK);
+        let (status, served, held) =
+            refusal_turn(router.clone(), token, Some(ON_REFUSAL), stream).await;
+        let (_, _, direct) = refusal_turn(router, token, None, stream).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(served, "a1/claude-opus-5-5");
+        assert_eq!(held, direct, "{token}");
+        if let Some(name) = token.strip_prefix("sse-") {
+            assert_eq!(held, sse_reply(name).into_bytes());
+        }
+        assert!(glm.seen.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_refused_thread_delta_is_never_sent_to_a_refusal_model() {
+    let upstream = anthropic_upstream().await;
+    let (router, glm, _) = refusal_gateway(&upstream.base, StatusCode::OK, StatusCode::OK);
+    let (status, _) = send_with(
+        router,
+        "claude-opus-5-5",
+        Some(pool(&[("a1", "refuse")])),
+        true,
+        Some(serde_json::from_str(ON_REFUSAL).unwrap()),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "Claude Code resends the full history"
+    );
+    assert!(glm.seen.lock().unwrap().is_empty());
 }

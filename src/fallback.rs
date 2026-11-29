@@ -16,7 +16,10 @@
 //! A pool member may be a Console API key instead of a login: it is sent as `x-api-key`,
 //! and a reply saying its credit or spend limit ran out moves on and drops the key, for
 //! every model, for `MAX_REJECTED_COOLDOWN`; the next request after that re-probes it.
-//! Cooldowns live in memory only.
+//! Cooldowns live in memory only. With `on_refusal` configured, an Anthropic reply that
+//! refuses before any content (safeguards answer 200 with `stop_reason: refusal`) is held
+//! back and the request runs on those models in order; the original refusal is returned
+//! if none answers.
 
 use crate::anthropic::schema::MessagesRequest;
 use crate::logging::Logger;
@@ -30,7 +33,7 @@ use http_body_util::{BodyExt, StreamBody};
 use hyper::body::Body as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -133,6 +136,22 @@ pub struct Policy {
     /// Replaces every built-in equivalence group when non-empty.
     #[serde(default, deserialize_with = "deserialize_tiers")]
     pub tiers: Vec<Tier>,
+    /// Models, in order, that rerun a request Anthropic's safeguards refused before any output.
+    #[serde(default, deserialize_with = "deserialize_models")]
+    pub on_refusal: Vec<String>,
+}
+
+fn deserialize_models<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|model| model.as_str().map(str::to_string))
+        .collect())
 }
 
 fn deserialize_tiers<'de, D>(deserializer: D) -> Result<Vec<Tier>, D::Error>
@@ -540,11 +559,7 @@ fn completes(stop_reason: Option<&str>) -> bool {
 
 impl Completion {
     fn new(headers: &HeaderMap) -> Self {
-        let streamed = headers
-            .get(axum::http::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.starts_with("text/event-stream"));
-        if streamed {
+        if is_event_stream(headers) {
             Self::Stream {
                 decoder: Default::default(),
                 stop_reason: None,
@@ -597,6 +612,164 @@ impl Completion {
                 .is_ok_and(|message| completes(message["stop_reason"].as_str())),
         }
     }
+}
+
+/// What a held Anthropic reply turned out to be.
+enum Held {
+    /// Content, an error, or anything else: the held bytes then the rest, unchanged.
+    Answer(Response),
+    /// A refusal before any content, still replayable unchanged; `category` from `stop_details`.
+    Refused(Response, Option<String>),
+}
+
+enum Verdict {
+    Wait,
+    Answer,
+    Refused(Value),
+}
+
+/// Anything past this is not a bare refusal; replay it.
+const MAX_HELD_BYTES: usize = 1 << 20;
+
+fn sse_verdict(decoder: &mut crate::openai_compat::stream::SseDecoder, data: &[u8]) -> Verdict {
+    let Ok(events) = decoder.push(data) else {
+        return Verdict::Answer;
+    };
+    for event in events {
+        match event.data["type"].as_str() {
+            Some("message_start" | "ping") => {}
+            Some("message_delta") if event.data["delta"]["stop_reason"] == "refusal" => {
+                return Verdict::Refused(event.data["delta"]["stop_details"].clone());
+            }
+            _ => return Verdict::Answer,
+        }
+    }
+    Verdict::Wait
+}
+
+fn json_verdict(body: &[u8]) -> Verdict {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(message)
+            if message["stop_reason"] == "refusal"
+                && message["content"].as_array().is_none_or(Vec::is_empty) =>
+        {
+            Verdict::Refused(message["stop_details"].clone())
+        }
+        _ => Verdict::Answer,
+    }
+}
+
+/// Hold a successful passthrough reply until it shows content or refuses without any, so a
+/// refusal can be served elsewhere before the client sees a byte. Bytes are replayed unchanged.
+async fn hold_for_refusal(response: Response) -> Held {
+    let streamed = is_event_stream(response.headers());
+    let (parts, mut body) = response.into_parts();
+    let mut held = Vec::new();
+    let mut decoder = crate::openai_compat::stream::SseDecoder::default();
+    let mut pending = None;
+    let mut ended = false;
+    let verdict = loop {
+        if held.len() > MAX_HELD_BYTES {
+            break Verdict::Answer;
+        }
+        match body.frame().await {
+            None if streamed => {
+                ended = true;
+                break Verdict::Answer;
+            }
+            None => {
+                ended = true;
+                break json_verdict(&held);
+            }
+            Some(Ok(frame)) => match frame.into_data() {
+                Ok(data) => {
+                    held.extend_from_slice(&data);
+                    if streamed {
+                        match sse_verdict(&mut decoder, &data) {
+                            Verdict::Wait => {}
+                            verdict => break verdict,
+                        }
+                    }
+                }
+                Err(frame) => {
+                    pending = Some(Ok(frame));
+                    break Verdict::Answer;
+                }
+            },
+            Some(Err(err)) => {
+                pending = Some(Err(err));
+                break Verdict::Answer;
+            }
+        }
+    };
+    let held = axum::body::Bytes::from(held);
+    let body = if ended {
+        Body::from(held)
+    } else {
+        use futures_util::StreamExt;
+        let first: Result<_, axum::Error> = Ok(hyper::body::Frame::data(held));
+        let replay = futures_util::stream::iter([first])
+            .chain(futures_util::stream::iter(pending))
+            .chain(http_body_util::BodyStream::new(body));
+        Body::new(StreamBody::new(replay))
+    };
+    let response = Response::from_parts(parts, body);
+    match verdict {
+        Verdict::Refused(details) => {
+            let category = details["category"].as_str().map(str::to_string);
+            Held::Refused(response, category)
+        }
+        _ => Held::Answer(response),
+    }
+}
+
+fn is_event_stream(headers: &HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/event-stream"))
+}
+
+/// The configured refusal models as steps: a `claude-*` id runs on each account.
+fn refusal_steps(models: &[String], accounts: usize) -> Vec<Step> {
+    models
+        .iter()
+        .flat_map(|model| {
+            if model.starts_with("claude-") {
+                (0..accounts)
+                    .map(|index| Step::Account(index, model.clone()))
+                    .collect()
+            } else {
+                vec![Step::Substitute(model.clone())]
+            }
+        })
+        .collect()
+}
+
+fn note_refusal(
+    log: &Logger,
+    req_id: &str,
+    requested: &str,
+    declined: &Declined,
+    served: Option<&str>,
+) {
+    log.info(
+        "refusal fallback",
+        Some(Map::from_iter([
+            ("reqId".to_string(), json!(req_id)),
+            ("account".to_string(), json!(declined.account)),
+            ("requested".to_string(), json!(requested)),
+            ("category".to_string(), json!(declined.category)),
+            ("servedBy".to_string(), json!(served)),
+        ])),
+    );
+}
+
+/// The refusal a request is being rerun for, returned unchanged if no refusal model answers.
+struct Declined {
+    response: Response,
+    account: String,
+    category: Option<String>,
 }
 
 fn remember_on_completion(response: Response, route: (Routes, RouteKey, u64, Served)) -> Response {
@@ -870,8 +1043,9 @@ pub async fn dispatch(
         steps.insert(front, step);
     }
     let cross = provider.name() != "anthropic";
-    let last = steps.len().saturating_sub(1);
-    for (position, step) in steps.into_iter().enumerate() {
+    let mut queue = VecDeque::from(steps);
+    let mut declined: Option<Declined> = None;
+    while let Some(step) = queue.pop_front() {
         let (owner, model, target, attempt_body) = match &step {
             Step::Original => (
                 provider.name().to_string(),
@@ -954,8 +1128,9 @@ pub async fn dispatch(
                 }
             }
         }
-        // Only the chain's final option may wait out its provider's own retries.
-        let response = crate::retry::fail_fast(position < last, async {
+        // Only the chain's final option may wait out its provider's own retries; a refusal
+        // already has its answer.
+        let response = crate::retry::fail_fast(declined.is_some() || !queue.is_empty(), async {
             if count_tokens {
                 target.handle_count_tokens(attempt_body, attempt).await
             } else {
@@ -1011,16 +1186,45 @@ pub async fn dispatch(
             && status == StatusCode::NOT_FOUND
             && policy.on.model_unavailable;
         if !quota && !credential_rejected && !server_error && !unavailable {
+            if declined.is_some() && !status.is_success() {
+                continue;
+            }
             let served = format!("{owner}/{model}");
-            if !first_choice && response.status().is_success() {
+            let mut response = response;
+            if declined.is_none()
+                && !count_tokens
+                && status.is_success()
+                && target.name() == "anthropic"
+                && !policy.on_refusal.is_empty()
+            {
+                match hold_for_refusal(response).await {
+                    Held::Answer(held) => response = held,
+                    Held::Refused(mut original, category) => {
+                        if let Ok(value) = HeaderValue::from_str(&served) {
+                            original.headers_mut().insert(SERVED_BY_HEADER, value);
+                        }
+                        // Never a cooldown: the refusal is about the request, not the account.
+                        queue = refusal_steps(&policy.on_refusal, pool.len()).into();
+                        declined = Some(Declined {
+                            response: original,
+                            account: owner,
+                            category,
+                        });
+                        continue;
+                    }
+                }
+            }
+            if let Some(declined) = &declined {
+                note_refusal(log, &ctx.req_id, &requested, declined, Some(&served));
+            } else if !first_choice && response.status().is_success() {
                 note(log, &ctx.req_id, &requested, &served);
             }
-            let mut response = response;
             // The --serve proxy's traffic recorder reads which account answered.
             if let Ok(value) = HeaderValue::from_str(&served) {
                 response.headers_mut().insert(SERVED_BY_HEADER, value);
             }
-            return match route.filter(|_| response.status().is_success()) {
+            // A refusal's stand-in answers only this request, so it never becomes the route.
+            return match route.filter(|_| declined.is_none() && response.status().is_success()) {
                 Some(route) => remember_on_completion(
                     response,
                     (
@@ -1095,6 +1299,10 @@ pub async fn dispatch(
         }
     }
 
+    if let Some(declined) = declined {
+        note_refusal(log, &ctx.req_id, &requested, &declined, None);
+        return declined.response;
+    }
     if native_document && rejection.is_none() && !skipped_cooling {
         return crate::anthropic::json_error(
             StatusCode::BAD_REQUEST,
@@ -1411,6 +1619,15 @@ mod tests {
         assert!(parsed.on.server_error);
         assert_eq!(parsed.tiers.len(), 1);
         assert_eq!(parsed.tiers[0].name, "valid");
+    }
+
+    #[test]
+    fn a_malformed_on_refusal_keeps_the_rest_of_the_policy() {
+        let parsed = policy(json!({"chains": {"claude": ["accounts"]}, "on_refusal": "glm-5.4"}));
+        assert!(parsed.on_refusal.is_empty());
+        assert!(parsed.chains.contains_key("claude"));
+        let parsed = policy(json!({"on_refusal": ["glm-5.4", 7, "kimi-k3.1-pro"]}));
+        assert_eq!(parsed.on_refusal, ["glm-5.4", "kimi-k3.1-pro"]);
     }
 
     fn policy(value: Value) -> Policy {

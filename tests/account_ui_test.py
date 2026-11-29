@@ -295,6 +295,25 @@ def test_tiers_are_validated_saved_and_kept_across_other_failover_edits(tmp_path
     assert json.loads(accounts.read_text())["renamed"] == {"old": "a"}
 
 
+def test_on_refusal_is_validated_saved_and_kept_across_other_failover_edits(tmp_path):
+    board, accounts = dashboard(tmp_path)
+    saved = board.update({"fallback": {"on_refusal": [" glm-5.4", "kimi-k3.1-pro"]}})["fallback"]
+    assert saved["on_refusal"] == ["glm-5.4", "kimi-k3.1-pro"]
+    edited = board.update({"fallback": {"on": {"auth": False}, "chains": {"claude": ["accounts"]}}})["fallback"]
+    assert edited["on_refusal"] == saved["on_refusal"], "a failover edit without on_refusal keeps it"
+    assert json.loads(accounts.read_text())["fallback"]["on_refusal"] == saved["on_refusal"]
+    assert "on_refusal" not in board.update({"fallback": {"on_refusal": []}})["fallback"], "empty switches it off"
+
+
+@pytest.mark.parametrize("on_refusal", ["glm-5.4", [""], ["glm 5"], [1], ["m"] * 9, ["x" * 200]])
+def test_invalid_on_refusal_is_refused_and_nothing_is_written(tmp_path, on_refusal):
+    board, accounts = dashboard(tmp_path)
+    before = accounts.read_text()
+    with pytest.raises(ValueError):
+        board.update({"fallback": {"on_refusal": on_refusal}})
+    assert accounts.read_text() == before
+
+
 def tier(**kw):
     return {"name": "t", "match": ["k"], "models": {"codex": "gpt-x"}, **kw}
 

@@ -39,6 +39,7 @@ MAX_TIERS, MAX_TIER_KEYS, MAX_TIER_BYTES = 24, 16, 8192
 TRIGGERS = ["rate_limit", "auth", "server_error", "model_unavailable"]
 CHAIN_KEY = re.compile(r"\*|[a-z][a-z0-9._-]{0,63}\*?")
 MAX_CHAIN = 64
+MAX_ON_REFUSAL = 8
 # Same patterns account_inject.py accepts for "session_models" (they become a request header).
 SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,127}")
@@ -119,6 +120,12 @@ def checked_fallback(fallback, current=None):
     tiers = checked_tiers(fallback["tiers"]) if "tiers" in fallback else (current or {}).get("tiers")
     if tiers:
         result["tiers"] = tiers
+    on_refusal = fallback["on_refusal"] if "on_refusal" in fallback else (current or {}).get("on_refusal")
+    if on_refusal is not None and (not isinstance(on_refusal, list) or len(on_refusal) > MAX_ON_REFUSAL or not all(
+            isinstance(m, str) and MODEL_ID.fullmatch(m.strip()) for m in on_refusal)):
+        raise ValueError(f"fallback.on_refusal is a list of at most {MAX_ON_REFUSAL} model ids")
+    if on_refusal:
+        result["on_refusal"] = [m.strip() for m in on_refusal]
     if threshold is not None:
         result["threshold"] = threshold
     return result

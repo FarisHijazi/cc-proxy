@@ -312,7 +312,11 @@ added to the front; a provider-name target is that tier's cell on the provider, 
 has none. Built-in tier providers retain this meaning; other names that are also routable model ids
 (such as `cursor-cli`) are used literally when no tier cell exists;
 `accounts:N` = the next N pool accounts, so another backend can sit between
-accounts; `accounts` = the rest; `on` = `rate_limit`/`auth`/`server_error`; `threshold` %).
+accounts; `accounts` = the rest; `on` = `rate_limit`/`auth`/`server_error`; `threshold` %;
+`on_refusal` = ordered models (at most 8, absent = off) that rerun a request a Claude account or Console key
+refused (200, `stop_reason: refusal`) before any content: `fallback::hold_for_refusal` holds only
+`message_start`/`ping` (or the whole JSON reply) and replays the held bytes unchanged otherwise; no cooldown,
+no route, the original refusal if all fail; the prompt is never modified).
 `account_inject` attaches it as `x-claude-codex-fallback` beside the pool (stripped the same way) and alone
 applies `threshold`, putting accounts whose last reply reported 5h/7d utilization at or over it last in
 the pool (primary marker unchanged). See `docs/devlog/claude_20261027-failover-config-ui.md`.

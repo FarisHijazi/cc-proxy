@@ -567,6 +567,20 @@ An exhausted account is skipped until the reset time Anthropic reports. Adding a
 alias to the accounts file takes effect on the next request. Cursor uses the
 `cursor-agent` login on the proxy host.
 
+Anthropic's safeguards sometimes decline a request with a 200 reply that stops on
+`refusal` before any content. To rerun such a request on other models, list them
+in order (absent or empty: the refusal reaches Claude Code unchanged):
+
+```json
+"fallback": {"on_refusal": ["glm-5.4", "kimi-k3.1-pro"]}
+```
+
+Only a refusal from a Claude account or Console key with no content yet is rerouted;
+one after output passes through. The prompt is never changed and never resent to the
+refusing model. The refusing account is not cooled down, `x-claude-codex-served-by`
+names the model that answered, and if every listed model fails the original refusal
+is returned. It is API-only (the dashboard keeps it across its own failover edits).
+
 ### Chaining proxies (`--serve --via`)
 
 Server mode keeps its CA and Remote Control session map directly under
