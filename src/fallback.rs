@@ -1128,6 +1128,18 @@ pub async fn dispatch(
                 }
             }
         }
+        // `hold_for_refusal` reads the reply as it arrives, and Anthropic gzips it otherwise
+        // (measured 2026-11-29: a refusal slipped through compressed).
+        if declined.is_none()
+            && !count_tokens
+            && target.name() == "anthropic"
+            && !policy.on_refusal.is_empty()
+            && let Some(passthrough) = attempt.passthrough.as_mut()
+        {
+            passthrough
+                .headers
+                .insert("accept-encoding", HeaderValue::from_static("identity"));
+        }
         // Only the chain's final option may wait out its provider's own retries; a refusal
         // already has its answer.
         let response = crate::retry::fail_fast(declined.is_some() || !queue.is_empty(), async {
