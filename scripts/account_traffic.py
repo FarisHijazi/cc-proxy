@@ -33,13 +33,15 @@ from urllib.parse import unquote
 
 from mitmproxy.net import encoding
 
-reply_tokens = runpy.run_path(str(Path(__file__).with_name("account_providers.py")))["reply_tokens"]
+_provider_replies = runpy.run_path(str(Path(__file__).with_name("account_providers.py")))
+reply_tokens, reply_stop = _provider_replies["reply_tokens"], _provider_replies["reply_stop"]
 TOKEN_COLUMNS = ("input_tokens", "cache_read_tokens", "output_tokens", "cache_write_tokens", "cache_write_1h_tokens")
 TIMING_COLUMNS = ("first_byte", "first_token")
+SAFEGUARD_COLUMNS = ("stop_reason", "refusal_category")
 FLOW_COLUMNS = (
     "id, started, finished, client_ip, client_host, client_user, launch_cwd, cwd, session_id, account, "
     "served_by, model, method, url, status, error, request_headers, request_body, response_headers, "
-    "response_body, api_key, " + ", ".join(TOKEN_COLUMNS + TIMING_COLUMNS)
+    "response_body, api_key, " + ", ".join(TOKEN_COLUMNS + TIMING_COLUMNS + SAFEGUARD_COLUMNS)
 )
 # Anthropic SSE as every backend's translation emits it: the first chunk carrying one is the first token.
 CONTENT_DELTA = b"content_block_delta"
@@ -70,7 +72,8 @@ CREATE TABLE IF NOT EXISTS flows (
     method TEXT, url TEXT, status INTEGER, error TEXT,
     request_headers TEXT, request_body BLOB, response_headers TEXT, response_body BLOB, api_key TEXT,
     input_tokens INTEGER, cache_read_tokens INTEGER, output_tokens INTEGER,
-    cache_write_tokens INTEGER, cache_write_1h_tokens INTEGER, first_byte REAL, first_token REAL
+    cache_write_tokens INTEGER, cache_write_1h_tokens INTEGER, first_byte REAL, first_token REAL,
+    stop_reason TEXT, refusal_category TEXT
 );
 CREATE INDEX IF NOT EXISTS flows_started ON flows(started);
 CREATE INDEX IF NOT EXISTS flows_session ON flows(session_id);
@@ -277,9 +280,9 @@ class TrafficDB:
                 except sqlite3.OperationalError:
                     pass
                 present = {row[1] for row in self.db.execute("PRAGMA table_info(flows)")}
-                for column in TOKEN_COLUMNS + TIMING_COLUMNS:
+                for column in TOKEN_COLUMNS + TIMING_COLUMNS + SAFEGUARD_COLUMNS:
                     if column not in present:
-                        kind = "REAL" if column in TIMING_COLUMNS else "INTEGER"
+                        kind = "TEXT" if column in SAFEGUARD_COLUMNS else "REAL" if column in TIMING_COLUMNS else "INTEGER"
                         self.db.execute(f"ALTER TABLE flows ADD COLUMN {column} {kind}")
                 if "api_key" not in present:
                     self.db.execute("ALTER TABLE flows ADD COLUMN api_key TEXT")
@@ -448,27 +451,29 @@ class TrafficDB:
                 request_body = self.deduplicated(parsed)
         except (ValueError, AttributeError):
             pass
-        tokens = response_body = response_headers = served_by = None
+        tokens = stop = response_body = response_headers = served_by = None
         if "response_headers" in meta:
             items = meta["response_headers"]
             lower = {k.lower(): v for k, v in items}
             response_body = clean_body(meta["response_raw"], lower.get("content-encoding", ""))
             response_headers, served_by = clean_headers(items), lower.get(SERVED_BY_HEADER)
             tokens = reply_tokens(response_body) if model else None
+            stop = reply_stop(response_body) if model else None
+        values = (
+            meta["id"], meta["started"], meta["finished"],
+            meta["client_ip"], meta.get("client_host") or tailnet_name(meta["client_ip"]),
+            meta.get("client_user"), meta.get("launch_cwd"), cwd,
+            meta["session_id"], meta["account"], served_by, model,
+            meta["method"], meta["url"], meta.get("status"), meta["error"],
+            clean_headers(meta["request_headers"]), request_body, response_headers,
+            response_body, meta["api_key"],
+            *((tokens["input"], tokens["cache_read"], tokens["output"], tokens["cache_write"], tokens["cache_write_1h"])
+              if tokens else (None,) * len(TOKEN_COLUMNS)),
+            meta.get("first_byte"), meta.get("first_token"),
+            stop["stop_reason"] if stop else None, stop["refusal_category"] if stop else None,
+        )
         self.db.execute(
-            f"INSERT OR REPLACE INTO flows ({FLOW_COLUMNS}) VALUES ({','.join('?' * 28)})",
-            (
-                meta["id"], meta["started"], meta["finished"],
-                meta["client_ip"], meta.get("client_host") or tailnet_name(meta["client_ip"]),
-                meta.get("client_user"), meta.get("launch_cwd"), cwd,
-                meta["session_id"], meta["account"], served_by, model,
-                meta["method"], meta["url"], meta.get("status"), meta["error"],
-                clean_headers(meta["request_headers"]), request_body, response_headers,
-                response_body, meta["api_key"],
-                *((tokens["input"], tokens["cache_read"], tokens["output"], tokens["cache_write"], tokens["cache_write_1h"])
-                  if tokens else (None,) * 5),
-                meta.get("first_byte"), meta.get("first_token"),
-            ),
+            f"INSERT OR REPLACE INTO flows ({FLOW_COLUMNS}) VALUES ({','.join('?' * len(values))})", values,
         )
 
     def websocket_message(self, flow):

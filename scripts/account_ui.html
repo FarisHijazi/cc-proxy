@@ -693,12 +693,19 @@ async function loadTraffic() {
     const {rows} = await api(`/api/traffic?${params}`);
     $("traffic").innerHTML = rows.length ? `<table><thead><tr><th>When</th><th>Machine</th><th>User</th><th>Folder</th>
       <th>Account</th><th>Answered by</th><th>Status</th><th>Request</th></tr></thead><tbody>
-      ${rows.map((r) => `<tr data-id="${esc(r.id)}"><td title="${esc(new Date(r.started * 1000).toLocaleString())}">${ago(r.started)} ago</td>
+      ${rows.map((r) => {
+        const refusal = r.stop_reason === "refusal";
+        const category = r.refusal_category ? ` (${esc(r.refusal_category)})` : "";
+        const status = refusal
+          ? `${esc(r.status ?? "…")} <span class="badge" title="Safeguard refusal">safeguard${category}</span>`
+          : esc(r.status ?? "…");
+        return `<tr data-id="${esc(r.id)}"><td title="${esc(new Date(r.started * 1000).toLocaleString())}">${ago(r.started)} ago</td>
         <td>${esc(r.client_host || r.client_ip || "-")}</td><td>${esc(r.client_user || "-")}</td>
         <td title="${esc(r.cwd || r.launch_cwd)}">${esc((r.cwd || r.launch_cwd || "-").replace(/^\/(home|Users)\/[^/]+/, "~"))}</td>
         <td>${esc(r.alias || r.account || "-")}</td><td>${esc(r.served_by || r.model || "-")}</td>
-        <td class="${r.status >= 400 ? "status-bad" : ""}">${esc(r.status ?? "…")}</td>
-        <td class="mono" title="${esc(r.url)}">${esc(r.method)} ${esc(new URL(r.url).pathname)}</td></tr>`).join("")}</tbody></table>`
+        <td class="${r.status >= 400 || refusal ? "status-bad" : ""}">${status}</td>
+        <td class="mono" title="${esc(r.url)}">${esc(r.method)} ${esc(new URL(r.url).pathname)}</td></tr>`;
+      }).join("")}</tbody></table>`
       : `<div class="skeleton">No requests match.</div>`;
     $("traffic").querySelectorAll("tr[data-id]").forEach((tr) => tr.onclick = () => openFlow(tr.dataset.id));
   } catch (e) { showError(e); }
@@ -710,7 +717,7 @@ async function openFlow(id) {
   try {
     const f = await api(`/api/flow/${encodeURIComponent(id)}`);
     const meta = ["started", "client_host", "client_user", "client_ip", "cwd", "launch_cwd", "session_id", "account",
-                  "served_by", "model", "method", "url", "status", "error"];
+                  "served_by", "model", "method", "url", "status", "stop_reason", "refusal_category", "error"];
     const pretty = (t) => { try { return JSON.stringify(JSON.parse(t), null, 1); } catch { return t; } };
     $("flow-body").innerHTML = `<dl>${meta.filter((k) => f[k] != null && f[k] !== "").map((k) =>
         `<dt>${esc(k)}</dt><dd>${esc(k === "started" ? new Date(f[k] * 1000).toLocaleString() : f[k])}</dd>`).join("")}</dl>
@@ -942,14 +949,19 @@ function renderSessions() {
     $("sessions").innerHTML = `<div class="skeleton">${sessions.traffic_db ? "No sessions in recent traffic." : "Traffic recording is off, so no sessions are known."}</div>`;
     return;
   }
-  $("sessions").innerHTML = `<table><thead><tr><th>Session</th><th>Last seen</th><th>Where</th><th>Model asked · answered by</th>
+  $("sessions").innerHTML = `<table><thead><tr><th>Session</th><th>Last seen</th><th>Safeguards</th><th>Where</th><th>Model asked · answered by</th>
     <th>Forced model</th></tr></thead><tbody>
     ${rows.map((s) => {
       const model = forced[s.session_id], asked = model || s.requested_model;
       const provider = providerOfModel(asked) || Object.keys(state.providers.models).find((n) => state.providers.models[n].length) || "";
       const pickModel = sameTier(provider, asked);
+      const latestSafeguard = s.stop_reason === "refusal"
+        ? `<span class="status-bad">latest: safeguard${s.refusal_category ? ` (${esc(s.refusal_category)})` : ""}</span>` : "";
+      const safeguards = s.last_seen == null ? "" : `${latestSafeguard}
+           <span class="small muted" ${s.refusal_count == null ? 'title="Not every recorded reply has safeguard metadata"' : ""}>${s.refusal_count == null ? "count unknown" : `${esc(s.refusal_count)} in window`}</span>`;
       return `<tr data-sid="${esc(s.session_id)}" data-asked="${esc(s.requested_model || "")}"><td title="${esc(s.session_id)}"><span class="mono">${esc(s.session_id.slice(0, 8))}</span>${remoteLinks(s)}</td>
       <td title="${s.last_seen ? esc(new Date(s.last_seen * 1000).toLocaleString()) : ""}">${s.last_seen ? `${ago(s.last_seen)} ago<span class="small muted">${s.requests} req</span>` : "not seen recently"}</td>
+      <td>${safeguards}</td>
       <td title="${esc(s.cwd)}">${esc([s.user, s.host].filter(Boolean).join("@") || "-")}<span class="small muted">${esc(home(s.cwd))}</span></td>
       <td>${esc(s.requested_model || "-")}<span class="small ${s.status >= 400 ? "status-bad" : "muted"}">${esc(s.served_by || (s.status ? `HTTP ${s.status}` : "-"))}</span></td>
       <td class="force"><div class="row" style="gap:6px;flex-wrap:wrap">

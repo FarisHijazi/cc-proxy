@@ -596,7 +596,13 @@ and it records every request, reply and Chrome-bridge message in SQLite. It take
 effect on the next request, without a restart. Each row of `flows` says when, which
 machine, OS user and folder (the launch folder and the session's working directory),
 which session and account, the model, the account or backend that served it, and the
-status. `--via` clients send their machine, user and folder in headers that the proxy
+status. Model replies also record the structured `stop_reason` and, for a refusal,
+`stop_details.category` as `refusal_category`; no reply text is inspected to detect
+one. Requests marks an HTTP 200 safeguard refusal and its category. Sessions shows
+the latest row's metadata and a refusal count only when every row in its window has
+stop metadata: an old or partially migrated database stays unknown, never a false zero.
+This visibility does not change routing or fallback. `--via` clients send their machine,
+user and folder in headers that the proxy
 strips. Clients launched before those headers existed are named by their tailnet IP.
 
 Credential headers and fields are never written. The parts of a conversation that

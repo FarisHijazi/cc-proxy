@@ -40,6 +40,40 @@ def test_plain_json_reply_and_reply_without_usage():
     assert providers["reply_tokens"](None) is None
 
 
+def test_structured_refusal_from_compressed_sse_exposes_only_reason_and_category():
+    body = sse(
+        {"type": "message_start", "message": {"usage": {"input_tokens": 3}}},
+        {"type": "message_delta", "delta": {
+            "stop_reason": "refusal", "stop_sequence": None,
+            "stop_details": {"type": "refusal", "category": "general_harms", "explanation": "private explanation"},
+            "safeguard_results": [{"private": "details"}]},
+         "usage": {"output_tokens": 0}},
+    )
+    found = providers["reply_stop"](body)
+    assert found == {"stop_reason": "refusal", "refusal_category": "general_harms"}
+    assert "private" not in json.dumps(found)
+
+
+def test_structured_refusal_from_plain_json():
+    body = json.dumps({"type": "message", "stop_reason": "refusal",
+                       "stop_details": {"category": "cyber", "explanation": "not returned"}}).encode()
+    assert providers["reply_stop"](body) == {"stop_reason": "refusal", "refusal_category": "cyber"}
+
+
+def test_normal_stop_reasons_never_acquire_a_refusal_category():
+    for reason in ("end_turn", "tool_use"):
+        body = zlib.compress(json.dumps({"stop_reason": reason, "stop_details": {"category": "general_harms"}}).encode())
+        assert providers["reply_stop"](body) == {"stop_reason": reason, "refusal_category": None}
+
+
+def test_stop_reason_is_unknown_for_malformed_or_absent_metadata():
+    assert providers["reply_stop"](b"not json or zlib") is None
+    assert providers["reply_stop"](zlib.compress(b'{"usage": {"output_tokens": 0}}')) is None
+    assert providers["reply_stop"](None) is None
+    assert providers["reply_stop"](zlib.compress(b'{"stop_reason": "refusal", "stop_details": null}')) == {
+        "stop_reason": "refusal", "refusal_category": None}
+
+
 def test_counts_each_backend_in_the_window_and_skips_claude_accounts():
     db = database([
         (NOW - 60, "codex/gpt-6.1-sol", "claude-opus-5", 200, STREAMED),

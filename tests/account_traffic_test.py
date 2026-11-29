@@ -430,19 +430,43 @@ def test_a_reply_without_usage_has_unknown_not_zero_tokens(tmp_path):
     traffic.flush()
     [row] = rows(tmp_path)
     assert (row["input_tokens"], row["cache_read_tokens"], row["output_tokens"]) == (None, None, None)
+    assert (row["stop_reason"], row["refusal_category"]) == (None, None)
+
+
+def test_safeguard_refusal_is_stored_from_structured_stream_metadata(tmp_path):
+    traffic = recorder(tmp_path)
+    flow = inference_flow()
+    traffic.requestheaders(flow)
+    stream = (
+        b'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"refusal",'
+        b'"stop_details":{"type":"refusal","category":"general_harms","explanation":"not exposed"},'
+        b'"safeguard_results":[{"private":"details"}]},"usage":{"output_tokens":0}}\n\n'
+    )
+    flow.response = http.Response.make(200, stream, {"content-type": "text/event-stream"})
+    traffic.response(flow)
+    traffic.flush()
+    [row] = rows(tmp_path)
+    assert (row["status"], row["stop_reason"], row["refusal_category"], row["output_tokens"]) == (
+        200, "refusal", "general_harms", 0)
 
 
 def test_older_databases_gain_the_token_columns(tmp_path):
     path = tmp_path / "traffic.sqlite3"
     old = sqlite3.connect(path)
     old.executescript(module.SCHEMA.replace(
-        ",\n    input_tokens INTEGER, cache_read_tokens INTEGER, output_tokens INTEGER", ""))
+        ",\n    input_tokens INTEGER, cache_read_tokens INTEGER, output_tokens INTEGER", "").replace(
+        ",\n    stop_reason TEXT, refusal_category TEXT", ""))
+    old.execute("INSERT INTO flows (id, started, model) VALUES ('old', ?, 'claude-opus-5-5')", (module.time.time(),))
+    old.commit()
     old.close()
     recorder(tmp_path).connection()
-    columns = {row[1] for row in sqlite3.connect(path).execute("PRAGMA table_info(flows)")}
     info = sqlite3.connect(path).execute("PRAGMA table_info(flows)").fetchall()
-    assert {"input_tokens", "cache_read_tokens", "output_tokens", "api_key"} <= columns
+    columns = {row[1] for row in info}
+    assert {"input_tokens", "cache_read_tokens", "output_tokens", "api_key", "stop_reason", "refusal_category"} <= columns
     assert next(row[2] for row in info if row[1] == "api_key") == "TEXT"
+    assert all(next(row[2] for row in info if row[1] == column) == "TEXT" for column in module.SAFEGUARD_COLUMNS)
+    assert sqlite3.connect(path).execute(
+        "SELECT stop_reason, refusal_category FROM flows WHERE id = 'old'").fetchone() == (None, None)
 
 
 def test_backfill_fills_old_rows_and_leaves_unreported_ones_unknown(tmp_path):

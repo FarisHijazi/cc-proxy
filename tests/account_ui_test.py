@@ -6,6 +6,7 @@ import runpy
 import sqlite3
 import threading
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -408,6 +409,76 @@ def test_usage_on_a_database_without_token_columns_reports_tokens_unknown(tmp_pa
     usage = usage_board(tmp_path, columns=False).usage(24)
     assert usage["total"]["requests"] == 4 and usage["tokens_recorded"] is False
     assert usage["total"]["tokens_reported"] == 0
+
+
+def safeguard_board(tmp_path, legacy=False):
+    board, accounts = dashboard(tmp_path)
+    board.links = None
+    path = tmp_path / "safeguard.sqlite3"
+    accounts.write_text(json.dumps({**json.loads(accounts.read_text()), "traffic_db": str(path)}))
+    schema = runpy.run_path(str(Path(__file__).parents[1] / "scripts/account_traffic.py"))["SCHEMA"]
+    if legacy:
+        schema = schema.replace(",\n    stop_reason TEXT, refusal_category TEXT", "")
+    db = sqlite3.connect(path)
+    db.executescript(schema)
+    now = time.time()
+    entries = [
+        ("old", 300, "mixed", None, None),
+        ("normal-old", 200, "mixed", "end_turn", None),
+        ("latest-refusal", 100, "mixed", "refusal", "general_harms"),
+        ("known-refusal", 200, "known", "refusal", "cyber"),
+        ("known-latest", 100, "known", "end_turn", None),
+        ("zero", 100, "zero", "end_turn", None),
+    ]
+    for flow_id, age, session, stop, category in entries:
+        columns = ["id", "started", "session_id", "model", "url", "status", "client_host",
+                   "request_headers", "response_headers", "request_body", "response_body"]
+        values = [flow_id, now - age, session, "claude-opus-5-5", "/v1/messages", 200, "host",
+                  "[]", "[]", zlib.compress(b"{}"), zlib.compress(b"{}")]
+        if not legacy:
+            columns += ["stop_reason", "refusal_category"]
+            values += [stop, category]
+        db.execute(f"INSERT INTO flows ({','.join(columns)}) VALUES ({','.join('?' * len(values))})", values)
+    db.commit()
+    db.close()
+    return board
+
+
+def test_traffic_flow_and_sessions_expose_structured_safeguards(tmp_path):
+    board = safeguard_board(tmp_path)
+    rows = board.traffic({})["rows"]
+    assert rows[0]["stop_reason"] == "end_turn" and rows[0]["refusal_category"] is None
+    assert {row["id"] for row in board.traffic({"q": "refusal"})["rows"]} == {"latest-refusal", "known-refusal"}
+    assert [row["id"] for row in board.traffic({"q": "general_harms"})["rows"]] == ["latest-refusal"]
+    detail = board.flow("latest-refusal")
+    assert (detail["stop_reason"], detail["refusal_category"]) == ("refusal", "general_harms")
+
+    found = {session["session_id"]: session for session in board.sessions()["sessions"]}
+    assert (found["mixed"]["stop_reason"], found["mixed"]["refusal_category"], found["mixed"]["refusal_count"]) == (
+        "refusal", "general_harms", None), "one pre-migration row makes the total unknown, not an undercount"
+    assert (found["known"]["stop_reason"], found["known"]["refusal_category"], found["known"]["refusal_count"]) == (
+        "end_turn", None, 1)
+    assert found["zero"]["refusal_count"] == 0, "a fully recorded session can have a real zero"
+
+
+def test_legacy_schema_has_unknown_safeguards_and_remains_searchable(tmp_path):
+    board = safeguard_board(tmp_path, legacy=True)
+    row = board.traffic({"q": "claude-opus"})["rows"][0]
+    assert (row["stop_reason"], row["refusal_category"]) == (None, None)
+    assert board.traffic({"q": "refusal"}) == {"rows": []}
+    session = board.sessions()["sessions"][0]
+    assert (session["stop_reason"], session["refusal_category"], session["refusal_count"]) == (None, None, None)
+    detail = board.flow("latest-refusal")
+    assert (detail["stop_reason"], detail["refusal_category"]) == (None, None)
+
+
+def test_safeguard_rendering_marks_http_200_and_keeps_latest_independent_of_count():
+    page = (Path(__file__).parents[1] / "scripts/account_ui.html").read_text()
+    assert 'r.status >= 400 || refusal ? "status-bad"' in page
+    assert '<span class="status-bad">latest: safeguard' in page
+    assert '"stop_reason", "refusal_category", "error"' in page
+    assert "${latestSafeguard}" in page and 's.refusal_count == null ? "count unknown"' in page
+    assert "esc(r.refusal_category)" in page and "esc(s.refusal_category)" in page
 
 
 def test_api_keys_are_created_once_stored_hashed_and_revoked(tmp_path):

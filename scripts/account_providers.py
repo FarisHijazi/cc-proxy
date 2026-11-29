@@ -46,24 +46,35 @@ def backend_sql(catalog=None):
     return f"coalesce({tagged}, CASE {' '.join(cases)} END)", params
 
 
-def reply_tokens(body):
-    """Token usage an Anthropic-shaped reply reported: one JSON message, or SSE whose
-    message_start and later message_delta events each carry part of it. None if absent or unreadable."""
+def reply_events(body):
+    """Anthropic-shaped JSON objects in a stored plain JSON or SSE reply."""
     if not body:
-        return None
+        return []
     try:
-        text = zlib.decompress(body).decode(errors="replace")
+        raw = zlib.decompress(body)
     except (zlib.error, TypeError):
-        return None
+        raw = body
+    try:
+        text = raw.decode(errors="replace")
+    except AttributeError:
+        return []
     events = [line[5:].strip() for line in text.splitlines() if line.startswith("data:")] or [text]
-    usage = {}
+    parsed = []
     for event in events:
         try:
             data = json.loads(event)
         except ValueError:
             continue
-        if not isinstance(data, dict):
-            continue
+        if isinstance(data, dict):
+            parsed.append(data)
+    return parsed
+
+
+def reply_tokens(body):
+    """Token usage an Anthropic-shaped reply reported: one JSON message, or SSE whose
+    message_start and later message_delta events each carry part of it. None if absent or unreadable."""
+    usage = {}
+    for data in reply_events(body):
         found = data.get("usage") or (data.get("message") or {}).get("usage")
         if isinstance(found, dict):
             usage.update({k: v for k, v in found.items() if isinstance(v, int) and not isinstance(v, bool)})
@@ -80,6 +91,22 @@ def reply_tokens(body):
         "cache_write": usage.get("cache_creation_input_tokens", 0),
         "cache_write_1h": usage.get("cache_write_1h", 0),
     }
+
+
+def reply_stop(body):
+    """Only the structured stop reason and, for a refusal, its category; no reply text or stop details."""
+    result = None
+    for data in reply_events(body):
+        delta = data.get("delta") if data.get("type") == "message_delta" else data
+        if not isinstance(delta, dict) or not isinstance(delta.get("stop_reason"), str) or not delta["stop_reason"]:
+            continue
+        stop_reason = delta["stop_reason"]
+        category = None
+        details = delta.get("stop_details")
+        if stop_reason == "refusal" and isinstance(details, dict) and isinstance(details.get("category"), str):
+            category = details["category"] or None
+        result = {"stop_reason": stop_reason, "refusal_category": category}
+    return result
 
 
 def provider_usage(db, now=None, hours=WINDOW_HOURS, limit=ROW_LIMIT, catalog=None):
