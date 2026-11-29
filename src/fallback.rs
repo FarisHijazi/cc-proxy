@@ -15,7 +15,8 @@
 //! model changes, so a recovered earlier target never switches it back mid-task.
 //! A pool member may be a Console API key instead of a login: it is sent as `x-api-key`,
 //! and a reply saying its credit or spend limit ran out moves on and drops the key, for
-//! every model, until the 1st of next month (UTC). Cooldowns live in memory only.
+//! every model, for `MAX_REJECTED_COOLDOWN`; the next request after that re-probes it.
+//! Cooldowns live in memory only.
 
 use crate::anthropic::schema::MessagesRequest;
 use crate::logging::Logger;
@@ -768,22 +769,6 @@ fn refusal(status: StatusCode, body: &[u8]) -> Refusal {
     }
 }
 
-/// Unix seconds of the 1st of the month after `now`, 00:00 UTC, when Console credit and spend limits reset.
-fn next_month(now: u64) -> u64 {
-    use time::{Date, Month, OffsetDateTime};
-    let fallback = now + 31 * 24 * 60 * 60;
-    let Ok(today) = OffsetDateTime::from_unix_timestamp(now as i64).map(|t| t.date()) else {
-        return fallback;
-    };
-    let (year, month) = match today.month() {
-        Month::December => (today.year() + 1, Month::January),
-        month => (today.year(), month.next()),
-    };
-    Date::from_calendar_date(year, month, 1)
-        .map(|day| day.midnight().assume_utc().unix_timestamp() as u64)
-        .unwrap_or(fallback)
-}
-
 fn is_thread_continue(body: &MessagesRequest) -> bool {
     body.extra
         .get("thread")
@@ -1002,13 +987,15 @@ pub async fn dispatch(
         };
         let spent = refused == Refusal::OutOfCredit;
         if spent && policy.on.rate_limit {
-            let until = next_month(now());
+            let until = now() + MAX_REJECTED_COOLDOWN.as_secs();
             registry.cooldowns.exhaust(&owner, until);
-            log.info(
+            log.warn(
                 "api key out of credit",
                 Some(Map::from_iter([
                     ("reqId".to_string(), json!(ctx.req_id)),
                     ("account".to_string(), json!(owner)),
+                    ("refusal".to_string(), json!("out_of_credit")),
+                    ("status".to_string(), json!(status.as_u16())),
                     ("until".to_string(), json!(until)),
                 ])),
             );
@@ -1750,16 +1737,16 @@ mod tests {
     }
 
     #[test]
-    fn credit_runs_out_until_the_first_of_next_month_utc() {
-        // 2026-11-23 21:30 UTC -> 2026-12-01; 2026-12-31 23:59:59 UTC -> 2027-01-01.
-        assert_eq!(next_month(1_795_469_400), 1_796_083_200);
-        assert_eq!(next_month(1_798_761_599), 1_798_761_600);
+    fn out_of_credit_cools_the_key_for_every_model_then_offers_it_again() {
         let cooldowns = Cooldowns::default();
-        cooldowns.exhaust("key", next_month(now()));
+        cooldowns.exhaust("key", now() + MAX_REJECTED_COOLDOWN.as_secs());
         assert!(
             cooldowns.cooling("key", "claude-opus-5-5") && cooldowns.cooling("key", EVERY_MODEL)
         );
         assert!(!cooldowns.cooling("other", "claude-opus-5-5"));
+        cooldowns.exhaust("key", now() - 1);
+        assert!(!cooldowns.cooling("key", "claude-opus-5-5"));
+        assert!(!cooldowns.cooling("key", EVERY_MODEL));
     }
 
     #[test]

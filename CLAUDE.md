@@ -370,7 +370,7 @@ member carries `budget_usd` left, and `key_budget::estimate_usd` (whole prompt a
 up to 8,192 output tokens) skips any request that might not fit. Spend is only what the proxy sent: other users of
 the key are invisible (Anthropic's cost report needs an Admin key). A key's `billing_error`, a 400 saying its credit
 is too low or its API usage limit is reached, or an unreadable 400/402, falls back under `on.rate_limit`; the first
-two also cool that key for every model until the 1st of next month, 00:00 UTC (in memory only). Incident and
+two also cool that key for every model for 5 minutes (`MAX_REJECTED_COOLDOWN`, in memory only), then the next request re-probes it; each such cooldown is a warn "api key out of credit" in serve.log (alias, refusal kind, until; never the key). Incident and
 measurements: `docs/devlog/claude_20261123-console-api-key-pool.md` (plain path).
 
 Saved accounts are claude-swap slots: cswap owns every refresh grant, and the launcher
