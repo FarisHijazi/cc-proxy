@@ -37,15 +37,14 @@ test('hidden while pending; response/stream not consumed or modified', () => {
   expect(reply).toEqual(response('codex/gpt-6.1-sol'))
 })
 
-test('toasts only actual model/account transitions and never reveal email identities', () => {
+test('toasts only actual model/account transitions and names the answering account', () => {
   const state = tracker()
   begin(state, step)
   expect(answered(state, sent(state), response('codex/gpt-6.1-sol'))).toBe(undefined)
   expect(answered(state, sent(state), response('codex/gpt-6.1-sol'))).toBe(undefined)
   const toast = answered(state, sent(state), response('user@example.com/' + model))
-  expect(toast).toBe(`Serving changed: ${model} · Anthropic · account ${parseServing('user@example.com/' + model)?.account}`)
-  expect(toast).not.toContain('user@example.com')
-  expect(display(state)).toContain('account account-')
+  expect(toast).toBe(`Serving changed: ${model} · Anthropic · account user@example.com`)
+  expect(display(state)).toContain('account user@example.com')
   expect(answered(state, sent(state), response('backup@example.com/' + model))).toContain('Serving changed:')
 })
 
@@ -155,7 +154,7 @@ test('same model shows the name once; a different model gets a warning', () => {
   const state = tracker()
   begin(state, step)
   answered(state, sent(state), response('user@example.com/' + model))
-  expect(display(state)).toMatch(new RegExp(`^Serving ${model} · Anthropic · account account-[0-9a-f]+$`))
+  expect(display(state)).toMatch(new RegExp(`^Serving ${model} · Anthropic · account user@example\\.com$`))
   expect(display(state)?.split(model).length).toBe(2)
   answered(state, sent(state), response('zai/glm-5.4'))
   expect(display(state)).toBe(`Serving ⚠️ glm-5.4 · zai · requested ${model}`)

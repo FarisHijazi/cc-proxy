@@ -70,7 +70,7 @@ The compact AbovePrompt band separates the requested model from the proxy's
 `x-claude-codex-served-by` response header. It reads response headers through the
 native `http.fetch` hook; the streaming body stays with the engine. Model/account
 changes produce one quiet toast, not model text or a transcript annotation.
-Account emails use stable local pseudonyms. No credential or pool header is read.
+The band names the proxy account alias that answered. No credential or pool header is read.
 
 Only an active main `turn.step` and a matching tool-bearing inference request
 can establish identity. Agent/parent-agent header presence excludes subagents;

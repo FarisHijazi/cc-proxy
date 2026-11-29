@@ -6,10 +6,7 @@ export function parseServing(value: string | undefined): Serving | undefined {
   const slash = value.indexOf('/')
   const account = value.slice(0, slash), model = value.slice(slash + 1)
   if (slash < 1 || !/^[a-zA-Z0-9._:@+-]+$/.test(account) || !/^[a-zA-Z0-9._:[\]-]{1,128}$/.test(model)) return
-  let hash = 2166136261
-  for (const character of account) hash = Math.imul(hash ^ character.charCodeAt(0), 16777619)
-  const label = backends.has(account) || account === 'console-api-key' ? account : `account-${(hash >>> 0).toString(16)}`
-  return { model, account: label, provider: backends.has(account) ? account : 'Anthropic' }
+  return { model, account, provider: backends.has(account) ? account : 'Anthropic' }
 }
 export function tracker() {
   return { requested: 'unknown', generation: 0, send: 0,
