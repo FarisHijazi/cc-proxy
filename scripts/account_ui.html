@@ -416,7 +416,7 @@ function budgetRow(a) {
   // Spend is read only for keys and budgeted accounts (each read is a month-long query).
   if (!on && a.kind !== "api_key") status = "Off: no budget.";
   else if (a.loading) status = "Loading month-to-date spend…";
-  else if (a.spend_usd == null) status = `Spend unknown: no traffic database to read it from.${on ? (a.kind === "api_key" ? " Not used until it is known." : " Tried after accounts known to be under their budget.") : ""}`;
+  else if (a.spend_usd == null) status = `Spend unknown: not read yet, or no traffic database.${on ? (a.kind === "api_key" ? " Not used until it is known." : " Tried after accounts known to be under their budget.") : ""}`;
   else if (!on) status = `${usd(a.spend_usd)} this month through the proxy · no budget set`;
   else status = `${usd(a.spend_usd)} of ${usd(budget)} this month through the proxy${a.spend_usd >= budget ? `: <span style="color:var(--warn)">budget reached, skipped even when pinned or preferred until the 1st (UTC)</span>` : ""}.`;
   const pct = on && a.spend_usd != null ? Math.min(100, a.spend_usd / budget * 100) : null;
