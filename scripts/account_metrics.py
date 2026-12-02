@@ -5,20 +5,26 @@ rows added since the last one. Counters and histograms start when this process d
 (Prometheus reads that as a counter reset). Gauges come from the recorder's `live` snapshot and the active window;
 a stale snapshot leaves the live gauges out (unknown, not zero) and sets cc_proxy_recorder_up to 0.
 Labels are bounded on purpose: account, model and status, never a session id or an address.
+`standing()` renders what the dashboard's Accounts view shows (subscription usage, ceilings, budgets, month spend,
+vendor quota) from values the dashboard already read; a value not read yet is left out, never zero.
 """
 
 import runpy
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
 _insights = runpy.run_path(str(Path(__file__).with_name("account_insights.py")), run_name="account_insights")
 account_of, model_of, base_model = _insights["account_of"], _insights["model_of"], _insights["base_model"]
 live_snapshot, ACTIVE_S, MIN_GENERATION_S = _insights["live_snapshot"], _insights["ACTIVE_S"], _insights["MIN_GENERATION_S"]
+_spend = runpy.run_path(str(Path(__file__).with_name("account_key_spend.py")), run_name="account_key_spend")
+price, reply_cost = _spend["price"], _spend["reply_cost"]
 
 TTFT_BUCKETS = (0.25, 0.5, 1, 2, 3, 5, 8, 13, 20, 30, 60)
 SPEED_BUCKETS = (5, 10, 20, 30, 50, 75, 100, 150, 200, 300, 500)
-TOKEN_TYPES = ("input", "cache_read", "output")
+DURATION_BUCKETS = (1, 2, 5, 10, 20, 30, 60, 120, 300, 600)
+TOKEN_TYPES = ("input", "cache_read", "output", "cache_write")
 MAX_PAIRS = 256  # at most this many account/model pairs, plus one overflow pair
 OVERFLOW = ("other", "other")
 
@@ -40,7 +46,8 @@ class Metrics:
         self.lock = threading.Lock()
         self.cursor = None  # last flows rowid counted
         self.requests, self.errors, self.fallbacks, self.tokens = {}, {}, {}, {}
-        self.ttft, self.speed = {}, {}
+        self.refusals, self.cost = {}, {}
+        self.ttft, self.speed, self.duration = {}, {}, {}
         self.pairs = set()
         self.sessions, self.machines = {}, {}  # (account, session) / host -> latest started
 
@@ -69,24 +76,32 @@ class Metrics:
             first = db.execute("SELECT min(rowid) FROM flows INDEXED BY flows_started WHERE started > ?", (now - ACTIVE_S,)).fetchone()[0]
             self.cursor = newest if first is None else first - 1
         columns = {row[1] for row in db.execute("PRAGMA table_info(flows)")}
-        first_token = "first_token" if "first_token" in columns else "NULL"
-        tokens = ("input_tokens, cache_read_tokens, output_tokens"
-                  if {"input_tokens", "cache_read_tokens", "output_tokens"} <= columns else "NULL, NULL, NULL")
+        optional = lambda name: name if name in columns else "NULL"
         rows = db.execute(
-            f"SELECT rowid, started, finished, {first_token}, session_id, coalesce(client_host, client_ip, 'unknown'), "
-            f"status, model, served_by, account, {tokens} FROM flows WHERE rowid > ? AND rowid <= ? "
+            f"SELECT rowid, started, finished, {optional('first_token')}, session_id, "
+            "coalesce(client_host, client_ip, 'unknown'), status, model, served_by, account, "
+            f"{optional('stop_reason')}, {optional('cache_write_1h_tokens')}, "
+            + ", ".join(optional(f"{kind}_tokens") for kind in TOKEN_TYPES)
+            + " FROM flows WHERE rowid > ? AND rowid <= ? "
             "AND model IS NOT NULL AND coalesce(url, '') NOT LIKE '%/v1/messages/count_tokens%'",
             (self.cursor, newest)).fetchall()
-        for _, started, finished, first, session, host, status, model, served, placeholder, *counts in rows:
+        for _, started, finished, first, session, host, status, model, served, placeholder, stop, write_1h, *counts in rows:
             actual = (account_of(served, placeholder), model_of(served, model))
             key = self.pair(*actual)
             code = str(status) if isinstance(status, int) and 100 <= status <= 599 else "none"
             self.requests[key + (code,)] = self.requests.get(key + (code,), 0) + 1
             self.errors[key] = self.errors.get(key, 0) + (status is None or status >= 400)
             self.fallbacks[key] = self.fallbacks.get(key, 0) + (bool(served) and base_model(model) != base_model(actual[1]))
+            self.refusals[key] = self.refusals.get(key, 0) + (stop == "refusal")
             if counts[0] is not None:
                 for kind, value in zip(TOKEN_TYPES, counts):
-                    self.tokens[key + (kind,)] = self.tokens.get(key + (kind,), 0) + (value or 0)
+                    if kind != "cache_write" or value is not None:
+                        self.tokens[key + (kind,)] = self.tokens.get(key + (kind,), 0) + (value or 0)
+                if status == 200 and price(base_model(actual[1])) is not None:
+                    tokens = dict(zip(TOKEN_TYPES, (value or 0 for value in counts)), cache_write_1h=write_1h or 0)
+                    self.cost[key] = self.cost.get(key, 0) + reply_cost(base_model(actual[1]), tokens)
+            if finished:
+                self.duration.setdefault(key, Histogram(DURATION_BUCKETS)).observe(finished - started)
             if first:
                 self.ttft.setdefault(key, Histogram(TTFT_BUCKETS)).observe(first - started)
                 if finished and counts[2] and finished - first >= MIN_GENERATION_S:
@@ -127,10 +142,14 @@ def render(m, live, now, has_db):
     family(lines, "cc_proxy_errors_total", "counter", "Model calls with no reply or a 4xx/5xx status.", m.errors, pair)
     family(lines, "cc_proxy_fallbacks_total", "counter", "Model calls answered by a different model than requested.",
            m.fallbacks, pair)
-    family(lines, "cc_proxy_tokens_total", "counter", "Tokens the replies reported, by type (input, cache_read, "
-           "output).", m.tokens, pair + ("type",))
+    family(lines, "cc_proxy_tokens_total", "counter", "Tokens the replies reported, by type (input includes cache "
+           "writes; cache_read, output, cache_write).", m.tokens, pair + ("type",))
+    family(lines, "cc_proxy_refusals_total", "counter", "Replies that stopped with stop_reason refusal.", m.refusals, pair)
+    family(lines, "cc_proxy_cost_usd_total", "counter", "Anthropic API list-price USD of successful replies with a "
+           "known price (a subscription's figure is an equivalent, not a bill).", m.cost, pair)
     histogram(lines, "cc_proxy_ttft_seconds", "Time from request to the first streamed token.", m.ttft)
     histogram(lines, "cc_proxy_output_tokens_per_second", "Output tokens per second after the first token.", m.speed)
+    histogram(lines, "cc_proxy_request_duration_seconds", "Time from request to the end of the reply.", m.duration)
     active = {(account,): 0 for account, _ in m.errors}
     for account, _ in m.sessions:
         active[(account,)] = active.get((account,), 0) + 1
@@ -156,4 +175,66 @@ def render(m, live, now, has_db):
                {(): len({ip for ip in live["connections"] if ip})})
         family(lines, "cc_proxy_live_snapshot_age_seconds", "gauge", "Age of the recorder's live snapshot.",
                {(): round(now - live["at"], 3)})
+    return "\n".join(lines) + "\n"
+
+
+def timestamp(iso):
+    try:
+        return datetime.fromisoformat(iso).timestamp() if iso else None
+    except (AttributeError, ValueError):
+        return None
+
+
+def standing(accounts, cfg, quota, db_bytes, disk_free, router_up):
+    """What the Accounts view shows, as gauges. `accounts` are the dashboard's account entries read so far
+    (an alias missing from them is not read yet), `quota` its vendor snapshots or None."""
+    usage, resets, spend = {}, {}, {}
+    for entry in accounts:
+        alias = entry.get("alias")
+        for window, reading in (entry.get("usage") or {}).items():
+            if reading.get("utilization") is not None:
+                usage[(alias, window)] = reading["utilization"]
+            if timestamp(reading.get("resets_at")) is not None:
+                resets[(alias, window)] = timestamp(reading["resets_at"])
+        if entry.get("spend_usd") is not None:
+            spend[(alias,)] = entry["spend_usd"]
+    aliases = [*cfg.get("accounts", {}), *cfg.get("api_key_accounts", {})]
+    used, limit, quota_resets, balances = {}, {}, {}, {}
+    for provider, snapshot in (quota or {}).items():
+        for window in snapshot.get("windows") or []:
+            key = (provider, window.get("label"), window.get("unit"))
+            if window.get("used") is not None:
+                used[key] = window["used"]
+            if window.get("limit") is not None:
+                limit[key] = window["limit"]
+            if timestamp(window.get("resets_at")) is not None:
+                quota_resets[key] = timestamp(window["resets_at"])
+        for name, amount in (snapshot.get("balances") or {}).items():
+            if isinstance(amount, (int, float)):
+                balances[(provider, name, snapshot.get("currency"))] = amount
+    lines = []
+    family(lines, "cc_proxy_account_usage_percent", "gauge", "Subscription usage the provider reports, by window "
+           "(five_hour, seven_day, ...).", usage, ("account", "window"))
+    family(lines, "cc_proxy_account_usage_reset_timestamp_seconds", "gauge", "When that usage window resets.",
+           resets, ("account", "window"))
+    family(lines, "cc_proxy_account_disabled", "gauge", "1 when the account is disabled in the dashboard.",
+           {(a,): int(a in cfg.get("disabled", [])) for a in aliases}, ("account",))
+    family(lines, "cc_proxy_account_failover_at_percent", "gauge", "Usage ceiling at which the account leaves the "
+           "pool (absent = none).", {(a,): v for a, v in cfg.get("failover_at", {}).items()}, ("account",))
+    family(lines, "cc_proxy_account_budget_usd", "gauge", "Monthly max budget (absent = none).",
+           {(a,): v for a, v in cfg.get("max_budget_usd", {}).items()}, ("account",))
+    family(lines, "cc_proxy_account_month_spend_usd", "gauge", "USD this proxy spent through the alias since the "
+           "1st (UTC), as the budget counts it; read only for keys and budgeted accounts.", spend, ("account",))
+    names = ("provider", "window", "unit")
+    family(lines, "cc_proxy_provider_quota_used", "gauge", "Vendor quota used, in `unit`.", used, names)
+    family(lines, "cc_proxy_provider_quota_limit", "gauge", "Vendor quota limit, in `unit`.", limit, names)
+    family(lines, "cc_proxy_provider_quota_reset_timestamp_seconds", "gauge", "When that vendor quota resets.",
+           quota_resets, names)
+    family(lines, "cc_proxy_provider_balance", "gauge", "Vendor monetary balance.", balances,
+           ("provider", "balance", "currency"))
+    family(lines, "cc_proxy_traffic_db_bytes", "gauge", "Traffic database size, WAL included.",
+           {(): db_bytes} if db_bytes is not None else {})
+    family(lines, "cc_proxy_traffic_disk_free_bytes", "gauge", "Free space on the traffic database's disk.",
+           {(): disk_free} if disk_free is not None else {})
+    family(lines, "cc_proxy_router_up", "gauge", "1 when the proxy listener accepts a connection.", {(): int(router_up)})
     return "\n".join(lines) + "\n"

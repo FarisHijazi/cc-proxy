@@ -59,13 +59,16 @@ agy_quota = runpy.run_path(str(HERE / "account_agy_quota.py"), run_name="account
 RemoteLinks = runpy.run_path(str(HERE / "account_remote_links.py"), run_name="account_remote_links")["RemoteLinks"]
 _insights = runpy.run_path(str(HERE / "account_insights.py"), run_name="account_insights")
 insights, speeds, speed_options = _insights["insights"], _insights["speeds"], _insights["speed_options"]
-Metrics = runpy.run_path(str(HERE / "account_metrics.py"), run_name="account_metrics")["Metrics"]
+_metrics = runpy.run_path(str(HERE / "account_metrics.py"), run_name="account_metrics")
+Metrics, standing = _metrics["Metrics"], _metrics["standing"]
 INSIGHTS_CACHE_S = 10
 INSIGHTS_MAX_HOURS = 24  # a week of rows was measured at 48 s cold on the live 18 GB database
 MCPRelay = runpy.run_path(str(HERE / "account_mcp_relay.py"), run_name="account_mcp_relay")["MCPRelay"]
 LINKS_CACHE_S = 60
 # Three blocking calls to Cursor per read, so read it less often than usage.
 QUOTA_CACHE_S = 300
+# Scrapes keep account usage and spend at most this old, without polling Anthropic as often as an open dashboard.
+METRICS_CACHE_S = 300
 
 
 def checked_tiers(tiers):
@@ -475,12 +478,7 @@ class Dashboard:
         else:
             quota = part("quota", self.provider_quota, QUOTA_CACHE_S)
             recorded = part("provider_usage", lambda: self.recorded_provider_usage(cfg))
-        db_path = Path(cfg["traffic_db"]).expanduser() if cfg.get("traffic_db") else None
-        try:
-            socket.create_connection((self.proxy.hostname, self.proxy.port), 1).close()
-            proxy_up = True
-        except OSError:
-            proxy_up = False
+        db_path, db_bytes, disk_free = self.db_size(cfg)
         return {
             "accounts": accounts,
             "main": cfg.get("main"),
@@ -499,13 +497,22 @@ class Dashboard:
             "provider_usage": recorded,
             "provider_quota": quota,
             "pending": pending,
-            "proxy": {"address": f"{self.proxy.hostname}:{self.proxy.port}", "up": proxy_up},
-            "db": {
-                "path": str(db_path) if db_path else None,
-                "bytes": sum(p.stat().st_size for p in db_path.parent.glob(db_path.name + "*")) if db_path and db_path.exists() else 0,
-                "disk_free": shutil.disk_usage(db_path.parent if db_path else Path.home()).free,
-            },
+            "proxy": {"address": f"{self.proxy.hostname}:{self.proxy.port}", "up": self.proxy_up()},
+            "db": {"path": str(db_path) if db_path else None, "bytes": db_bytes, "disk_free": disk_free},
         }
+
+    def proxy_up(self):
+        try:
+            socket.create_connection((self.proxy.hostname, self.proxy.port), 1).close()
+            return True
+        except OSError:
+            return False
+
+    @staticmethod
+    def db_size(cfg):
+        db_path = Path(cfg["traffic_db"]).expanduser() if cfg.get("traffic_db") else None
+        size = sum(p.stat().st_size for p in db_path.parent.glob(db_path.name + "*")) if db_path and db_path.exists() else 0
+        return db_path, size, shutil.disk_usage(db_path.parent if db_path else Path.home()).free
 
     def traffic(self, query):
         db = self.database(self.config())
@@ -617,13 +624,22 @@ class Dashboard:
             return result
 
     def prometheus(self):
-        """Prometheus text exposition of the same traffic (account_metrics.py)."""
-        db = self.database(self.config())
+        """Prometheus text exposition of the same traffic and the Accounts view (account_metrics.py).
+        Account parts come from the dashboard's own cache; a scrape never waits for one to be read."""
+        cfg = self.config()
+        db = self.database(cfg)
         try:
-            return self.metrics.scrape(db).encode()
+            traffic = self.metrics.scrape(db)
         finally:
             if db is not None:
                 db.close()
+        cached = lambda key, read, ttl=METRICS_CACHE_S: self.state_part(key, read, True, ttl)[0]
+        accounts = [cached(("account", a), lambda a=a, s=s: self.account(a, s, cfg)) for a, s in cfg["accounts"].items()]
+        accounts += [cached(("key", a), lambda a=a: self.key_account(a, cfg)) for a in cfg.get("api_key_accounts", {})]
+        quota = cached("quota", self.provider_quota, QUOTA_CACHE_S)
+        _, db_bytes, disk_free = self.db_size(cfg)
+        return (traffic + standing([a for a in accounts if a and "alias" in a], cfg, quota, db_bytes, disk_free,
+                                   self.proxy_up())).encode()
 
     def usage(self, hours):
         """Model calls and reported tokens over `hours`, in total and per machine, session and

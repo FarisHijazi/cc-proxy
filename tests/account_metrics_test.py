@@ -196,3 +196,79 @@ def test_pruning_does_not_replay_retained_rows(db):
     metrics.scrape(db, NOW)
     m = samples(metrics.scrape(db, NOW))
     assert value(m, "cc_proxy_requests_total", account="a@example.com", model="claude-opus-5-5", status="200") == 2
+
+
+def test_cache_writes_refusals_cost_and_duration(db):
+    flow(db, "1", 60, duration=11.0, tokens=(1_000_000, 0, 0))
+    db.execute("UPDATE flows SET cache_write_tokens = 400000, cache_write_1h_tokens = 0, stop_reason = 'refusal'")
+    flow(db, "2", 60, served="codex/gpt-6.1-sol", tokens=(10, 0, 20))  # no Anthropic price: no cost
+    m = samples(Metrics().scrape(db, NOW))
+    a = {"account": "a@example.com", "model": "claude-opus-5-5"}
+    assert value(m, "cc_proxy_tokens_total", **a, type="cache_write") == 400000
+    assert value(m, "cc_proxy_tokens_total", account="codex", model="gpt-6.1-sol", type="cache_write") is None
+    assert value(m, "cc_proxy_refusals_total", **a) == 1
+    assert value(m, "cc_proxy_refusals_total", account="codex", model="gpt-6.1-sol") == 0
+    rates = runpy.run_path(str(scripts / "account_key_spend.py"))["price"]("claude-opus-5-5")
+    expected = (600_000 * rates["input"] + 400_000 * rates["cache_write_5m"]) / 1e6
+    assert value(m, "cc_proxy_cost_usd_total", **a) == pytest.approx(expected)
+    assert value(m, "cc_proxy_cost_usd_total", account="codex", model="gpt-6.1-sol") is None
+    assert value(m, "cc_proxy_request_duration_seconds_bucket", **a, le="10") == 0
+    assert value(m, "cc_proxy_request_duration_seconds_bucket", **a, le="20") == 1
+
+
+def test_standing_renders_what_the_accounts_view_shows():
+    standing = runpy.run_path(str(scripts / "account_metrics.py"))["standing"]
+    accounts = [{"alias": "a@example.com", "spend_usd": None, "usage": {
+                    "five_hour": {"utilization": 48.0, "resets_at": "1970-01-12T13:46:40+00:00"},
+                    "seven_day": {"utilization": 99.0, "resets_at": None}}},
+                {"alias": "key", "kind": "api_key", "usage": {}, "spend_usd": 12.5}]
+    cfg = {"accounts": {"a@example.com": 1, "b@example.com": 2}, "api_key_accounts": {"key": {}},
+           "disabled": ["b@example.com"], "failover_at": {"a@example.com": 90}, "max_budget_usd": {"key": 180}}
+    quota = {"codex": {"windows": [{"label": "Weekly", "used": 8.0, "limit": 100, "unit": "%",
+                                    "resets_at": "1970-01-12T13:46:40Z"}]},
+             "kimi": {"windows": [], "currency": "credits", "balances": {"available": 3, "cash": None}},
+             "agy": {"error": "agy quota: TimeoutError"}}
+    m = samples(standing(accounts, cfg, quota, 1024, 2048, True))
+    assert value(m, "cc_proxy_account_usage_percent", account="a@example.com", window="five_hour") == 48
+    assert value(m, "cc_proxy_account_usage_reset_timestamp_seconds", account="a@example.com", window="five_hour") == NOW
+    assert value(m, "cc_proxy_account_usage_reset_timestamp_seconds", account="a@example.com", window="seven_day") is None
+    assert value(m, "cc_proxy_account_usage_percent", account="b@example.com", window="five_hour") is None, "not read yet"
+    assert value(m, "cc_proxy_account_disabled", account="b@example.com") == 1
+    assert value(m, "cc_proxy_account_disabled", account="key") == 0
+    assert value(m, "cc_proxy_account_failover_at_percent", account="a@example.com") == 90
+    assert value(m, "cc_proxy_account_budget_usd", account="key") == 180
+    assert value(m, "cc_proxy_account_month_spend_usd", account="key") == 12.5
+    assert value(m, "cc_proxy_account_month_spend_usd", account="a@example.com") is None, "unknown, not zero"
+    weekly = {"provider": "codex", "window": "Weekly", "unit": "%"}
+    assert (value(m, "cc_proxy_provider_quota_used", **weekly), value(m, "cc_proxy_provider_quota_limit", **weekly)) == (8, 100)
+    assert value(m, "cc_proxy_provider_quota_reset_timestamp_seconds", **weekly) == NOW
+    assert value(m, "cc_proxy_provider_balance", provider="kimi", balance="available", currency="credits") == 3
+    assert value(m, "cc_proxy_provider_balance", provider="kimi", balance="cash", currency="credits") is None
+    assert (value(m, "cc_proxy_traffic_db_bytes"), value(m, "cc_proxy_traffic_disk_free_bytes")) == (1024, 2048)
+    assert value(m, "cc_proxy_router_up") == 1
+
+
+def test_dashboard_metrics_use_cached_account_reads(tmp_path):
+    ui = runpy.run_path(str(scripts / "account_ui.py"), run_name="account_ui")
+    accounts = tmp_path / "accounts.json"
+    accounts.write_text(json.dumps({"accounts": {"a@example.com": 1}}))
+    board = ui["Dashboard"](accounts, "http://127.0.0.1:9", Path("/etc/ssl/certs/ca-certificates.crt"))
+    reads, release = [], threading.Event()
+
+    def account(alias, slot, cfg):
+        release.wait(10)
+        reads.append(alias)
+        return {"alias": alias, "usage": {"seven_day": {"utilization": 60.0, "resets_at": None}}, "spend_usd": None}
+
+    board.account = account
+    board.provider_quota = dict
+    first = samples(board.prometheus().decode())
+    assert value(first, "cc_proxy_account_usage_percent", account="a@example.com", window="seven_day") is None, \
+        "a scrape never waits for the read"
+    release.set()
+    board.state_jobs[("account", "a@example.com")].result()
+    second = samples(board.prometheus().decode())
+    assert value(second, "cc_proxy_account_usage_percent", account="a@example.com", window="seven_day") == 60
+    assert value(second, "cc_proxy_router_up") == 0
+    board.prometheus()
+    assert reads == ["a@example.com"], "fresh cached value: no re-read"
