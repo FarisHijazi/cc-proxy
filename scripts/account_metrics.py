@@ -92,13 +92,14 @@ class Metrics:
             self.requests[key + (code,)] = self.requests.get(key + (code,), 0) + 1
             self.errors[key] = self.errors.get(key, 0) + (status is None or status >= 400)
             self.fallbacks[key] = self.fallbacks.get(key, 0) + (bool(served) and base_model(model) != base_model(actual[1]))
-            self.refusals[key] = self.refusals.get(key, 0) + (stop == "refusal")
+            if stop is not None:  # no structured stop reason: unknown, so a pair with none has no series
+                self.refusals[key] = self.refusals.get(key, 0) + (stop == "refusal")
             if counts[0] is not None:
                 for kind, value in zip(TOKEN_TYPES, counts):
                     if kind != "cache_write" or value is not None:
                         self.tokens[key + (kind,)] = self.tokens.get(key + (kind,), 0) + (value or 0)
-                if status == 200 and price(base_model(actual[1])) is not None:
-                    tokens = dict(zip(TOKEN_TYPES, (value or 0 for value in counts)), cache_write_1h=write_1h or 0)
+                if status == 200 and None not in counts and price(base_model(actual[1])) is not None:
+                    tokens = dict(zip(TOKEN_TYPES, counts), cache_write_1h=write_1h or 0)
                     self.cost[key] = self.cost.get(key, 0) + reply_cost(base_model(actual[1]), tokens)
             if finished:
                 self.duration.setdefault(key, Histogram(DURATION_BUCKETS)).observe(finished - started)
@@ -201,6 +202,8 @@ def standing(accounts, cfg, quota, db_bytes, disk_free, router_up):
     aliases = [*cfg.get("accounts", {}), *cfg.get("api_key_accounts", {})]
     used, limit, quota_resets, balances = {}, {}, {}, {}
     for provider, snapshot in (quota or {}).items():
+        if not isinstance(snapshot, dict):  # a reader with no login returns None
+            continue
         for window in snapshot.get("windows") or []:
             key = (provider, window.get("label"), window.get("unit"))
             if window.get("used") is not None:

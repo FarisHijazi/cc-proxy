@@ -202,10 +202,15 @@ def test_cache_writes_refusals_cost_and_duration(db):
     flow(db, "1", 60, duration=11.0, tokens=(1_000_000, 0, 0))
     db.execute("UPDATE flows SET cache_write_tokens = 400000, cache_write_1h_tokens = 0, stop_reason = 'refusal'")
     flow(db, "2", 60, served="codex/gpt-6.1-sol", tokens=(10, 0, 20))  # no Anthropic price: no cost
+    db.execute("UPDATE flows SET cache_write_tokens = 0, stop_reason = 'end_turn' WHERE id = '2'")
+    flow(db, "3", 60, served="b@example.com/claude-opus-5-5")  # no cache writes or stop reason recorded
     m = samples(Metrics().scrape(db, NOW))
+    b = {"account": "b@example.com", "model": "claude-opus-5-5"}
+    assert value(m, "cc_proxy_refusals_total", **b) is None, "no stop reason recorded: unknown, not zero"
+    assert value(m, "cc_proxy_cost_usd_total", **b) is None, "partly reported usage is not priced"
     a = {"account": "a@example.com", "model": "claude-opus-5-5"}
     assert value(m, "cc_proxy_tokens_total", **a, type="cache_write") == 400000
-    assert value(m, "cc_proxy_tokens_total", account="codex", model="gpt-6.1-sol", type="cache_write") is None
+    assert value(m, "cc_proxy_tokens_total", **b, type="cache_write") is None
     assert value(m, "cc_proxy_refusals_total", **a) == 1
     assert value(m, "cc_proxy_refusals_total", account="codex", model="gpt-6.1-sol") == 0
     rates = runpy.run_path(str(scripts / "account_key_spend.py"))["price"]("claude-opus-5-5")
@@ -227,7 +232,7 @@ def test_standing_renders_what_the_accounts_view_shows():
     quota = {"codex": {"windows": [{"label": "Weekly", "used": 8.0, "limit": 100, "unit": "%",
                                     "resets_at": "1970-01-12T13:46:40Z"}]},
              "kimi": {"windows": [], "currency": "credits", "balances": {"available": 3, "cash": None}},
-             "agy": {"error": "agy quota: TimeoutError"}}
+             "agy": {"error": "agy quota: TimeoutError"}, "cursor-cli": None}
     m = samples(standing(accounts, cfg, quota, 1024, 2048, True))
     assert value(m, "cc_proxy_account_usage_percent", account="a@example.com", window="five_hour") == 48
     assert value(m, "cc_proxy_account_usage_reset_timestamp_seconds", account="a@example.com", window="five_hour") == NOW
