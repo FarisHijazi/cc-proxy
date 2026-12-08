@@ -545,6 +545,9 @@ pub fn start_cursor_tool_bridge(
             CursorStreamEvent::ThinkingDelta { text } => {
                 framer.emit_thinking_delta(text);
             }
+            CursorStreamEvent::ToolUse { id, name, input } => {
+                framer.emit_tool_use(id, name, &input.to_string());
+            }
             CursorStreamEvent::TextDelta { text } => {
                 let recovered = state.xml_parser.push(text);
                 for recovered_event in &recovered {
@@ -717,6 +720,11 @@ pub fn resume_cursor_tool_bridge(
                 CursorStreamEvent::ThinkingDelta { text } => {
                     if !paused_again {
                         framer.emit_thinking_delta(text);
+                    }
+                }
+                CursorStreamEvent::ToolUse { id, name, input } => {
+                    if !paused_again {
+                        framer.emit_tool_use(id, name, &input.to_string());
                     }
                 }
                 CursorStreamEvent::TextDelta { text } => {
@@ -1203,6 +1211,43 @@ mod tests {
     // -----------------------------------------------------------------------
     // BridgeRegistry tests
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn bridge_emits_native_tool_call_and_leaves_no_pending_state() {
+        let _lock = REGISTRY_LOCK.lock().unwrap();
+        BridgeRegistry::clear();
+        // A native call ends Cursor's stream without turn_ended: the server
+        // waits for the client, so the proxy's idle timeout closes it.
+        let events = vec![
+            CursorStreamEvent::ThinkingDelta {
+                text: "run it".into(),
+            },
+            CursorStreamEvent::ToolUse {
+                id: "toolu_a".into(),
+                name: "Bash".into(),
+                input: serde_json::json!({"command": "echo ok"}),
+            },
+        ];
+
+        let (sse, _) = start_cursor_tool_bridge(
+            "msg-1",
+            "cursor-test",
+            "session-native",
+            &events,
+            None,
+            Box::new(|| "id".into()),
+        );
+        let sse = String::from_utf8(sse).unwrap();
+
+        assert!(
+            sse.contains(r#""id":"toolu_a","input":{},"name":"Bash","type":"tool_use""#),
+            "{sse}"
+        );
+        assert!(sse.contains(r#"{\"command\":\"echo ok\"}"#), "{sse}");
+        assert!(sse.contains(r#""stop_reason":"tool_use""#), "{sse}");
+        assert_eq!(sse.matches("message_stop").count(), 2, "{sse}");
+        assert!(BridgeRegistry::pending_tool("session-native").is_none());
+    }
 
     #[test]
     fn bridge_registry_manages_sessions() {

@@ -184,6 +184,9 @@ impl Provider for CursorProvider {
                 return map_cursor_error_to_response(&e);
             }
         };
+        if let Some(traffic) = ctx.traffic.as_ref() {
+            traffic.write_bytes("032-upstream-response-body.bin", &upstream.body);
+        }
 
         if want_stream {
             let session_id = ctx.session_id.as_deref();
