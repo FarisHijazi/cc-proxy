@@ -209,7 +209,7 @@ fn prompt_renders_system_tools_and_messages() {
     let rendered = render_cursor_prompt(&req).unwrap();
     assert!(rendered.contains("<system>"));
     assert!(rendered.contains("<user>"));
-    assert!(rendered.contains("<tools>"));
+    assert!(!rendered.contains("<tools>"));
 }
 
 #[test]

@@ -1,6 +1,6 @@
 use crate::anthropic::schema::MessagesRequest;
 use crate::providers::translate_shared::{
-    ImageInput, InputSupport, is_anthropic_advisor_tool, public_history_text, tool_reference_text,
+    ImageInput, InputSupport, public_history_text, tool_reference_text,
 };
 
 /// Cursor receives base64 images as selected images; it cannot fetch a URL.
@@ -25,7 +25,11 @@ pub struct CursorSelectedImage {
 /// Includes:
 /// - System message (with billing-header filtering)
 /// - Conversation messages with content blocks
-/// - Tools block
+///
+/// Claude Code's tool schemas are left out. Composer only calls Cursor's own
+/// tools, and with Claude's schemas in view it passes their argument names
+/// (`file_path`), which Cursor rejects before the call reaches the proxy;
+/// `response.rs` maps Cursor's calls back to Claude Code's tools.
 ///
 /// Prior reasoning is not rendered: Cursor does not need it to continue, and as
 /// prompt text the model can echo it into its public answer.
@@ -41,33 +45,6 @@ pub fn render_cursor_prompt(req: &MessagesRequest) -> anyhow::Result<String> {
         let content = render_message_content(message);
         if let Some(c) = content {
             sections.push(format!("<{}>\n{}\n</{}>", message.role, c, message.role));
-        }
-    }
-
-    // Tools block
-    if let Some(tools) = req.extra.get("tools").and_then(|v| v.as_array())
-        && !tools.is_empty()
-    {
-        let tool_lines: Vec<String> = tools
-            .iter()
-            .filter(|t| !is_anthropic_advisor_tool(t))
-            .map(|t| {
-                let name = t.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                let description = t.get("description").and_then(|d| d.as_str()).unwrap_or("");
-                let input_schema = t
-                    .get("input_schema")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Object(Default::default()));
-                serde_json::json!({
-                    "name": name,
-                    "description": description,
-                    "input_schema": input_schema,
-                })
-                .to_string()
-            })
-            .collect();
-        if !tool_lines.is_empty() {
-            sections.push(format!("<tools>\n{}\n</tools>", tool_lines.join("\n")));
         }
     }
 
@@ -309,7 +286,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_tools_section() {
+    fn leaves_claude_tool_schemas_out() {
         let req: MessagesRequest = serde_json::from_value(serde_json::json!({
             "model": "cursor:gpt-5.5",
             "messages": [{"role": "user", "content": "hi"}],
@@ -317,8 +294,8 @@ mod tests {
         }))
         .unwrap();
         let rendered = render_cursor_prompt(&req).unwrap();
-        assert!(rendered.contains("<tools>"));
-        assert!(rendered.contains("Read"));
+        assert!(!rendered.contains("<tools>"));
+        assert!(!rendered.contains("read files"));
     }
 
     #[test]
