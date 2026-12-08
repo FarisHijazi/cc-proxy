@@ -15,16 +15,18 @@ pub enum ProxyReasoning {
     CursorCli,
     Agy,
     Zai,
+    Minimax,
 }
 
 impl ProxyReasoning {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Codex,
         Self::Kimi,
         Self::Gemini,
         Self::CursorCli,
         Self::Agy,
         Self::Zai,
+        Self::Minimax,
     ];
 
     pub const fn prefix(self) -> &'static str {
@@ -35,6 +37,7 @@ impl ProxyReasoning {
             Self::CursorCli => "ccp:cursor-cli:v1:",
             Self::Agy => "ccp:agy:v1:",
             Self::Zai => "ccp:zai:v1:",
+            Self::Minimax => "ccp:minimax:v1:",
         }
     }
 

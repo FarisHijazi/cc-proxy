@@ -1,6 +1,6 @@
-//! Z.ai GLM backend: Z.ai serves the Anthropic Messages API itself, so the request is
-//! relayed as JSON with only the Z.ai API key attached. The caller's Claude credentials,
-//! cookies and session headers never leave the proxy.
+//! API-key vendors that serve the Anthropic Messages API themselves (Z.ai GLM, MiniMax):
+//! the request is relayed as JSON with only the vendor's key attached. The caller's Claude
+//! credentials, cookies and session headers never leave the proxy.
 
 use async_trait::async_trait;
 use axum::body::Body;
@@ -16,30 +16,85 @@ use crate::logging::create_logger;
 use crate::provider::{Availability, CliHandlers, Provider, RequestContext};
 use crate::providers::translate_shared::ProxyReasoning;
 
-pub const DEFAULT_BASE_URL: &str = "https://api.z.ai/api/anthropic";
+/// One keyed vendor. Its key is `<config dir>/<name>/api_key`.
+pub struct Vendor {
+    pub name: &'static str,
+    /// The company, in key and connection messages.
+    pub vendor: &'static str,
+    /// The backend's display name, in availability messages and the provider catalog.
+    pub label: &'static str,
+    pub default_base_url: &'static str,
+    pub base_url_env: &'static str,
+    /// Only what is listed; `registry::provider_for_model` routes the vendor's whole id prefix.
+    pub models: &'static [&'static str],
+    pub reasoning: ProxyReasoning,
+    /// Vendor error codes for a spent quota, plan or balance, treated like a rejected key.
+    pub unusable_codes: &'static [&'static str],
+}
 
 /// Ids Z.ai lists at `/v1/models` and answered for the owner's key on 2026-11-24.
-/// Any other `glm-` id still routes here (`registry::provider_for_model`).
-pub const ZAI_MODELS: &[&str] = &[
-    "glm-4.5",
-    "glm-4.5-air",
-    "glm-4.6",
-    "glm-4.7",
-    "glm-5",
-    "glm-5-turbo",
-    "glm-5.1",
-    "glm-5.2",
-    "glm-5.3",
-    "glm-5.3-flash",
-    "glm-5.4",
-];
+pub static ZAI: Vendor = Vendor {
+    name: "zai",
+    vendor: "Z.ai",
+    label: "Z.ai GLM",
+    default_base_url: "https://api.z.ai/api/anthropic",
+    base_url_env: "CCP_ZAI_BASE_URL",
+    models: &[
+        "glm-4.5",
+        "glm-4.5-air",
+        "glm-4.6",
+        "glm-4.7",
+        "glm-5",
+        "glm-5-turbo",
+        "glm-5.1",
+        "glm-5.2",
+        "glm-5.3",
+        "glm-5.3-flash",
+        "glm-5.4",
+    ],
+    reasoning: ProxyReasoning::Zai,
+    unusable_codes: &["1113", "1309", "1311"],
+};
+
+/// Ids that answered on the owner's Coding Plan key on 2026-12-08. M2 and M2.1 are still
+/// listed at `/v1/models` but answer 404 "no longer available (2069)".
+pub static MINIMAX: Vendor = Vendor {
+    name: "minimax",
+    vendor: "MiniMax",
+    label: "MiniMax",
+    default_base_url: "https://api.minimax.io/anthropic",
+    base_url_env: "CCP_MINIMAX_BASE_URL",
+    models: &[
+        "MiniMax-M4",
+        "MiniMax-M3.1-Flash",
+        "MiniMax-M3",
+        "MiniMax-M2.7",
+        "MiniMax-M2.7-highspeed",
+        "MiniMax-M2.5",
+        "MiniMax-M2.5-highspeed",
+    ],
+    reasoning: ProxyReasoning::Minimax,
+    // platform.minimax.io/docs/api-reference/errorcode: key (1004, 2049, 2057), balance or credit
+    // (1008, 2053, 2067), the 5-hour plan window (2056), model outside the plan (2061, 2068).
+    unusable_codes: &[
+        "1004", "1008", "2049", "2053", "2056", "2057", "2061", "2067", "2068",
+    ],
+};
+
+pub const VENDORS: [&Vendor; 2] = [&ZAI, &MINIMAX];
 
 /// Cooldown for a rejected key, a spent balance or a model outside the plan.
 const UNUSABLE_RETRY_AFTER: &str = "300";
 const RATE_LIMIT_RETRY_AFTER: &str = "5";
 
-pub fn api_key() -> Option<String> {
-    read_key(&key_path())
+impl Vendor {
+    fn key_path(&self) -> std::path::PathBuf {
+        crate::paths::vendor_api_key_file(&crate::paths::DirResolverEnv::default(), self.name)
+    }
+
+    fn api_key(&self) -> Option<String> {
+        read_key(&self.key_path())
+    }
 }
 
 fn read_key(path: &std::path::Path) -> Option<String> {
@@ -47,36 +102,31 @@ fn read_key(path: &std::path::Path) -> Option<String> {
     (!key.is_empty()).then_some(key)
 }
 
-pub struct ZaiProvider {
+pub struct KeyedProvider {
+    vendor: &'static Vendor,
     client: reqwest::Client,
     base_url: String,
 }
 
-impl Default for ZaiProvider {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ZaiProvider {
-    pub fn new() -> Self {
-        Self::with_base_url(crate::config::zai_base_url())
-    }
-
-    pub fn with_base_url(base_url: impl Into<String>) -> Self {
+impl KeyedProvider {
+    pub fn new(vendor: &'static Vendor) -> Self {
         Self {
+            vendor,
             client: reqwest::Client::builder()
                 .connect_timeout(std::time::Duration::from_secs(10))
                 .read_timeout(std::time::Duration::from_secs(300))
                 .build()
-                .expect("failed to build Z.ai client"),
-            base_url: base_url.into().trim_end_matches('/').to_string(),
+                .unwrap_or_else(|_| panic!("failed to build {} client", vendor.vendor)),
+            base_url: crate::config::keyed_base_url(vendor)
+                .trim_end_matches('/')
+                .to_string(),
         }
     }
 
     async fn relay(&self, path: &str, body: MessagesRequest, ctx: RequestContext) -> Response {
-        let Some(key) = api_key() else {
-            return unusable("no Z.ai API key is configured");
+        let vendor = self.vendor;
+        let Some(key) = vendor.api_key() else {
+            return unusable(&format!("no {} API key is configured", vendor.vendor));
         };
         let mut request = match serde_json::to_value(&body) {
             Ok(value) => value,
@@ -88,7 +138,7 @@ impl ZaiProvider {
                 );
             }
         };
-        prepare_request(&mut request);
+        prepare_request(&mut request, vendor.reasoning);
         if let Some(monitor) = ctx.monitor.as_ref() {
             monitor.upstream_started(&ctx.req_id);
         }
@@ -112,7 +162,7 @@ impl ZaiProvider {
                 return json_error(
                     StatusCode::BAD_GATEWAY,
                     "api_error",
-                    "Z.ai upstream connection failed",
+                    format!("{} upstream connection failed", vendor.vendor),
                 );
             }
         };
@@ -120,7 +170,7 @@ impl ZaiProvider {
         if !status.is_success() {
             let retry_after = upstream.headers().get(http::header::RETRY_AFTER).cloned();
             let text = upstream.text().await.unwrap_or_default();
-            return upstream_error(status, &text, retry_after, &ctx.req_id);
+            return upstream_error(vendor, status, &text, retry_after, &ctx.req_id);
         }
         let content_type = upstream
             .headers()
@@ -131,7 +181,7 @@ impl ZaiProvider {
             .to_str()
             .is_ok_and(|value| value.starts_with("text/event-stream"));
         let body = if streamed {
-            let mut lines = LineMarker::default();
+            let mut lines = LineMarker::new(vendor.reasoning);
             let stream = upstream.bytes_stream().map(move |chunk| {
                 chunk
                     .map(|bytes| lines.push(&bytes))
@@ -140,12 +190,12 @@ impl ZaiProvider {
             Body::from_stream(stream)
         } else {
             match upstream.bytes().await {
-                Ok(bytes) => Body::from(mark_json(&bytes)),
+                Ok(bytes) => Body::from(mark_json(&bytes, vendor.reasoning)),
                 Err(_) => {
                     return json_error(
                         StatusCode::BAD_GATEWAY,
                         "api_error",
-                        "Z.ai upstream response was interrupted",
+                        format!("{} upstream response was interrupted", vendor.vendor),
                     );
                 }
             }
@@ -159,8 +209,8 @@ impl ZaiProvider {
     }
 }
 
-/// Z.ai's own reasoning signatures go back to it unwrapped; `max_tokens` is omitted when unset.
-fn prepare_request(request: &mut Value) {
+/// The vendor's own reasoning signatures go back to it unwrapped; `max_tokens` is omitted when unset.
+fn prepare_request(request: &mut Value, reasoning: ProxyReasoning) {
     if let Some(object) = request.as_object_mut()
         && object.get("max_tokens").is_some_and(Value::is_null)
     {
@@ -169,7 +219,7 @@ fn prepare_request(request: &mut Value) {
     let Some(messages) = request.get_mut("messages").and_then(Value::as_array_mut) else {
         return;
     };
-    let prefix = ProxyReasoning::Zai.prefix();
+    let prefix = reasoning.prefix();
     for block in messages
         .iter_mut()
         .filter_map(|message| message.get_mut("content")?.as_array_mut())
@@ -183,9 +233,9 @@ fn prepare_request(request: &mut Value) {
     }
 }
 
-/// Mark Z.ai's reasoning signatures as this proxy's, so Anthropic never receives one
-/// (it rejects a signature it did not issue) and Z.ai gets its own back.
-fn mark_signatures(value: &mut Value) {
+/// Mark the vendor's reasoning signatures as this proxy's, so Anthropic never receives one
+/// (it rejects a signature it did not issue) and the vendor gets its own back.
+fn mark_signatures(value: &mut Value, reasoning: ProxyReasoning) {
     match value {
         Value::Object(object) => {
             let signed = matches!(
@@ -197,21 +247,23 @@ fn mark_signatures(value: &mut Value) {
                     Value::String(signature)
                         if signed && key == "signature" && !signature.is_empty() =>
                     {
-                        *signature = format!("{}{signature}", ProxyReasoning::Zai.prefix());
+                        *signature = format!("{}{signature}", reasoning.prefix());
                     }
-                    _ => mark_signatures(child),
+                    _ => mark_signatures(child, reasoning),
                 }
             }
         }
-        Value::Array(items) => items.iter_mut().for_each(mark_signatures),
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| mark_signatures(item, reasoning)),
         _ => {}
     }
 }
 
-fn mark_json(bytes: &[u8]) -> Bytes {
+fn mark_json(bytes: &[u8], reasoning: ProxyReasoning) -> Bytes {
     match serde_json::from_slice::<Value>(bytes) {
         Ok(mut value) => {
-            mark_signatures(&mut value);
+            mark_signatures(&mut value, reasoning);
             serde_json::to_vec(&value).map_or_else(|_| Bytes::copy_from_slice(bytes), Bytes::from)
         }
         Err(_) => Bytes::copy_from_slice(bytes),
@@ -219,13 +271,21 @@ fn mark_json(bytes: &[u8]) -> Bytes {
 }
 
 /// Rewrites signed SSE `data:` lines as they complete; everything else passes through.
-#[derive(Default)]
 struct LineMarker {
+    reasoning: ProxyReasoning,
     pending: Vec<u8>,
     signed_blocks: std::collections::HashSet<u64>,
 }
 
 impl LineMarker {
+    fn new(reasoning: ProxyReasoning) -> Self {
+        Self {
+            reasoning,
+            pending: Vec::new(),
+            signed_blocks: std::collections::HashSet::new(),
+        }
+    }
+
     fn push(&mut self, chunk: &[u8]) -> Bytes {
         self.pending.extend_from_slice(chunk);
         let Some(end) = self.pending.iter().rposition(|byte| *byte == b'\n') else {
@@ -264,7 +324,7 @@ impl LineMarker {
                     && block["signature"].as_str().is_some_and(|s| !s.is_empty())
                     && self.signed_blocks.insert(index)
                 {
-                    mark_signatures(block);
+                    mark_signatures(block, self.reasoning);
                 }
                 format!("data: {value}{ending}").into_bytes()
             }
@@ -273,28 +333,30 @@ impl LineMarker {
     }
 }
 
-/// Z.ai reports quota, plan and balance trouble as 429 (codes 1113, 1309, 1311) and a bad
-/// key as 401. All of them become a plain 429 so the fallback chain answers instead;
-/// the vendor's billing text is logged, never shown to the client.
+/// A bad key (401-403) and the vendor's quota, plan and balance codes (Z.ai sends them as
+/// 429 with `error.code`; MiniMax ends `error.message` with `(code)`) all become a plain 429
+/// so the fallback chain answers instead; the vendor's billing text is logged, never shown.
 fn upstream_error(
+    vendor: &Vendor,
     status: StatusCode,
     text: &str,
     retry_after: Option<HeaderValue>,
     req_id: &str,
 ) -> Response {
-    let code =
-        serde_json::from_str::<Value>(text)
-            .ok()
-            .and_then(|reply| match &reply["error"]["code"] {
-                Value::String(code) => Some(code.clone()),
-                Value::Number(code) => Some(code.to_string()),
-                _ => None,
-            });
+    let code = serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|reply| error_code(&reply["error"]));
     let unusable = matches!(status.as_u16(), 401..=403)
-        || matches!(code.as_deref(), Some("1113" | "1309" | "1311"));
+        || code
+            .as_deref()
+            .is_some_and(|code| vendor.unusable_codes.contains(&code));
     if !unusable && status != StatusCode::TOO_MANY_REQUESTS {
         if status.is_server_error() {
-            return json_error(StatusCode::BAD_GATEWAY, "api_error", "Z.ai upstream error");
+            return json_error(
+                StatusCode::BAD_GATEWAY,
+                "api_error",
+                format!("{} upstream error", vendor.vendor),
+            );
         }
         let mut response = Response::new(Body::from(text.to_string()));
         *response.status_mut() = status;
@@ -308,17 +370,20 @@ fn upstream_error(
     fields.insert("reqId".into(), Value::String(req_id.to_string()));
     fields.insert("status".into(), Value::from(status.as_u16()));
     fields.insert(
-        "zaiError".into(),
+        format!("{}Error", vendor.name),
         code.clone().map_or(Value::Null, Value::String),
     );
-    create_logger("zai").warn("zai unavailable", Some(fields));
+    create_logger(vendor.name).warn(&format!("{} unavailable", vendor.name), Some(fields));
     let mut response = if unusable {
-        unusable_response("Z.ai GLM is unavailable for this key (credential, plan or balance)")
+        unusable_response(&format!(
+            "{} is unavailable for this key (credential, plan or balance)",
+            vendor.label
+        ))
     } else {
         json_error(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limit_error",
-            "Z.ai GLM is rate limited",
+            format!("{} is rate limited", vendor.label),
         )
     };
     let retry_after = match (unusable, retry_after) {
@@ -330,6 +395,21 @@ fn upstream_error(
         .headers_mut()
         .insert(http::header::RETRY_AFTER, retry_after);
     response
+}
+
+fn error_code(error: &Value) -> Option<String> {
+    match &error["code"] {
+        Value::String(code) => return Some(code.clone()),
+        Value::Number(code) => return Some(code.to_string()),
+        _ => {}
+    }
+    let digits = error["message"]
+        .as_str()?
+        .trim_end()
+        .strip_suffix(')')?
+        .rsplit_once('(')?
+        .1;
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then(|| digits.to_string())
 }
 
 fn unusable_response(message: &str) -> Response {
@@ -346,30 +426,32 @@ fn unusable(message: &str) -> Response {
 }
 
 #[async_trait]
-impl Provider for ZaiProvider {
+impl Provider for KeyedProvider {
     fn preserves_native_tool_documents(&self) -> bool {
         true
     }
 
     fn name(&self) -> &'static str {
-        "zai"
+        self.vendor.name
     }
 
     fn supported_models(&self) -> Vec<String> {
-        ZAI_MODELS
+        self.vendor
+            .models
             .iter()
             .map(|model| (*model).to_string())
             .collect()
     }
 
     fn cli(&self) -> &'static dyn CliHandlers {
-        &ZAI_CLI
+        self.vendor
     }
 
     fn availability(&self) -> Availability {
+        let path = self.vendor.key_path();
         Availability::from_file(
-            &key_path(),
-            format!("put a Z.ai API key in {}", key_path().display()),
+            &path,
+            format!("put a {} API key in {}", self.vendor.vendor, path.display()),
         )
     }
 
@@ -382,30 +464,28 @@ impl Provider for ZaiProvider {
     }
 }
 
-fn key_path() -> std::path::PathBuf {
-    crate::paths::zai_api_key_file(&crate::paths::DirResolverEnv::default())
-}
-
-pub struct ZaiCli;
-pub static ZAI_CLI: ZaiCli = ZaiCli;
-
-impl CliHandlers for ZaiCli {
+impl CliHandlers for Vendor {
     fn login(&self) -> anyhow::Result<()> {
         anyhow::bail!(
-            "Z.ai uses an API key: write it to {} (mode 600)",
-            key_path().display()
+            "{} uses an API key: write it to {} (mode 600)",
+            self.vendor,
+            self.key_path().display()
         )
     }
     fn device(&self) -> anyhow::Result<()> {
         self.login()
     }
     fn status(&self) -> anyhow::Result<()> {
-        println!("Key path: {}", key_path().display());
-        println!("Configured: {}", api_key().is_some());
+        println!("Key path: {}", self.key_path().display());
+        println!("Configured: {}", self.api_key().is_some());
         Ok(())
     }
     fn logout(&self) -> anyhow::Result<()> {
-        anyhow::bail!("Delete {} to remove the Z.ai key", key_path().display())
+        anyhow::bail!(
+            "Delete {} to remove the {} key",
+            self.key_path().display(),
+            self.vendor
+        )
     }
 }
 
@@ -420,7 +500,7 @@ mod tests {
             {"type": "thinking", "thinking": "t", "signature": "aa7681f1ff8c44bc"},
             {"type": "text", "text": "pong", "signature": "untouched"}
         ]});
-        mark_signatures(&mut reply);
+        mark_signatures(&mut reply, ProxyReasoning::Zai);
         let marked = reply["content"][0]["signature"].as_str().unwrap();
         assert_eq!(ProxyReasoning::of(marked), Some(ProxyReasoning::Zai));
         assert_eq!(reply["content"][1]["signature"], "untouched");
@@ -428,7 +508,7 @@ mod tests {
         let mut request = json!({"model": "glm-4.6", "max_tokens": null, "messages": [
             {"role": "assistant", "content": [reply["content"][0].clone()]}
         ]});
-        prepare_request(&mut request);
+        prepare_request(&mut request, ProxyReasoning::Zai);
         assert_eq!(
             request["messages"][0]["content"][0]["signature"],
             "aa7681f1ff8c44bc"
@@ -437,8 +517,31 @@ mod tests {
     }
 
     #[test]
+    fn each_vendor_marks_and_unwraps_only_its_own_signatures() {
+        let signature = "3f".repeat(32);
+        let mut reply =
+            json!({"content": [{"type": "thinking", "thinking": "t", "signature": signature}]});
+        mark_signatures(&mut reply, MINIMAX.reasoning);
+        let marked = reply["content"][0]["signature"].as_str().unwrap();
+        assert_eq!(marked, format!("ccp:minimax:v1:{signature}"));
+        assert_eq!(ProxyReasoning::of(marked), Some(ProxyReasoning::Minimax));
+
+        let request =
+            json!({"messages": [{"role": "assistant", "content": [reply["content"][0].clone()]}]});
+        let mut for_zai = request.clone();
+        prepare_request(&mut for_zai, ZAI.reasoning);
+        assert_eq!(for_zai, request);
+        let mut for_minimax = request;
+        prepare_request(&mut for_minimax, MINIMAX.reasoning);
+        assert_eq!(
+            for_minimax["messages"][0]["content"][0]["signature"],
+            signature
+        );
+    }
+
+    #[test]
     fn sse_signature_lines_are_marked_across_chunk_boundaries() {
-        let mut marker = LineMarker::default();
+        let mut marker = LineMarker::new(ProxyReasoning::Zai);
         let first = marker.push(b"event: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"signature_delta\", \"sig");
         let second = marker.push(b"nature\": \"abc\"}}\n\ndata: {\"type\": \"ping\"}\n");
         let text = String::from_utf8([first, second].concat()).unwrap();
@@ -458,7 +561,7 @@ mod tests {
     #[test]
     fn split_signature_is_prefixed_once_per_block_and_round_trips() {
         for initial in ["", "start"] {
-            let mut marker = LineMarker::default();
+            let mut marker = LineMarker::new(ProxyReasoning::Zai);
             let mut signatures = [String::new(), String::new()];
             for index in [0, 1] {
                 let events = [
@@ -485,7 +588,7 @@ mod tests {
                 let mut request = json!({"messages":[{"role":"assistant", "content":[
                     {"type":"thinking", "thinking":"t", "signature":signature}
                 ]}]});
-                prepare_request(&mut request);
+                prepare_request(&mut request, ProxyReasoning::Zai);
                 assert_eq!(
                     request["messages"][0]["content"][0]["signature"],
                     format!("{initial}abcdef")
@@ -495,7 +598,16 @@ mod tests {
     }
 
     async fn error_parts(status: u16, body: Value) -> (StatusCode, Option<String>, String) {
+        vendor_error_parts(&ZAI, status, body).await
+    }
+
+    async fn vendor_error_parts(
+        vendor: &Vendor,
+        status: u16,
+        body: Value,
+    ) -> (StatusCode, Option<String>, String) {
         let response = upstream_error(
+            vendor,
             StatusCode::from_u16(status).unwrap(),
             &body.to_string(),
             None,
@@ -528,6 +640,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn minimax_codes_in_the_message_tail_decide_the_failure_class() {
+        let reply = |kind: &str, message: &str| {
+            json!({"type": "error",
+            "error": {"type": kind, "message": message}, "request_id": "r"})
+        };
+        for (status, message) in [
+            (429, "insufficient balance, please recharge (1008)"),
+            (429, "usage limit exceeded, please recharge (2056)"),
+            (
+                401,
+                "login fail: Please carry the API secret key in the 'X-Api-Key' field",
+            ),
+        ] {
+            let (status, retry, text) =
+                vendor_error_parts(&MINIMAX, status, reply("rate_limit_error", message)).await;
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{message}");
+            assert_eq!(retry.as_deref(), Some(UNUSABLE_RETRY_AFTER));
+            assert!(text.contains("MiniMax is unavailable"), "{text}");
+            assert!(!text.contains("recharge"), "{text}");
+        }
+        let (status, retry, _) = vendor_error_parts(
+            &MINIMAX,
+            429,
+            reply("rate_limit_error", "rate limit exceeded (1002)"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(retry.as_deref(), Some(RATE_LIMIT_RETRY_AFTER));
+        let (status, _, text) = vendor_error_parts(
+            &MINIMAX,
+            404,
+            reply(
+                "not_found_error",
+                "The model \"MiniMax-M2\" is no longer available. (2069)",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(text.contains("(2069)"));
+        let (_, retry, _) =
+            vendor_error_parts(&ZAI, 429, reply("rate_limit_error", "balance (1008)")).await;
+        assert_eq!(
+            retry.as_deref(),
+            Some(RATE_LIMIT_RETRY_AFTER),
+            "codes are per vendor"
+        );
+    }
+
+    #[tokio::test]
     async fn invalid_requests_pass_through_and_server_errors_are_generic() {
         let (status, _, text) =
             error_parts(400, json!({"error": {"message": "prompt is too long"}})).await;
@@ -546,8 +707,12 @@ mod tests {
             home: "/nonexistent".into(),
             env: [("CCP_CONFIG_DIR".to_string(), dir.display().to_string())].into(),
         };
-        let path = crate::paths::zai_api_key_file(&deps);
+        let path = crate::paths::vendor_api_key_file(&deps, ZAI.name);
         assert_eq!(path, dir.join("zai").join("api_key"));
+        assert_eq!(
+            crate::paths::vendor_api_key_file(&deps, MINIMAX.name),
+            dir.join("minimax").join("api_key")
+        );
         std::fs::write(&path, "  secret-value\n").unwrap();
         assert_eq!(read_key(&path).as_deref(), Some("secret-value"));
         std::fs::write(&path, "\n").unwrap();

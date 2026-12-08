@@ -89,13 +89,16 @@ impl Registry {
                 .map(|model| (*model).to_string())
                 .collect(),
         );
-        models.insert(
-            "zai".into(),
-            crate::providers::zai::ZAI_MODELS
-                .iter()
-                .map(|model| (*model).to_string())
-                .collect(),
-        );
+        for vendor in crate::providers::keyed::VENDORS {
+            models.insert(
+                vendor.name.into(),
+                vendor
+                    .models
+                    .iter()
+                    .map(|model| (*model).to_string())
+                    .collect(),
+            );
+        }
         models.insert(
             "local".into(),
             crate::providers::gemini::GeminiProvider::local().supported_models(),
@@ -112,8 +115,13 @@ impl Registry {
                 "gemini" => Arc::new(crate::providers::gemini::GeminiProvider::new()),
                 "local" => Arc::new(crate::providers::gemini::GeminiProvider::local()),
                 "grok" => Arc::new(crate::providers::grok::GrokProvider::new()),
-                "zai" => Arc::new(crate::providers::zai::ZaiProvider::new()),
-                _ => Arc::new(PlaceholderProvider::new(name, entries.clone())),
+                _ => match crate::providers::keyed::VENDORS
+                    .into_iter()
+                    .find(|vendor| vendor.name == name)
+                {
+                    Some(vendor) => Arc::new(crate::providers::keyed::KeyedProvider::new(vendor)),
+                    None => Arc::new(PlaceholderProvider::new(name, entries.clone())),
+                },
             };
             handlers.insert(name.clone(), handler);
         }
@@ -267,7 +275,8 @@ impl Registry {
             ("gemini", "Gemini"),
             ("grok", "Grok"),
             ("local", "Local"),
-            ("zai", "Z.ai GLM"),
+            ("zai", crate::providers::keyed::ZAI.label),
+            ("minimax", crate::providers::keyed::MINIMAX.label),
         ];
         let mut catalog = serde_json::Map::new();
         for (provider, models) in groups {
@@ -367,6 +376,9 @@ impl Registry {
         // Z.ai serves every GLM id behind one endpoint, listed or not.
         if normalized.starts_with("glm-") {
             return self.handlers.get("zai").cloned();
+        }
+        if normalized.to_ascii_lowercase().starts_with("minimax-") {
+            return self.handlers.get("minimax").cloned();
         }
 
         None
@@ -582,6 +594,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn only_minimax_ids_route_to_minimax_in_any_case() {
+        let registry = Registry::with_default_alias();
+        for model in [
+            "MiniMax-M4",
+            "minimax-m4",
+            "MINIMAX-M2.7-highspeed[1m]",
+            "MiniMax-M9-unlisted",
+        ] {
+            let provider = registry.provider_for_model(model, None).unwrap();
+            assert_eq!(provider.name(), "minimax", "{model}");
+        }
+        for model in ["opus", "glm-5.4", "kimi-k3", "gpt-6-luna", "minimax"] {
+            let provider = registry.provider_for_model(model, None);
+            assert_ne!(provider.map(|p| p.name()), Some("minimax"), "{model}");
+        }
+        let catalog = registry.provider_catalog();
+        assert_eq!(catalog["minimax"]["label"], "MiniMax");
+        let listed = catalog["minimax"]["models"].as_array().unwrap();
+        assert_eq!(listed.len(), crate::providers::keyed::MINIMAX.models.len());
+        assert!(listed.contains(&serde_json::json!("MiniMax-M4")));
+        assert_eq!(catalog["zai"]["label"], "Z.ai GLM");
     }
 
     #[test]

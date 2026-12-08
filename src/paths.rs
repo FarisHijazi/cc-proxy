@@ -89,9 +89,9 @@ pub fn kimi_api_key_file(deps: &DirResolverEnv) -> PathBuf {
     resolve_config_dir(deps).join("kimi").join("api_key")
 }
 
-/// The Z.ai API key (plain text, mode 600) for the `zai` GLM backend.
-pub fn zai_api_key_file(deps: &DirResolverEnv) -> PathBuf {
-    resolve_config_dir(deps).join("zai").join("api_key")
+/// A keyed vendor's API key (plain text, mode 600): `zai/api_key`, `minimax/api_key`.
+pub fn vendor_api_key_file(deps: &DirResolverEnv, vendor: &str) -> PathBuf {
+    resolve_config_dir(deps).join(vendor).join("api_key")
 }
 
 pub fn cursor_auth_file(deps: &DirResolverEnv) -> PathBuf {
