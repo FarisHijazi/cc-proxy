@@ -56,8 +56,11 @@ pub fn frame_cursor_stream(
                     *cache_write_tokens,
                 );
             }
+            CursorStreamEvent::ToolUse { id, name, input } => {
+                framer.emit_tool_use(id, name, &input.to_string());
+            }
             CursorStreamEvent::End => {
-                framer.emit_final_message("end_turn");
+                framer.finalize();
             }
             CursorStreamEvent::Session { .. } => {
                 // Session events are informational, not mapped to SSE
@@ -104,6 +107,7 @@ pub struct CursorSseFramer<'a> {
     text_index: i32,
     usage_input_tokens: u64,
     usage_output_tokens: u64,
+    saw_tool_use: bool,
     finalized: bool,
 }
 
@@ -121,6 +125,7 @@ impl<'a> CursorSseFramer<'a> {
             text_index: -1,
             usage_input_tokens: 0,
             usage_output_tokens: 0,
+            saw_tool_use: false,
             finalized: false,
         }
     }
@@ -275,6 +280,14 @@ impl<'a> CursorSseFramer<'a> {
     /// Emit a tool_use pause: content block + message_delta with
     /// stop_reason="tool_use" + message_stop.
     pub fn emit_tool_pause(&mut self, tool_use_id: &str, tool_name: &str, partial_json: &str) {
+        self.emit_tool_use(tool_use_id, tool_name, partial_json);
+        self.emit_final_message("tool_use");
+    }
+
+    /// Emit a complete tool_use content block; `finalize` then stops with
+    /// stop_reason="tool_use".
+    pub fn emit_tool_use(&mut self, tool_use_id: &str, tool_name: &str, partial_json: &str) {
+        self.saw_tool_use = true;
         self.close_open_blocks();
         self.ensure_start();
         let index = self.next_content_block_index();
@@ -309,8 +322,6 @@ impl<'a> CursorSseFramer<'a> {
         });
         self.output
             .extend_from_slice(&format_sse_event_bytes(EVENT_CONTENT_BLOCK_STOP, &data));
-
-        self.emit_final_message("tool_use");
     }
 
     pub fn emit_final_message(&mut self, stop_reason: &str) {
@@ -351,7 +362,12 @@ impl<'a> CursorSseFramer<'a> {
         if !self.finalized {
             self.ensure_start();
             self.close_open_blocks();
-            self.emit_final_message("end_turn");
+            let stop_reason = if self.saw_tool_use {
+                "tool_use"
+            } else {
+                "end_turn"
+            };
+            self.emit_final_message(stop_reason);
         }
     }
 }
@@ -467,6 +483,33 @@ mod tests {
         let event_names: Vec<&str> = events.iter().map(|e| e.0.as_str()).collect();
         assert!(event_names.contains(&"message_start"));
         assert!(event_names.contains(&"message_stop"));
+    }
+
+    #[test]
+    fn sse_native_tool_call_stops_with_tool_use() {
+        let mut body = test_frames::shell_tool_call_started_frame("call-a", "echo ok");
+        body.extend_from_slice(&test_frames::usage_frame(10, 5));
+        let upstream = CursorUpstreamResponse {
+            status: 200,
+            body,
+            error_detail: None,
+        };
+
+        let sse = frame_cursor_stream(&upstream, "msg_1", "cursor-test");
+        let events = parse_sse_events(&String::from_utf8_lossy(&sse));
+        let block = events
+            .iter()
+            .find_map(|(_, data)| {
+                data.get("content_block")
+                    .filter(|b| b["type"] == "tool_use")
+            })
+            .expect("tool_use block");
+        assert_eq!(block["name"], "Bash");
+        let stops: Vec<_> = events
+            .iter()
+            .filter_map(|(_, data)| data.pointer("/delta/stop_reason"))
+            .collect();
+        assert_eq!(stops, vec!["tool_use"]);
     }
 
     #[test]

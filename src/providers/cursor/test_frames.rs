@@ -56,3 +56,32 @@ pub(crate) fn usage_frame_full(
 pub(crate) fn end_frame() -> Vec<u8> {
     encode_connect_frame(b"", 2).to_vec()
 }
+
+/// Shape captured from Cursor on 2026-12-08: composer's native call as an
+/// `interaction_update.tool_call_started` (field 2): call id in field 1, then a
+/// `ToolCall` whose one variant (shell=1, read=8, edit=12) wraps its args in field 1.
+pub(crate) fn tool_call_started_frame(call_id: &str, variant: u64, args: &[u8]) -> Vec<u8> {
+    let mut tool_call = bytes_field(variant, &bytes_field(1, args));
+    tool_call.extend(bytes_field(57, call_id.as_bytes()));
+    let mut started = bytes_field(1, call_id.as_bytes());
+    started.extend(bytes_field(2, &tool_call));
+    started.extend(bytes_field(3, b"model-call-0"));
+    interaction_frame(2, &started)
+}
+
+pub(crate) fn shell_tool_call_started_frame(call_id: &str, command: &str) -> Vec<u8> {
+    let mut args = bytes_field(1, command.as_bytes());
+    args.extend(varint_field(3, 30_000));
+    args.extend(bytes_field(4, call_id.as_bytes()));
+    tool_call_started_frame(call_id, 1, &args)
+}
+
+pub(crate) fn read_tool_call_started_frame(call_id: &str, path: &str) -> Vec<u8> {
+    tool_call_started_frame(call_id, 8, &bytes_field(1, path.as_bytes()))
+}
+
+pub(crate) fn edit_tool_call_started_frame(call_id: &str, path: &str, content: &str) -> Vec<u8> {
+    let mut args = bytes_field(1, path.as_bytes());
+    args.extend(bytes_field(6, content.as_bytes()));
+    tool_call_started_frame(call_id, 12, &args)
+}

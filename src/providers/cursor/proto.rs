@@ -147,11 +147,11 @@ pub struct AgentServerMessage {
 
 #[derive(Clone, PartialEq, Message)]
 pub struct InteractionUpdate {
-    #[prost(message, optional, tag = "1")]
+    #[prost(message, optional, tag = "4")]
     pub thinking_delta: Option<ThinkingDelta>,
-    #[prost(message, optional, tag = "2")]
+    #[prost(message, optional, tag = "1")]
     pub text_delta: Option<TextDelta>,
-    #[prost(message, optional, tag = "3")]
+    #[prost(message, optional, tag = "14")]
     pub turn_ended: Option<TurnEnded>,
 }
 

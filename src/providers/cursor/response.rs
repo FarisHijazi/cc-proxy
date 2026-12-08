@@ -17,6 +17,13 @@ pub enum CursorStreamEvent {
     TextDelta {
         text: String,
     },
+    /// A call the model made to one of Cursor's own tools, as the Claude Code
+    /// tool that does the same thing.
+    ToolUse {
+        id: String,
+        name: String,
+        input: serde_json::Value,
+    },
     Usage {
         input_tokens: u64,
         output_tokens: u64,
@@ -106,12 +113,16 @@ pub fn decode_cursor_upstream(
     let events = decode_upstream_response(&upstream.body)?;
 
     let mut text_content = String::new();
+    let mut tool_uses = Vec::new();
     let mut final_input_tokens: u64 = 0;
     let mut final_output_tokens: u64 = 0;
 
     for event in &events {
         match event {
             CursorStreamEvent::TextDelta { text } => text_content.push_str(text),
+            CursorStreamEvent::ToolUse { id, name, input } => tool_uses.push(
+                serde_json::json!({"type": "tool_use", "id": id, "name": name, "input": input}),
+            ),
             CursorStreamEvent::Usage {
                 input_tokens,
                 output_tokens,
@@ -126,16 +137,24 @@ pub fn decode_cursor_upstream(
     }
 
     let input_tokens = final_input_tokens.max(estimate_input_tokens(&text_content));
+    let stop_reason = if tool_uses.is_empty() {
+        "end_turn"
+    } else {
+        "tool_use"
+    };
+    let mut content = Vec::new();
+    if !text_content.is_empty() || tool_uses.is_empty() {
+        content.push(serde_json::json!({"type": "text", "text": text_content}));
+    }
+    content.extend(tool_uses);
 
     Ok(serde_json::json!({
         "id": message_id,
         "type": "message",
         "role": "assistant",
-        "content": [
-            {"type": "text", "text": text_content}
-        ],
+        "content": content,
         "model": model,
-        "stop_reason": "end_turn",
+        "stop_reason": stop_reason,
         "stop_sequence": null,
         "usage": {
             "input_tokens": input_tokens,
@@ -253,7 +272,59 @@ fn current_usage(payload: &[u8]) -> Option<(u64, u64, u64, u64)> {
     Some((usage[0], usage[1], usage[2], usage[3]))
 }
 
+fn message_field(bytes: &[u8], number: u64) -> Option<&[u8]> {
+    proto_fields(bytes)
+        .find(|field| field.number == number && field.wire_type == 2)
+        .map(|field| field.data)
+}
+
+fn string_field(bytes: &[u8], number: u64) -> Option<&str> {
+    std::str::from_utf8(message_field(bytes, number)?).ok()
+}
+
+/// `interaction_update.tool_call_started` (field 2) is the model's own call,
+/// before Cursor splits it into the exec steps its client would run.
+/// Its `ToolCall` holds one variant, each wrapping its args in field 1.
+fn tool_call_started(payload: &[u8]) -> Option<CursorStreamEvent> {
+    let started = message_field(message_field(payload, 1)?, 2)?;
+    let tool_call = message_field(started, 2)?;
+    let variant = proto_fields(tool_call).find(|field| field.wire_type == 2)?;
+    let args = message_field(variant.data, 1).unwrap_or_default();
+    let mapped = match variant.number {
+        1 => {
+            string_field(args, 1).map(|command| ("Bash", serde_json::json!({ "command": command })))
+        }
+        8 => string_field(args, 1).map(|path| ("Read", serde_json::json!({ "file_path": path }))),
+        12 => string_field(args, 1)
+            .zip(string_field(args, 6))
+            .map(|(path, content)| {
+                (
+                    "Write",
+                    serde_json::json!({ "file_path": path, "content": content }),
+                )
+            }),
+        _ => None,
+    };
+    Some(match mapped {
+        Some((name, input)) => CursorStreamEvent::ToolUse {
+            id: format!("toolu_{}", uuid::Uuid::new_v4().simple()),
+            name: name.to_string(),
+            input,
+        },
+        None => CursorStreamEvent::TextDelta {
+            text: format!(
+                "\n[cursor: its native tool #{} has no Claude Code equivalent here]\n",
+                variant.number
+            ),
+        },
+    })
+}
+
 fn events_from_current_payload(payload: &[u8], events: &mut Vec<CursorStreamEvent>) -> bool {
+    if let Some(tool_use) = tool_call_started(payload) {
+        events.push(tool_use);
+        return true;
+    }
     let mut decoded = false;
     if let Some(text) = nested_text(payload, 4) {
         events.push(CursorStreamEvent::ThinkingDelta { text });
@@ -436,6 +507,97 @@ mod tests {
         let err = result.unwrap_err();
         assert_eq!(err.status(), Some(429));
         assert!(err.to_string().contains("quota exceeded"));
+    }
+
+    #[test]
+    fn native_tool_call_id_is_not_decoded_as_text() {
+        let call_id = "call-00000000-0000-0000-0000-000000000000-composer_call_toy\nfc_toy_0";
+        let mut body = test_frames::thinking_frame("The user wants me to run it.");
+        body.extend_from_slice(&test_frames::shell_tool_call_started_frame(
+            call_id, "echo ok",
+        ));
+
+        let events = decode_upstream_response(&body).unwrap();
+        let text: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                CursorStreamEvent::TextDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(text.is_empty(), "tool call id leaked as text: {text:?}");
+    }
+
+    fn tool_uses(events: &[CursorStreamEvent]) -> Vec<(String, serde_json::Value)> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                CursorStreamEvent::ToolUse { id, name, input } => {
+                    assert!(id.starts_with("toolu_"), "{id}");
+                    Some((name.clone(), input.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn native_tool_calls_become_claude_code_tool_uses() {
+        let mut body = test_frames::shell_tool_call_started_frame("call-a", "echo ok");
+        body.extend(test_frames::read_tool_call_started_frame(
+            "call-b",
+            "/tmp/a.txt",
+        ));
+        body.extend(test_frames::edit_tool_call_started_frame(
+            "call-c",
+            "/tmp/b.txt",
+            "hello",
+        ));
+
+        let events = decode_upstream_response(&body).unwrap();
+        assert_eq!(
+            tool_uses(&events),
+            vec![
+                ("Bash".into(), serde_json::json!({"command": "echo ok"})),
+                (
+                    "Read".into(),
+                    serde_json::json!({"file_path": "/tmp/a.txt"})
+                ),
+                (
+                    "Write".into(),
+                    serde_json::json!({"file_path": "/tmp/b.txt", "content": "hello"})
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn unmapped_native_tool_call_is_visible_not_silent() {
+        let body = test_frames::tool_call_started_frame("call-a", 5, b"");
+        let events = decode_upstream_response(&body).unwrap();
+        assert!(
+            matches!(&events[..], [CursorStreamEvent::TextDelta { text }] if text.contains("#5"))
+        );
+    }
+
+    #[test]
+    fn non_streaming_tool_call_is_a_tool_use_block() {
+        let mut body = test_frames::text_frame("Running it.");
+        body.extend(test_frames::shell_tool_call_started_frame(
+            "call-a", "echo ok",
+        ));
+        let upstream = CursorUpstreamResponse {
+            status: 200,
+            body,
+            error_detail: None,
+        };
+
+        let json = decode_cursor_upstream(&upstream, "msg_test", "cursor-test").unwrap();
+        assert_eq!(json["stop_reason"], "tool_use");
+        assert_eq!(json["content"][0]["text"], "Running it.");
+        assert_eq!(json["content"][1]["type"], "tool_use");
+        assert_eq!(json["content"][1]["name"], "Bash");
+        assert_eq!(json["content"][1]["input"]["command"], "echo ok");
     }
 
     #[test]
