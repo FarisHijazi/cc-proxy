@@ -1,6 +1,6 @@
 import type { HttpInit, HttpResponse, TurnStepInput, TurnStepResult } from 'claude-code'
 export type Serving = { model: string; account: string; provider: string }
-const backends = new Set(['codex', 'gemini', 'cursor', 'cursor-cli', 'kimi', 'grok', 'zai', 'local', 'agy'])
+const backends = new Set(['codex', 'gemini', 'cursor', 'cursor-cli', 'kimi', 'grok', 'zai', 'minimax', 'local', 'agy'])
 export function parseServing(value: string | undefined): Serving | undefined {
   if (!value || value.length > 512 || /[\u0000- \u007f]/.test(value)) return
   const slash = value.indexOf('/')

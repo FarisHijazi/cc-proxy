@@ -5,6 +5,6 @@ pub mod cursor;
 pub mod cursor_cli;
 pub mod gemini;
 pub mod grok;
+pub mod keyed;
 pub mod kimi;
 pub mod translate_shared;
-pub mod zai;

@@ -235,6 +235,7 @@ fn default_tiers() -> &'static [Tier] {
                     "kimi-k3-256k",
                     "k3-256k",
                     "glm-",
+                    "minimax-",
                 ],
                 [
                     ("anthropic", "claude-sonnet-5-5"),
@@ -307,6 +308,7 @@ pub fn defaults() -> Value {
             "codex": DEFAULT_CODEX,
             "kimi": DEFAULT_KIMI,
             "zai": DEFAULT_ZAI,
+            "minimax": DEFAULT_MINIMAX,
         },
         "tiers": default_tiers(),
     })
@@ -328,6 +330,7 @@ const DEFAULT_CLAUDE: &[&str] = &["accounts", "codex"];
 const DEFAULT_CODEX: &[&str] = &["codex", "accounts"];
 const DEFAULT_KIMI: &[&str] = &["kimi", "accounts", "codex"];
 const DEFAULT_ZAI: &[&str] = &["zai", "accounts", "codex"];
+const DEFAULT_MINIMAX: &[&str] = &["minimax", "accounts", "codex"];
 
 /// Built-in tier providers retain their provider-target meaning, as do other backend
 /// names that are not routable model ids. `cursor-cli` remains a literal model.
@@ -366,6 +369,7 @@ fn chain(
         (None, None) if family == "codex" => DEFAULT_CODEX.to_vec(),
         (None, None) if family == "kimi" => DEFAULT_KIMI.to_vec(),
         (None, None) if family == "zai" => DEFAULT_ZAI.to_vec(),
+        (None, None) if family == "minimax" => DEFAULT_MINIMAX.to_vec(),
         (None, None) => Vec::new(),
     };
     let tier = policy.tier(model);
@@ -1350,6 +1354,7 @@ mod tests {
         "kimi",
         "local",
         "zai",
+        "minimax",
     ];
 
     fn names() -> Vec<String> {
@@ -1662,6 +1667,27 @@ mod tests {
                 !chain(provider, model, 1, &policy)
                     .iter()
                     .any(|step| matches!(step, Step::Substitute(m) if m.starts_with("glm-"))),
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn minimax_falls_back_like_glm_and_is_never_a_substitute() {
+        let policy = Policy::default();
+        assert_eq!(
+            chain("minimax", "MiniMax-M4", 1, &policy),
+            [
+                Step::Original,
+                Step::Account(0, "claude-sonnet-5-5".into()),
+                sub("gpt-6-luna")
+            ]
+        );
+        for (provider, model) in [("anthropic", "claude-opus-5-5"), ("zai", "glm-5.4")] {
+            assert!(
+                !chain(provider, model, 1, &policy).iter().any(
+                    |step| matches!(step, Step::Substitute(m) if m.to_ascii_lowercase().starts_with("minimax-"))
+                ),
                 "{model}"
             );
         }

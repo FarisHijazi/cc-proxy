@@ -625,9 +625,9 @@ pub fn kimi_api_key_base_url() -> String {
     })
 }
 
-pub fn zai_base_url() -> String {
-    std::env::var("CCP_ZAI_BASE_URL")
-        .unwrap_or_else(|_| crate::providers::zai::DEFAULT_BASE_URL.to_string())
+/// `CCP_ZAI_BASE_URL`, `CCP_MINIMAX_BASE_URL`: the vendor's `base_url_env`.
+pub fn keyed_base_url(vendor: &crate::providers::keyed::Vendor) -> String {
+    std::env::var(vendor.base_url_env).unwrap_or_else(|_| vendor.default_base_url.to_string())
 }
 
 pub fn kimi_user_agent(default: &str) -> String {

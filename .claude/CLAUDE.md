@@ -19,6 +19,8 @@ Messages API, so the proxy speaks it too and forwards or translates each request
 - `kimi-*`, `grok-*`, and `cursor*` ids go to their own translators.
 - `glm-*` ids go to Z.ai's Anthropic-compatible API with the proxy's Z.ai key
   (`zai` backend, no translation; root `CLAUDE.md` trap 14).
+- `minimax-*` ids (any case, e.g. `MiniMax-M4`) go the same way to MiniMax with
+  the proxy's MiniMax key (`minimax` backend; root `CLAUDE.md` trap 15).
 
 The headline use is running the opus slot on a Claude subscription and the
 sonnet slot on a ChatGPT/Codex subscription in the same session, switching
