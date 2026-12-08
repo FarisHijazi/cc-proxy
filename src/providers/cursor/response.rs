@@ -439,6 +439,26 @@ mod tests {
     }
 
     #[test]
+    fn native_tool_call_id_is_not_decoded_as_text() {
+        let call_id = "call-00000000-0000-0000-0000-000000000000-composer_call_toy\nfc_toy_0";
+        let mut body = test_frames::thinking_frame("The user wants me to run it.");
+        body.extend_from_slice(&test_frames::shell_tool_call_started_frame(
+            call_id,
+            "echo ok",
+        ));
+
+        let events = decode_upstream_response(&body).unwrap();
+        let text: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                CursorStreamEvent::TextDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(text.is_empty(), "tool call id leaked as text: {text:?}");
+    }
+
+    #[test]
     fn multiple_text_deltas_accumulate() {
         let mut body = Vec::new();
         body.extend_from_slice(&test_frames::text_frame("Hello "));
