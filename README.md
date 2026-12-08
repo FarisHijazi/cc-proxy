@@ -909,6 +909,7 @@ are listed, never on the request path.
 | `agy` | the `agy` binary is on `PATH` or at `~/.local/bin/agy` |
 | `gemini` | something is listening at `gemini.baseUrl` |
 | `kimi`, `grok` | signed in through this proxy |
+| `zai`, `minimax` | an API key is in `<config dir>/zai/api_key` or `<config dir>/minimax/api_key` |
 
 Routing stays permissive: an id that is hidden still routes if you ask for it by
 name, so signing into a backend takes effect without restarting the proxy. The
@@ -1188,6 +1189,23 @@ The dashboard's agy card shows the five-hour and weekly limits that agy's own
 `/usage` panel shows, read with agy's stored access token. It is never
 refreshed by the dashboard, so the card says unknown once that token expires,
 until agy's next run renews it.
+
+### Z.ai GLM (`zai`) and MiniMax (`minimax`)
+
+Both vendors serve the Anthropic Messages API themselves, so the proxy relays
+the request unchanged except for the key: only the vendor's `x-api-key` leaves
+the proxy, never your Claude credentials. Put the key in the file (plain text,
+mode 600) and the backend's models appear.
+
+| backend | routes | key file | base URL override |
+| --- | --- | --- | --- |
+| `zai` | every `glm-*` id | `<config dir>/zai/api_key` | `CCP_ZAI_BASE_URL` |
+| `minimax` | every `minimax-*` id, any case (`MiniMax-M4`) | `<config dir>/minimax/api_key` | `CCP_MINIMAX_BASE_URL` |
+
+MiniMax uses the international host `https://api.minimax.io/anthropic`; a
+Coding Plan key from it is rejected by the China host. A bad key, a spent plan
+or an exhausted balance answers as a plain 429, so the fallback chain (the
+vendor, then Claude accounts, then Codex) takes the request instead.
 
 ### Locking the proxy (optional)
 

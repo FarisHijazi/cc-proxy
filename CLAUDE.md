@@ -88,7 +88,8 @@ metadata listener/registry/poller. Read the Mod README for correlation boundarie
 Claude Code subscription, the Codex CLI login, `cursor-agent login`, a
 signed-in Google account. Before adding a backend, check it can work without a
 per-token-billed key — if it cannot, it does not belong here. The owner explicitly authorized
-Moonshot Open Platform API-key use for Kimi on 2026-11-19, and a Z.ai API key for GLM (`zai`) on 2026-11-24;
+Moonshot Open Platform API-key use for Kimi on 2026-11-19, a Z.ai API key for GLM (`zai`) on 2026-11-24, and a
+MiniMax Coding Plan key (`minimax`) on 2026-12-08;
 these are the only vendor-key exceptions.
 On 2026-11-23 the owner also authorized one Anthropic Console API key as a pool member tried before
 the subscriptions; the proxy's own monthly budget stops it before Anthropic does (quota fallback paragraph).
@@ -108,7 +109,7 @@ that over duplicating per-backend logic.
 | `gemini` | gemini-web-api, OpenAI-compatible | none — lives in that server |
 | `cursor-cli` | the `cursor-agent` binary | none — reuses the CLI's |
 | `agy` | the Antigravity `agy` binary | none — reuses the CLI's |
-| `zai` | Z.ai's Anthropic-compatible Messages API | API key file `zai/api_key` |
+| `zai`, `minimax` | the vendor's Anthropic-compatible Messages API | API key file `<name>/api_key` |
 
 ## What this fork adds
 
@@ -216,7 +217,7 @@ any of the three.
    (SSH, systemd) agy keeps its token in `~/.gemini/antigravity-cli/antigravity-oauth-token`, which
    `scripts/account_agy_quota.py` reads (daily-cloudcode-pa `retrieveUserQuotaSummary`, plus
    `retrieveUserQuota` for the Gemini group a Starter summary omits) and never refreshes.
-14. **`zai` routes every `glm-*` id and nothing else** (`src/providers/zai/`). Z.ai speaks the Messages API, so
+14. **`zai` routes every `glm-*` id and nothing else** (`src/providers/keyed/`, the `ZAI` spec). Z.ai speaks the Messages API, so
    the request is re-serialized from `MessagesRequest` (a fallback substitute's model wins) and sent with only
    `x-api-key`, `anthropic-version` and `anthropic-beta`: never the caller's `Authorization`. The key is
    `<config dir>/zai/api_key` (plain text, mode 600; on ftower a symlink to `~/.config/claude-codex/zai/api_key`),
@@ -227,6 +228,14 @@ any of the three.
    codes 1113/1309/1311: all become a generic 429 (`retry-after: 300`; only the vendor status/code is logged), so the
    default chain `zai, accounts, codex` (GLM ids sit in the sonnet-luna tier) answers and a recovered GLM leads
    again. No default chain ever substitutes GLM for another model.
+15. **`minimax` is the second instance of the same keyed relay** (`MINIMAX` in `src/providers/keyed/`): every id
+   starting `minimax-` in any case (MiniMax spells them `MiniMax-M4`; lowercase answers too), key
+   `<config dir>/minimax/api_key`, base URL `CCP_MINIMAX_BASE_URL` (default `https://api.minimax.io/anthropic`; the
+   China host `api.minimaxi.com` rejects an international key). Listed ids are the ones that answered on 2026-12-08;
+   `/v1/models` still lists M2 and M2.1, which answer 404 code 2069, so they are left out. Signatures become
+   `ccp:minimax:v1:<sig>`. MiniMax puts its error code at the end of `error.message` (`... (1008)`), not in
+   `error.code`; the key, balance, plan-window and plan-model codes listed in `MINIMAX.unusable_codes` and any 401-403 become the same generic 429, chain `minimax, accounts, codex`
+   in the sonnet-luna tier. A new keyed vendor is one more `Vendor` static plus its `ProxyReasoning` variant.
 
 ## Working on it
 
