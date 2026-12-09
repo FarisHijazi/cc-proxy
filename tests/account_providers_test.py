@@ -113,14 +113,18 @@ def test_untagged_rows_are_classified_by_the_requested_model():
         (NOW - 95, None, "made-up-model", 400, None),
         (NOW - 96, None, "agy:claude-sonnet-4-6", 200, STREAMED),
         (NOW - 97, None, "agy-agent", 200, None),
+        (NOW - 98, None, "agy-api:gemini-4-neon-high", 200, STREAMED),
+        (NOW - 99, None, "agy-api", 200, None),
+        (NOW - 100, "agy-api/agy-api:gemini-4-neon-high", "x", 200, None),
         (NOW - 5, None, "gemini-3-pro", 200, None, "https://api.anthropic.com/v1/messages/count_tokens?beta=true"),
         (NOW - 1, "gemini/gemini-3-flash", "claude-sonnet-5", 200, None),
     ])
     found = providers["provider_usage"](db, now=NOW)["providers"]
     assert {name: card["requests"] for name, card in found.items()} == {
-        "codex": 0, "cursor-cli": 2, "agy": 2, "cursor": 2, "gemini": 2, "kimi": 1, "grok": 1, "zai": 1,
+        "codex": 0, "cursor-cli": 2, "agy": 2, "agy-api": 3, "cursor": 2, "gemini": 2, "kimi": 1, "grok": 1, "zai": 1,
         "minimax": 2, "local": 0}
     assert found["agy"]["last_model"] == "agy:claude-sonnet-4-6", "agy's claude ids are not Claude's"
+    assert found["agy-api"]["last_model"] == "agy-api:gemini-4-neon-high", "agy-api rows are never agy's, nor agy's agy-api's"
     assert found["cursor-cli"]["errors"] == 1 and found["cursor-cli"]["last_model"] == "cursor-cli:claude-4.6-opus"
     assert found["gemini"]["last_model"] == "gemini-3-flash", "the router's served_by wins over the requested id"
     assert found["gemini"]["tokens_reported"] == 1
@@ -196,7 +200,8 @@ def test_dashboard_caches_the_cursor_read_on_the_cli_card_only():
     for name in ("zai_quota", "minimax_quota", "cursor_backend_token"):
         board.provider_quota.__func__.__globals__[name] = lambda: None
     first = board.provider_quota()
-    assert sorted(first) == ["agy", "codex", "cursor-cli", "kimi", "minimax", "zai"] and first["codex"] is None and first["agy"] is None
+    assert sorted(first) == ["agy", "agy-api", "codex", "cursor-cli", "kimi", "minimax", "zai"] and first["codex"] is None and first["agy"] is None
+    assert first["agy-api"] is None, "agy-api reads the same login as agy"
     assert first["cursor-cli"]["windows"][0]["used"] == 18.25
     assert board.provider_quota() is first and calls == [1]
 
@@ -214,7 +219,7 @@ def test_malformed_cursor_fields_are_isolated_and_cached():
         board.provider_quota.__func__.__globals__[name] = lambda: None
     first = board.provider_quota()
     assert first["kimi"]["state"] == "unavailable"
-    assert {k: v for k, v in first.items() if k != "kimi"} == {"agy": None, "codex": {"error": "codex quota: ZeroDivisionError"},
+    assert {k: v for k, v in first.items() if k != "kimi"} == {"agy": None, "agy-api": None, "codex": {"error": "codex quota: ZeroDivisionError"},
                      "cursor-cli": {"error": "cursor-cli quota: ValueError"}, "zai": None, "minimax": None}
     assert "private-value" not in json.dumps(first)
     assert board.provider_quota() is first and calls == [1]
@@ -261,7 +266,7 @@ def test_cursor_api_card_follows_the_login_its_backend_uses():
     for source, expected in (("cursor-agent", [None]), ("proxy", [None, "toy-own"])):
         board = ui["Dashboard"].__new__(ui["Dashboard"])
         board.cache, tokens[:] = {}, []
-        g["cursor_backend_token"] = lambda: ("toy-own", source)
+        g["cursor_backend_token"] = lambda source=source: ("toy-own", source)
         q = board.provider_quota()
         assert sorted(tokens, key=str) == expected
         assert q["cursor"]["windows"][0]["used"] == 18.25

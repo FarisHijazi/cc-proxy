@@ -1,0 +1,38 @@
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"text": ""}]}}],"usageMetadata": {"promptTokenCount": 2738,"candidatesTokenCount": 85,"totalTokenCount": 2823,"cachedContentTokenCount": 2523},"modelVersion": "claude-sonnet-5-5-low","responseId": "req_vrtx_011ChmVd9pp9uyggGMrU966m"},"traceId": "eb507b3196793066","metadata": {}}
+
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"text": "`"}]}}],"usageMetadata": {"promptTokenCount": 2738,"candidatesTokenCount": 85,"totalTokenCount": 2823,"cachedContentTokenCount": 2523},"modelVersion": "claude-sonnet-5-5-low","responseId": "req_vrtx_011ChmVd9pp9uyggGMrU966m"},"traceId": "eb507b3196793066","metadata": {}}
+
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"text": "Cargo.toml`"}]}}],"usageMetadata": {"promptTokenCount": 2738,"candidatesTokenCount": 85,"totalTokenCount": 2823,"cachedContentTokenCount": 2523},"modelVersion": "claude-sonnet-5-5-low","responseId": "req_vrtx_011ChmVd9pp9uyggGMrU966m"},"traceId": "eb507b3196793066","metadata": {}}
+
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"text": " is the build manifest."}]}}],"usageMetadata": {"promptTokenCount": 2738,"candidatesTokenCount": 85,"totalTokenCount": 2823,"cachedContentTokenCount": 2523},"modelVersion": "claude-sonnet-5-5-low","responseId": "req_vrtx_011ChmVd9pp9uyggGMrU966m"},"traceId": "eb507b3196793066","metadata": {}}
+
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"text": " Cargo,"}]}}],"usageMetadata": {"promptTokenCount": 2738,"candidatesTokenCount": 85,"totalTokenCount": 2823,"cachedContentTokenCount": 2523},"modelVersion": "claude-sonnet-5-5-low","responseId": "req_vrtx_011ChmVd9pp9uyggGMrU966m"},"traceId": "eb507b3196793066","metadata": {}}
+
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"text": " Rust's package"}]}}],"usageMetadata": {"promptTokenCount": 2738,"candidatesTokenCount": 85,"totalTokenCount": 2823,"cachedContentTokenCount": 2523},"modelVersion": "claude-sonnet-5-5-low","responseId": "req_vrtx_011ChmVd9pp9uyggGMrU966m"},"traceId": "eb507b3196793066","metadata": {}}
+
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"text": " manager and"}]}}],"usageMetadata": {"promptTokenCount": 2738,"candidatesTokenCount": 85,"totalTokenCount": 2823,"cachedContentTokenCount": 2523},"modelVersion": "claude-sonnet-5-5-low","responseId": "req_vrtx_011ChmVd9pp9uyggGMrU966m"},"traceId": "eb507b3196793066","metadata": {}}
+
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"text": " build tool, reads it for"}]}}],"usageMetadata": {"promptTokenCount": 2738,"candidatesTokenCount": 85,"totalTokenCount": 2823,"cachedContentTokenCount": 2523},"modelVersion": "claude-sonnet-5-5-low","responseId": "req_vrtx_011ChmVd9pp9uyggGMrU966m"},"traceId": "eb507b3196793066","metadata": {}}
+
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"text": " the package"}]}}],"usageMetadata": {"promptTokenCount": 2738,"candidatesTokenCount": 85,"totalTokenCount": 2823,"cachedContentTokenCount": 2523},"modelVersion": "claude-sonnet-5-5-low","responseId": "req_vrtx_011ChmVd9pp9uyggGMrU966m"},"traceId": "eb507b3196793066","metadata": {}}
+
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"text": " met"}]}}],"usageMetadata": {"promptTokenCount": 2738,"candidatesTokenCount": 85,"totalTokenCount": 2823,"cachedContentTokenCount": 2523},"modelVersion": "claude-sonnet-5-5-low","responseId": "req_vrtx_011ChmVd9pp9uyggGMrU966m"},"traceId": "eb507b3196793066","metadata": {}}
+
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"text": "adata,"}]}}],"usageMetadata": {"promptTokenCount": 2738,"candidatesTokenCount": 85,"totalTokenCount": 2823,"cachedContentTokenCount": 2523},"modelVersion": "claude-sonnet-5-5-low","responseId": "req_vrtx_011ChmVd9pp9uyggGMrU966m"},"traceId": "eb507b3196793066","metadata": {}}
+
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"text": " dependencies, and build sett"}]}}],"usageMetadata": {"promptTokenCount": 2738,"candidatesTokenCount": 85,"totalTokenCount": 2823,"cachedContentTokenCount": 2523},"modelVersion": "claude-sonnet-5-5-low","responseId": "req_vrtx_011ChmVd9pp9uyggGMrU966m"},"traceId": "eb507b3196793066","metadata": {}}
+
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"text": "ings. The other two"}]}}],"usageMetadata": {"promptTokenCount": 2738,"candidatesTokenCount": 85,"totalTokenCount": 2823,"cachedContentTokenCount": 2523},"modelVersion": "claude-sonnet-5-5-low","responseId": "req_vrtx_011ChmVd9pp9uyggGMrU966m"},"traceId": "eb507b3196793066","metadata": {}}
+
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"text": " files are `README.md`"}]}}],"usageMetadata": {"promptTokenCount": 2738,"candidatesTokenCount": 85,"totalTokenCount": 2823,"cachedContentTokenCount": 2523},"modelVersion": "claude-sonnet-5-5-low","responseId": "req_vrtx_011ChmVd9pp9uyggGMrU966m"},"traceId": "eb507b3196793066","metadata": {}}
+
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"text": ", which is docum"}]}}],"usageMetadata": {"promptTokenCount": 2738,"candidatesTokenCount": 85,"totalTokenCount": 2823,"cachedContentTokenCount": 2523},"modelVersion": "claude-sonnet-5-5-low","responseId": "req_vrtx_011ChmVd9pp9uyggGMrU966m"},"traceId": "eb507b3196793066","metadata": {}}
+
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"text": "entation, and `main.r"}]}}],"usageMetadata": {"promptTokenCount": 2738,"candidatesTokenCount": 85,"totalTokenCount": 2823,"cachedContentTokenCount": 2523},"modelVersion": "claude-sonnet-5-5-low","responseId": "req_vrtx_011ChmVd9pp9uyggGMrU966m"},"traceId": "eb507b3196793066","metadata": {}}
+
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"text": "s`, which is source"}]}}],"usageMetadata": {"promptTokenCount": 2738,"candidatesTokenCount": 85,"totalTokenCount": 2823,"cachedContentTokenCount": 2523},"modelVersion": "claude-sonnet-5-5-low","responseId": "req_vrtx_011ChmVd9pp9uyggGMrU966m"},"traceId": "eb507b3196793066","metadata": {}}
+
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"text": " code."}]}}],"usageMetadata": {"promptTokenCount": 2738,"candidatesTokenCount": 85,"totalTokenCount": 2823,"cachedContentTokenCount": 2523},"modelVersion": "claude-sonnet-5-5-low","responseId": "req_vrtx_011ChmVd9pp9uyggGMrU966m"},"traceId": "eb507b3196793066","metadata": {}}
+
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"text": ""}]},"finishReason": "STOP"}],"usageMetadata": {"promptTokenCount": 2738,"candidatesTokenCount": 85,"totalTokenCount": 2823,"cachedContentTokenCount": 2523},"modelVersion": "claude-sonnet-5-5-low","responseId": "req_vrtx_011ChmVd9pp9uyggGMrU966m"},"traceId": "eb507b3196793066","metadata": {}}
+

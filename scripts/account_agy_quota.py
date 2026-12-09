@@ -5,8 +5,8 @@ weekly limit from Cloud Code's `retrieveUserQuotaSummary`; groups the summary om
 Starter account) only appear per model in `retrieveUserQuota`. Both are called on
 daily-cloudcode-pa, the host agy itself uses, with the access token agy stores in
 `~/.gemini/antigravity-cli/antigravity-oauth-token` (its file store, used when no keyring is
-reachable). Read fresh, never refreshed or written: agy renews it on its next run, so an expired
-token reports unknown. Read-only; costs no inference.
+reachable). The proxy's `agy-api` backend uses the same login, so its card shows this quota. Read fresh,
+never refreshed or written: agy, or the next `agy-api` request, renews it, so an expired token reports unknown. Read-only; costs no inference.
 """
 
 import json
@@ -100,7 +100,7 @@ def agy_quota(now=None, login=None, call=rpc):
         return None
     token, expired = login
     if expired:
-        return {"error": "agy access token expired; agy renews it on its next run"}
+        return {"error": "agy access token expired; agy or the proxy's agy-api renews it on its next use"}
     method = "retrieveUserQuotaSummary"
     try:
         summary = call(token, method)

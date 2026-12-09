@@ -82,6 +82,12 @@ enum Commands {
         #[command(subcommand)]
         command: ProviderGroup,
     },
+    /// Check the Antigravity direct backend (the agy CLI's session, called over HTTPS)
+    #[command(name = "agy-api")]
+    AgyApi {
+        #[command(subcommand)]
+        command: ProviderGroup,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -184,6 +190,7 @@ fn main() -> Result<()> {
         Commands::Gemini { command } => run_provider_cli("gemini", command),
         Commands::CursorCli { command } => run_provider_cli("cursor-cli", command),
         Commands::Agy { command } => run_provider_cli("agy", command),
+        Commands::AgyApi { command } => run_provider_cli("agy-api", command),
     }
 }
 

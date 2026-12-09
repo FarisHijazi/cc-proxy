@@ -396,7 +396,7 @@ class Dashboard:
         if not hit or time.time() - hit[0] >= QUOTA_CACHE_S or hit[2] != base:
             cursor_login = cursor_backend_token()
             readers = {"codex": codex_quota, "cursor-cli": lambda: cursor_card_quota(cursor_quota()),
-                       "kimi": lambda: kimi_quota(base_url=base), "agy": agy_quota,
+                       "kimi": lambda: kimi_quota(base_url=base), "agy": agy_quota, "agy-api": agy_quota,
                        "zai": zai_quota, "minimax": minimax_quota}
             if cursor_login and cursor_login[1] != "cursor-agent":
                 readers["cursor"] = lambda: cursor_card_quota(cursor_quota(token=cursor_login[0]))

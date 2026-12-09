@@ -109,6 +109,7 @@ that over duplicating per-backend logic.
 | `gemini` | gemini-web-api, OpenAI-compatible | none — lives in that server |
 | `cursor-cli` | the `cursor-agent` binary | none — reuses the CLI's |
 | `agy` | the Antigravity `agy` binary | none — reuses the CLI's |
+| `agy-api` | Antigravity's Cloud Code endpoint over HTTPS | reads and refreshes the `agy` CLI's stored session; the OAuth client comes from `CCP_AGY_API_CLIENT_ID` / `_SECRET` |
 | `zai`, `minimax` | the vendor's Anthropic-compatible Messages API | API key file `<name>/api_key` |
 
 ## What this fork adds
@@ -129,6 +130,11 @@ any of the three.
    (`AgentTranslator`), prompt rendering and workspace detection. No existing bridge
    reuses agy's own login: the HTTP ones (CLIProxyAPI, antigravity-claude-proxy) call
    Cloud Code with their own OAuth, agy-headless-bridge is MCP only.
+5. **`agy-api`** (`src/providers/agy_api/`) — calls the same Cloud Code endpoint over
+   HTTPS with the login `agy` already stores, refreshing it in place. Unlike `agy` it is
+   a model, not an agent: the caller's tools go upstream and real `tool_use` comes back.
+   Cloud Code refuses Claude Code's own system prompt in `systemInstruction`, so the backend
+   is unlisted by default and `CCP_AGY_API_SYSTEM_AS_USER` is opt-in (trap 18).
 
 ## Traps
 
@@ -248,6 +254,79 @@ any of the three.
    2026-12-09). Letting kv frames open the 5 s window turned every large prompt into an empty `end_turn`. Before
    model output the client waits up to 60 s; no output at all is a 502, never an empty turn. A long window after the
    output only delays the turn, since no END ever comes. `docs/devlog/claude_20261209-cursor-large-prompts.md` (plain path).
+
+18. **`agy-api` traps** (all measured live on 2026-12-07 against the endpoint agy 1.5.24 uses;
+   fixtures in `tests/fixtures/agy_api/`, the measurements in
+   `docs/devlog/claude_20261207-agy-api-session.md`). Ids are `agy-api` (the endpoint's
+   `defaultAgentModelId`) and `agy-api:<model>` (upstream verbatim, listed or not). The prefix is
+   required because the endpoint's ids include `claude-*`.
+   - **Fingerprinted system prompts.** Cloud Code inspects the system prompt and does not
+   serve other coding agents: to Claude Code's own prompt it answers a bare `429
+   RESOURCE_EXHAUSTED` ("Resource has been exhausted (e.g. check quota)") that is not a
+   quota. Refused when measured: Claude Code's opening line ("You are an interactive agent
+   that helps users with software engineering tasks."), the Claude Agent SDK's opening
+   lines, and OpenCode's first line. Served: paraphrases of them, the same sentences in a
+   user message, and Codex or Gemini identities. So Claude Code itself gets 429 on every
+   `agy-api` request and a chain walks on, unless the switch below is on.
+   - **`CCP_AGY_API_SYSTEM_AS_USER`** (or `agyApi.systemAsUser`), default off: the client's
+   system text goes out verbatim as the first part of the first user turn, and no
+   `systemInstruction` is sent; if the history opens with a model turn, a user turn holding
+   only that text is put ahead of it. Measured 2026-12-09 with a real Claude Code 2.1.340
+   request on `claude-sonnet-5-5-high`: in `systemInstruction` 429; relocated 200, also with
+   Claude Code's own `max_tokens` of 128000; `systemInstruction` "You are Claude." with Claude
+   Code's tools verbatim 200, so tools are not fingerprinted. It moves every client's system
+   prompt for this backend, not only Claude Code's. Turning it on is the operator's own call
+   against Antigravity's terms, whose point 6 (https://antigravity.google/terms) names both
+   halves of that call as abuse: credentials used outside the official Antigravity runtime, and
+   the harness repurposed as a raw model proxy for an external agent loop. The same point
+   permits the `agy` backend: the unmodified CLI in headless mode, or called as a tool or
+   subagent from another harness.
+   - **Unlisted by default** for the same reason, behind `CCP_AGY_API_LIST` (or
+   `agyApi.list`): while `CCP_AGY_API_SYSTEM_AS_USER` is off, an id in the `/model` picker
+   that 429s is worse than a missing one. An id asked for by name still routes, and tests
+   and `/v1/models` make no `agy-api` network call unless `CCP_AGY_API_LIST` is on.
+   - **Session.** The CLI's token file (trap 13), re-read on every call. With an OS keyring the CLI
+   keeps the session there and this backend reports no session. One refresh runs at a time,
+   after a re-read, 5 minutes before expiry, and once more on a 401. The write-back is atomic and
+   edits only `token.access_token`, `expiry` and `expires_in`, and only while the file still holds
+   the refresh token that was refreshed: a newer login wins. The file is never deleted. Google
+   returned no rotated refresh token, so the CLI and the proxy share one session; a rotation, if
+   ever returned, is written back too.
+   - **OAuth client.** Not in the code. The refresh form's id and secret come only from
+   `CCP_AGY_API_CLIENT_ID` / `CCP_AGY_API_CLIENT_SECRET` (or `agyApi.clientId` / `clientSecret`),
+   which a user takes from their own Antigravity install. Until both are set the backend reports
+   unavailable and every request answers 503 naming both settings (`SessionError::NoClient`);
+   no refresh is ever sent with an empty client.
+   - **Failure classes.** Only `invalid_grant` (expired, revoked, or bare), `invalid_client`,
+   `unauthorized_client`, `invalid_rapt` and `token_revoked` are terminal: signed out for 5
+   minutes, then the token is tried again. Everything else, a 5xx or a dropped connection at the
+   token endpoint included, is retried on the next request. A dead session, or a 401 that
+   survives one refresh, answers 503; quota and terms refusals stay 429. Both walk an explicitly
+   configured chain. `agy-api` is in no default chain or tier.
+   - **Thought signatures.** A Gemini `functionCall` replayed without its own `thoughtSignature`
+   is a 400, and so is that signature on a neighbouring part. The stream translator parks each
+   one in the `thinking` block ahead of its part (`ProxyReasoning::AgyApi`,
+   `ccp:agy-api:v1:call:<sig>` or `:text:<sig>`) and the request translator puts it back. The
+   first unsigned call of a model turn gets Google's `skip_thought_signature_validator`, which is
+   what lets foreign history, and Claude models (they send no signature), replay. Only this
+   backend's own thinking replays.
+   - **Requests.** Tool schemas go out verbatim as `parametersJsonSchema`: through `parameters`
+   the endpoint rejects `$schema` and `exclusiveMinimum`; `anyOf` and `oneOf` pass. Antigravity's
+   Claude models answer 400 to `toolConfig` `ANY` (`tool_choice: type "tool" and "any" are not
+   supported for this model`), so a forced choice degrades to `AUTO` for `claude-*`. Gemini models
+   ignore `NONE`. Some refusals arrive in Anthropic's error shape, not Google's.
+   `usageMetadata.promptTokenCount` includes the cached prefix.
+   - **Empty turns.** Cloud Code once ended a turn with nothing but a closing signature and zero
+   output tokens. A reply with no text, thought or call is therefore an error (502, or an `error`
+   event on a stream), never an empty message: the opening events are held until the model
+   answers. A refusal or a cut-off reply is not empty.
+   - **Models.** `fetchAvailableModels` over HTTP, cached 10 minutes, or 30 after a failure, per
+   session file and endpoint. The fetch runs in the `/v1/models` handler when the backend is
+   listed, and the synchronous listing only reads the cache. `sessionId` is a positive int64
+   string, stable per conversation.
+   - **Live streams** share gemini's keep-alive wrapper (`providers::gemini::stream_translated_response`
+   and the `SseTranslator` trait); Cloud Code has no `[DONE]`, so a stream that ends after a frame
+   is whole.
 
 ## Working on it
 
@@ -464,7 +543,10 @@ rows (description `<provider> via cc-proxy`), keeps every other row and key, wri
 `.bak-model-picker-<time>` backup, and exits 1 leaving the file untouched when the proxy lists nothing. It also maintains marked
 general-purpose user agents for handback-capable served models (Claude included) in `agents/` beside the resolved settings
 file, preserving hand-written same-name files and pruning only its own stale agents. Cursor, cursor-cli and agy are excluded:
-live subagents on those backends returned no SubagentHandback report. The router's Claude ids come from Anthropic's own `/v1/models`. A `/v1/models` call that
+live subagents on those backends returned no SubagentHandback report. `agy-api` returns `tool_use` and is not
+excluded, but it is unlisted by default because Cloud Code refuses Claude Code's own system prompt unless
+`CCP_AGY_API_SYSTEM_AS_USER` is on (trap 18). The router's
+Claude ids come from Anthropic's own `/v1/models`. A `/v1/models` call that
 carries a login refreshes them at most every 10 minutes (`providers::anthropic::live_models`). `account_inject.py` lends
 the first enabled account's login to a token-less one, such as a call from the dashboard or launcher. `ANTHROPIC_STYLE_ALIASES` is only the
 fallback list and the alias-routing set. Do not grow it to list models.

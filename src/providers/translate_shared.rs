@@ -4,9 +4,10 @@ use crate::anthropic::schema::MessagesRequest;
 
 /// A `thinking` signature this proxy minted for a non-Anthropic backend. Anthropic
 /// never issues these prefixes, so they mark reasoning that only its own backend
-/// may replay natively. Codex writes the raw prefix followed by its replay payload;
-/// the others write the URL-safe base64 of `prefix + message_id:index`. Both
-/// spellings are recognised for every source, so old transcripts stay readable.
+/// may replay natively. Codex writes the raw prefix followed by its replay payload,
+/// as does agy-api when the upstream handed back a signature; the others write the
+/// URL-safe base64 of `prefix + message_id:index`. Both spellings are recognised for
+/// every source, so old transcripts stay readable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProxyReasoning {
     Codex,
@@ -14,17 +15,19 @@ pub enum ProxyReasoning {
     Gemini,
     CursorCli,
     Agy,
+    AgyApi,
     Zai,
     Minimax,
 }
 
 impl ProxyReasoning {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Codex,
         Self::Kimi,
         Self::Gemini,
         Self::CursorCli,
         Self::Agy,
+        Self::AgyApi,
         Self::Zai,
         Self::Minimax,
     ];
@@ -36,6 +39,7 @@ impl ProxyReasoning {
             Self::Gemini => "ccp:gemini:v1:",
             Self::CursorCli => "ccp:cursor-cli:v1:",
             Self::Agy => "ccp:agy:v1:",
+            Self::AgyApi => "ccp:agy-api:v1:",
             Self::Zai => "ccp:zai:v1:",
             Self::Minimax => "ccp:minimax:v1:",
         }

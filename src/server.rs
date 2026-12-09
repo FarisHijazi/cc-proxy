@@ -446,6 +446,9 @@ async fn handler_models(
 ) -> Json<serde_json::Value> {
     refresh_live_claude_models(&state.registry, &headers).await;
     prepare_model_catalog(None).await;
+    if crate::config::agy_api_listed() {
+        crate::providers::agy_api::models::prepare().await;
+    }
     let registry = state.registry.clone();
     let models = tokio::task::spawn_blocking(move || registry.all_supported_models())
         .await

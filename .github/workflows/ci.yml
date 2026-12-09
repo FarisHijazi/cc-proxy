@@ -46,6 +46,7 @@ jobs:
           pytest -q tests/account_remote_links_test.py tests/account_remote_route_test.py
           tests/session_mod_launcher_test.py tests/account_traffic_test.py
           tests/claude_model_picker_test.py tests/account_insights_test.py tests/account_metrics_test.py
+          tests/account_providers_test.py tests/account_agy_quota_test.py
       - name: Lint fleet adapters
         run: >-
           uvx ruff check scripts/cc-proxy-acp scripts/account_mcp_relay.py
@@ -59,3 +60,5 @@ jobs:
           scripts/claude-model-picker tests/claude_model_picker_test.py
           scripts/account_insights.py tests/account_insights_test.py
           scripts/account_metrics.py tests/account_metrics_test.py
+          scripts/account_providers.py tests/account_providers_test.py
+          scripts/account_agy_quota.py tests/account_agy_quota_test.py

@@ -394,8 +394,40 @@ impl Provider for GeminiProvider {
     }
 }
 
-/// Pipe upstream bytes through the translator as they arrive, so the caller
-/// sees tokens at the same pace the backend produces them.
+/// What [`stream_anthropic_response`] needs from a backend's Anthropic SSE translator.
+pub(crate) trait SseTranslator: Send + 'static {
+    fn push_bytes(&mut self, chunk: &[u8]) -> Vec<u8>;
+    fn finish(&mut self, out: &mut Vec<u8>);
+    fn is_finished(&self) -> bool;
+    /// Why the reply is incomplete when a kept-alive upstream ends before
+    /// [`Self::is_finished`]; `None` when the reply is whole.
+    fn incomplete_end(&self) -> Option<String>;
+}
+
+impl SseTranslator for StreamTranslator {
+    fn push_bytes(&mut self, chunk: &[u8]) -> Vec<u8> {
+        StreamTranslator::push_bytes(self, chunk)
+    }
+
+    fn finish(&mut self, out: &mut Vec<u8>) {
+        StreamTranslator::finish(self, out);
+    }
+
+    fn is_finished(&self) -> bool {
+        StreamTranslator::is_finished(self)
+    }
+
+    fn incomplete_end(&self) -> Option<String> {
+        Some("local upstream stream ended before its [DONE] marker".into())
+    }
+}
+
+impl From<GeminiError> for ProviderError {
+    fn from(error: GeminiError) -> Self {
+        gemini_provider_error(error)
+    }
+}
+
 fn stream_anthropic_response<S>(
     upstream: S,
     message_id: String,
@@ -408,9 +440,32 @@ fn stream_anthropic_response<S>(
 where
     S: Stream<Item = Result<Bytes, GeminiError>> + Unpin + Send + 'static,
 {
-    struct State<S> {
+    stream_translated_response(
+        upstream,
+        StreamTranslator::new(message_id, model).with_fallback_input_tokens(fallback_input_tokens),
+        monitor,
+        req_id,
+        keepalive_interval,
+    )
+}
+
+/// Pipe upstream bytes through the translator as they arrive, so the caller
+/// sees tokens at the same pace the backend produces them.
+pub(crate) fn stream_translated_response<S, T, E>(
+    upstream: S,
+    translator: T,
+    monitor: Option<MonitorHandle>,
+    req_id: String,
+    keepalive_interval: Option<std::time::Duration>,
+) -> Response
+where
+    S: Stream<Item = Result<Bytes, E>> + Unpin + Send + 'static,
+    T: SseTranslator,
+    E: Into<ProviderError> + Send + 'static,
+{
+    struct State<S, T> {
         upstream: S,
-        translator: StreamTranslator,
+        translator: T,
         monitor: Option<MonitorHandle>,
         req_id: String,
         started: bool,
@@ -421,8 +476,7 @@ where
     // `unfold` owns the upstream for the life of the response body.
     let state = State {
         upstream,
-        translator: StreamTranslator::new(message_id, model)
-            .with_fallback_input_tokens(fallback_input_tokens),
+        translator,
         monitor,
         req_id,
         started: false,
@@ -447,12 +501,16 @@ where
                 state.upstream.next().await
             };
             let item = match item {
-                None if state.heartbeat.is_some() => Some(Err(GeminiError {
-                    status: StatusCode::BAD_GATEWAY,
-                    message: "local upstream stream ended before its [DONE] marker".into(),
-                    retry_after: None,
-                })),
-                item => item,
+                None if state.heartbeat.is_some() => {
+                    state.translator.incomplete_end().map(|message| {
+                        Err(ProviderError::new(
+                            StatusCode::BAD_GATEWAY,
+                            ProviderErrorKind::Api,
+                            message,
+                        ))
+                    })
+                }
+                item => item.map(|result| result.map_err(Into::into)),
             };
             match item {
                 Some(Ok(chunk)) => {
@@ -481,7 +539,6 @@ where
                 // client is not left waiting on a stream that will never close.
                 Some(Err(error)) if state.heartbeat.is_some() => {
                     state.terminal = true;
-                    let error = gemini_provider_error(error);
                     let payload = serde_json::json!({
                         "type": "error",
                         "error": {"type": error.error_type(), "message": error.message},

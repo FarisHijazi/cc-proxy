@@ -1,0 +1,46 @@
+{
+  "error": {
+    "code": 400,
+    "message": "Invalid JSON payload received. Unknown name \"$schema\" at 'request.tools[0].function_declarations[0].parameters': Cannot find field.\nInvalid JSON payload received. Unknown name \"$schema\" at 'request.tools[0].function_declarations[1].parameters': Cannot find field.\nInvalid JSON payload received. Unknown name \"exclusiveMinimum\" at 'request.tools[0].function_declarations[1].parameters.properties[2].value': Cannot find field.\nInvalid JSON payload received. Unknown name \"$schema\" at 'request.tools[0].function_declarations[2].parameters': Cannot find field.\nInvalid JSON payload received. Unknown name \"$schema\" at 'request.tools[0].function_declarations[3].parameters': Cannot find field.\nInvalid JSON payload received. Unknown name \"$schema\" at 'request.tools[0].function_declarations[4].parameters': Cannot find field.\nInvalid JSON payload received. Unknown name \"$schema\" at 'request.tools[0].function_declarations[5].parameters': Cannot find field.\nInvalid JSON payload received. Unknown name \"$schema\" at 'request.tools[0].function_declarations[6].parameters': Cannot find field.",
+    "status": "INVALID_ARGUMENT",
+    "details": [
+      {
+        "@type": "type.googleapis.com/google.rpc.BadRequest",
+        "fieldViolations": [
+          {
+            "field": "request.tools[0].function_declarations[0].parameters",
+            "description": "Invalid JSON payload received. Unknown name \"$schema\" at 'request.tools[0].function_declarations[0].parameters': Cannot find field."
+          },
+          {
+            "field": "request.tools[0].function_declarations[1].parameters",
+            "description": "Invalid JSON payload received. Unknown name \"$schema\" at 'request.tools[0].function_declarations[1].parameters': Cannot find field."
+          },
+          {
+            "field": "request.tools[0].function_declarations[1].parameters.properties[2].value",
+            "description": "Invalid JSON payload received. Unknown name \"exclusiveMinimum\" at 'request.tools[0].function_declarations[1].parameters.properties[2].value': Cannot find field."
+          },
+          {
+            "field": "request.tools[0].function_declarations[2].parameters",
+            "description": "Invalid JSON payload received. Unknown name \"$schema\" at 'request.tools[0].function_declarations[2].parameters': Cannot find field."
+          },
+          {
+            "field": "request.tools[0].function_declarations[3].parameters",
+            "description": "Invalid JSON payload received. Unknown name \"$schema\" at 'request.tools[0].function_declarations[3].parameters': Cannot find field."
+          },
+          {
+            "field": "request.tools[0].function_declarations[4].parameters",
+            "description": "Invalid JSON payload received. Unknown name \"$schema\" at 'request.tools[0].function_declarations[4].parameters': Cannot find field."
+          },
+          {
+            "field": "request.tools[0].function_declarations[5].parameters",
+            "description": "Invalid JSON payload received. Unknown name \"$schema\" at 'request.tools[0].function_declarations[5].parameters': Cannot find field."
+          },
+          {
+            "field": "request.tools[0].function_declarations[6].parameters",
+            "description": "Invalid JSON payload received. Unknown name \"$schema\" at 'request.tools[0].function_declarations[6].parameters': Cannot find field."
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,6 @@
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"text": ""}]}}],"usageMetadata": {"promptTokenCount": 2617,"candidatesTokenCount": 16,"totalTokenCount": 2633},"modelVersion": "claude-sonnet-5-5-low","responseId": "req_vrtx_011ChmVXQHZ3xiht2qwoLdR2"},"traceId": "b6c77676241f2fd9","metadata": {}}
+
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"functionCall": {"name": "Bash","args": {"description": "List files in current directory","command": "ls -la"},"id": "toolu_vrtx_01SqT8wM7Q62P4aCHJYYNDm8"}}]}}],"usageMetadata": {"promptTokenCount": 2617,"candidatesTokenCount": 16,"totalTokenCount": 2633},"modelVersion": "claude-sonnet-5-5-low","responseId": "req_vrtx_011ChmVXQHZ3xiht2qwoLdR2"},"traceId": "b6c77676241f2fd9","metadata": {}}
+
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"text": ""}]},"finishReason": "STOP"}],"usageMetadata": {"promptTokenCount": 2617,"candidatesTokenCount": 76,"totalTokenCount": 2693},"modelVersion": "claude-sonnet-5-5-low","responseId": "req_vrtx_011ChmVXQHZ3xiht2qwoLdR2"},"traceId": "b6c77676241f2fd9","metadata": {}}
+
