@@ -52,7 +52,10 @@ USAGE_MAX_HOURS = 90 * 24
 PROVIDERS = ["anthropic", "codex", "cursor", "cursor-cli", "gemini", "kimi", "grok", "zai", "minimax"]
 _providers = runpy.run_path(str(HERE / "account_providers.py"), run_name="account_providers")
 provider_usage, cursor_card_quota = _providers["provider_usage"], _providers["cursor_card_quota"]
-cursor_quota = runpy.run_path(str(HERE / "account_cursor_quota.py"), run_name="account_cursor_quota")["cursor_quota"]
+_cursor = runpy.run_path(str(HERE / "account_cursor_quota.py"), run_name="account_cursor_quota")
+cursor_quota, cursor_backend_token = _cursor["cursor_quota"], _cursor["backend_token"]
+_keyed = runpy.run_path(str(HERE / "account_keyed_quota.py"), run_name="account_keyed_quota")
+zai_quota, minimax_quota = _keyed["zai_quota"], _keyed["minimax_quota"]
 kimi_quota = runpy.run_path(str(HERE / "account_kimi_quota.py"), run_name="account_kimi_quota")["kimi_quota"]
 codex_quota = runpy.run_path(str(HERE / "account_codex_quota.py"), run_name="account_codex_quota")["codex_quota"]
 agy_quota = runpy.run_path(str(HERE / "account_agy_quota.py"), run_name="account_agy_quota")["agy_quota"]
@@ -386,13 +389,17 @@ class Dashboard:
         return hit[1]
 
     def provider_quota(self):
-        """Read-only vendor snapshots. Kimi credit uses the router's endpoint metadata;
-        Cursor API may hold a different login, so only cursor-agent receives CLI quota."""
+        """Read-only vendor snapshots. Kimi credit uses the router's endpoint metadata. The Cursor API
+        backend shares cursor-agent's snapshot when it borrows that login, else reads its own."""
         base = self.providers().get("catalog", {}).get("kimi", {}).get("balance_base_url")
         hit = self.cache.get("provider_quota")
         if not hit or time.time() - hit[0] >= QUOTA_CACHE_S or hit[2] != base:
+            cursor_login = cursor_backend_token()
             readers = {"codex": codex_quota, "cursor-cli": lambda: cursor_card_quota(cursor_quota()),
-                       "kimi": lambda: kimi_quota(base_url=base), "agy": agy_quota}
+                       "kimi": lambda: kimi_quota(base_url=base), "agy": agy_quota,
+                       "zai": zai_quota, "minimax": minimax_quota}
+            if cursor_login and cursor_login[1] != "cursor-agent":
+                readers["cursor"] = lambda: cursor_card_quota(cursor_quota(token=cursor_login[0]))
             with ThreadPoolExecutor(len(readers)) as pool:
                 futures = {name: pool.submit(read) for name, read in readers.items()}
             snapshots = {}
@@ -401,6 +408,8 @@ class Dashboard:
                     snapshots[name] = future.result()
                 except Exception as error:  # noqa: BLE001 - optional provider data cannot take down the dashboard
                     snapshots[name] = {"error": f"{name} quota: {type(error).__name__}"}
+            if cursor_login and cursor_login[1] == "cursor-agent":
+                snapshots["cursor"] = snapshots["cursor-cli"]
             hit = self.cache["provider_quota"] = (time.time(), snapshots, base)
         return hit[1]
 

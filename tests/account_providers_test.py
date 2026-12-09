@@ -3,8 +3,11 @@
 import json
 import runpy
 import sqlite3
+import sys
 import zlib
 from pathlib import Path
+
+import pytest
 
 providers = runpy.run_path(str(Path(__file__).parents[1] / "scripts/account_providers.py"), run_name="account_providers")
 NOW = 1_800_000_000.0
@@ -116,7 +119,7 @@ def test_untagged_rows_are_classified_by_the_requested_model():
     found = providers["provider_usage"](db, now=NOW)["providers"]
     assert {name: card["requests"] for name, card in found.items()} == {
         "codex": 0, "cursor-cli": 2, "agy": 2, "cursor": 2, "gemini": 2, "kimi": 1, "grok": 1, "zai": 1,
-        "minimax": 2}
+        "minimax": 2, "local": 0}
     assert found["agy"]["last_model"] == "agy:claude-sonnet-4-6", "agy's claude ids are not Claude's"
     assert found["cursor-cli"]["errors"] == 1 and found["cursor-cli"]["last_model"] == "cursor-cli:claude-4.6-opus"
     assert found["gemini"]["last_model"] == "gemini-3-flash", "the router's served_by wins over the requested id"
@@ -190,8 +193,10 @@ def test_dashboard_caches_the_cursor_read_on_the_cli_card_only():
     board.provider_quota.__func__.__globals__["cursor_quota"] = lambda: calls.append(1) or CURSOR
     board.provider_quota.__func__.__globals__["codex_quota"] = lambda: None
     board.provider_quota.__func__.__globals__["agy_quota"] = lambda: None
+    for name in ("zai_quota", "minimax_quota", "cursor_backend_token"):
+        board.provider_quota.__func__.__globals__[name] = lambda: None
     first = board.provider_quota()
-    assert sorted(first) == ["agy", "codex", "cursor-cli", "kimi"] and first["codex"] is None and first["agy"] is None
+    assert sorted(first) == ["agy", "codex", "cursor-cli", "kimi", "minimax", "zai"] and first["codex"] is None and first["agy"] is None
     assert first["cursor-cli"]["windows"][0]["used"] == 18.25
     assert board.provider_quota() is first and calls == [1]
 
@@ -205,10 +210,12 @@ def test_malformed_cursor_fields_are_isolated_and_cached():
     board.provider_quota.__func__.__globals__["cursor_quota"] = lambda: calls.append(1) or bad
     board.provider_quota.__func__.__globals__["codex_quota"] = lambda: 1 / 0
     board.provider_quota.__func__.__globals__["agy_quota"] = lambda: None
+    for name in ("zai_quota", "minimax_quota", "cursor_backend_token"):
+        board.provider_quota.__func__.__globals__[name] = lambda: None
     first = board.provider_quota()
     assert first["kimi"]["state"] == "unavailable"
     assert {k: v for k, v in first.items() if k != "kimi"} == {"agy": None, "codex": {"error": "codex quota: ZeroDivisionError"},
-                     "cursor-cli": {"error": "cursor-cli quota: ValueError"}}
+                     "cursor-cli": {"error": "cursor-cli quota: ValueError"}, "zai": None, "minimax": None}
     assert "private-value" not in json.dumps(first)
     assert board.provider_quota() is first and calls == [1]
 
@@ -243,3 +250,40 @@ def test_catalogue_new_aliases_are_attributed_without_code_changes():
     usage = providers["provider_usage"](db, now=NOW, catalog={"kimi": {"models": ["future-native-id"]}})
     assert usage["providers"]["kimi"]["requests"] == 1
     assert usage["providers"]["codex"]["requests"] == 1
+
+
+def test_cursor_api_card_follows_the_login_its_backend_uses():
+    ui = runpy.run_path(str(Path(__file__).parents[1] / "scripts/account_ui.py"), run_name="account_ui")
+    tokens = []
+    g = ui["Dashboard"].provider_quota.__globals__
+    g.update(codex_quota=lambda: None, agy_quota=lambda: None, zai_quota=lambda: None, minimax_quota=lambda: None,
+             cursor_quota=lambda token=None: tokens.append(token) or CURSOR)
+    for source, expected in (("cursor-agent", [None]), ("proxy", [None, "toy-own"])):
+        board = ui["Dashboard"].__new__(ui["Dashboard"])
+        board.cache, tokens[:] = {}, []
+        g["cursor_backend_token"] = lambda: ("toy-own", source)
+        q = board.provider_quota()
+        assert sorted(tokens, key=str) == expected
+        assert q["cursor"]["windows"][0]["used"] == 18.25
+        if source == "cursor-agent":
+            assert q["cursor"] is q["cursor-cli"], "a borrowed login is one budget, read once"
+
+
+def test_cursor_backend_token_prefers_the_proxy_login_over_cursor_agent(tmp_path, monkeypatch):
+    cq = runpy.run_path(str(Path(__file__).parents[1] / "scripts/account_cursor_quota.py"), run_name="account_cursor_quota")
+    for name in ("CCP_CURSOR_AUTH_TOKEN", "CURSOR_AUTH_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("CCP_CONFIG_DIR", str(tmp_path / "ccp"))
+    if sys.platform == "darwin":
+        pytest.skip("macOS reads the Keychain")
+    assert cq["backend_token"]() is None
+    (tmp_path / "xdg" / "cursor").mkdir(parents=True)
+    (tmp_path / "xdg" / "cursor" / "auth.json").write_text(json.dumps({"accessToken": "toy-agent"}))
+    assert cq["backend_token"]() == ("toy-agent", "cursor-agent")
+    (tmp_path / "ccp" / "cursor").mkdir(parents=True)
+    (tmp_path / "ccp" / "cursor" / "auth.json").write_text(json.dumps({"accessToken": "toy-own"}))
+    assert cq["backend_token"]() == ("toy-own", "proxy")
+    monkeypatch.setenv("CURSOR_AUTH_TOKEN", "toy-env")
+    assert cq["backend_token"]() == ("toy-env", "env")

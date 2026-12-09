@@ -29,8 +29,8 @@ async function open(browser, { reachable = true, usage = USAGE, stall = false, q
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 2400 } });
   const page = await ctx.newPage();
   const models = reachable ? { anthropic: ["claude-opus-5"], codex: ["gpt-6.1-sol"], gemini: ["gemini-3-pro"],
-                               cursor: [], "cursor-cli": [], agy: [], kimi: [], grok: [] } : {};
-  const labels = { anthropic: "Claude", codex: "Codex", gemini: "Gemini", cursor: "Cursor API", "cursor-cli": "cursor-agent CLI", agy: "Antigravity agy CLI", kimi: "Kimi", grok: "Grok" };
+                               cursor: [], "cursor-cli": [], agy: [], kimi: [], grok: [], zai: [], minimax: [], local: [] } : {};
+  const labels = { anthropic: "Claude", codex: "Codex", gemini: "Gemini", cursor: "Cursor API", "cursor-cli": "cursor-agent CLI", agy: "Antigravity agy CLI", kimi: "Kimi", grok: "Grok", zai: "Z.ai GLM", minimax: "MiniMax", local: "Local" };
   const catalog = Object.fromEntries(Object.keys(models).map((p) => [p, { label: labels[p], family: p === "anthropic" ? "claude" : p, models: models[p] }]));
   if (catalog["cursor-cli"]) catalog["cursor-cli"].models = ["cursor-cli"];
   const state = {
@@ -66,7 +66,7 @@ try {
     assert.equal(await page.locator("#provider-cards").count(), 0, "no separate provider section");
     assert.doesNotMatch(await page.locator("main").innerText(), /Other backends/);
     const listed = await page.locator("#accounts .card").evaluateAll((els) => els.map((e) => e.dataset.target || e.querySelector(".name").textContent));
-    assert.deepEqual(listed, ["a@example.com", "codex", "cursor", "gemini", "cursor-cli", "agy", "kimi", "grok"],
+    assert.deepEqual(listed, ["a@example.com", "codex", "cursor", "gemini", "cursor-cli", "agy", "kimi", "grok", "zai", "minimax", "local"],
       "one flat list: the saved order, then every other catalog provider, switched off");
     const boxes = await page.locator("#accounts .card").evaluateAll(els => els.map(el => {
       const r = el.getBoundingClientRect();
@@ -74,7 +74,7 @@ try {
     }));
     assert(boxes.every(b => Math.abs(b.x - boxes[0].x) < 1 && Math.abs(b.width - boxes[0].width) < 1), "cards are one vertical column");
     assert(boxes.slice(1).every((b, i) => b.y >= boxes[i].bottom), "cards stack without overlap");
-    assert.equal(await page.locator("#accounts .card .switch:not(.ceiling .switch):not(.budget .switch)").count(), 8, "every account and provider has an on/off switch");
+    assert.equal(await page.locator("#accounts .card .switch:not(.ceiling .switch):not(.budget .switch)").count(), 11, "every account and provider has an on/off switch");
 
     const codex = await card(page, "codex").innerText();
     assert.match(codex, /signed in · 1 model/);
@@ -120,7 +120,15 @@ try {
       codex: { source: "ChatGPT usage API (Codex CLI login)", at: NOW, note: "prolite plan; one budget shared by Codex CLI and the router",
         windows: [{ label: "Weekly", used: 6, limit: 100, unit: "%", resets_at: new Date((NOW + 6 * 86400) * 1000).toISOString() }] },
       agy: { source: "Antigravity Cloud Code quota (agy login)", at: NOW, note: "one quota per agy login",
-        windows: [{ label: "Claude and GPT models · 5-hour", used: 8.4, limit: 100, unit: "%", resets_at: new Date((NOW + 4 * 3600) * 1000).toISOString() }] } };
+        windows: [{ label: "Claude and GPT models · 5-hour", used: 8.4, limit: 100, unit: "%", resets_at: new Date((NOW + 4 * 3600) * 1000).toISOString() }] },
+      zai: { source: "Z.ai usage API (router's Z.ai key)", at: NOW, note: "max plan", windows: [
+        { label: "Tokens 5h", used: 8, limit: 100, unit: "%", resets_at: new Date((NOW + 5400) * 1000).toISOString() },
+        { label: "MCP tools 1 month", used: 11, limit: 4000, unit: "calls", resets_at: new Date((NOW + 13 * 86400) * 1000).toISOString() }] },
+      minimax: { source: "MiniMax token plan API (router's MiniMax key)", at: NOW, note: "percent left as MiniMax reports it",
+        windows: [{ label: "5h", used: 100, limit: 100, unit: "%", resets_at: new Date((NOW + 3600) * 1000).toISOString() }] },
+      kimi: { state: "available", source: "Kimi Coding usages API (Kimi login) and Moonshot balance API", at: NOW, currency: "credits",
+        balances: { available: 3 }, note: "Coding plan windows",
+        windows: [{ label: "Monthly", used: 100, limit: 100, unit: "%", resets_at: new Date((NOW + 13 * 86400) * 1000).toISOString() }] } };
     const { page, close } = await open(browser, { quota });
     await card(page, "cursor-cli").waitFor();
     const cli = await card(page, "cursor-cli").innerText();
@@ -130,7 +138,17 @@ try {
     const codex = await card(page, "codex").innerText();
     assert.match(codex, /Weekly\s+6%/); assert.match(codex, /Quota from ChatGPT usage API \(Codex CLI login\)/);
     assert.doesNotMatch(codex, /Quota: unknown|of 100 %/);
-    assert.match(await card(page, "cursor").innerText(), /Quota: unknown.*own Cursor login/s, "the API backend may use another Cursor login");
+    assert.match(await card(page, "cursor").innerText(), /Quota: unknown.*no Cursor login readable/s, "no reading for the API backend's login is unknown");
+    assert.match(await card(page, "local").innerText(), /Quota: unknown.*self-hosted model server/s, "every catalog backend gets a truthful reason");
+    assert.match(cli, /18\.25 of 20 USD used · 1\.75 USD left/); assert.match(cli, /65% left/);
+    assert.match(cli, /remaining unknown/, "a window without a limit never claims a remaining amount");
+    assert.match(codex, /94% left · resets in 5d|94% left · resets in 6d/);
+    const zai = await card(page, "zai").innerText();
+    assert.match(zai, /Tokens 5h\s+8%/); assert.match(zai, /92% left · resets in 1h/); assert.match(zai, /11 of 4000 calls used · 3989 calls left/);
+    const minimax = await card(page, "minimax").innerText();
+    assert.match(minimax, /5h\s+100%/); assert.match(minimax, /0% left · resets in/, "a spent window is 0% left, from the vendor");
+    const kimiQ = await card(page, "kimi").innerText();
+    assert.match(kimiQ, /Monthly\s+100%/); assert.match(kimiQ, /Available credit 3 credits/); assert.doesNotMatch(kimiQ, /Quota: unknown/);
     const agy = await card(page, "agy").innerText();
     assert.match(agy, /Claude and GPT models · 5-hour\s+8%/); assert.match(agy, /Quota from Antigravity Cloud Code quota \(agy login\)/);
     assert.doesNotMatch(agy, /Quota: unknown|of 100 %/);

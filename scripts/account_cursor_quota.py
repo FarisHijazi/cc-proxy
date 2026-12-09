@@ -48,6 +48,31 @@ def read_token(path=None):
         return None
 
 
+def backend_token():
+    """(token, source) the router's `cursor` backend would use, in `cursor::auth::load_cursor_auth`'s
+    order: env token, the proxy's own login, then cursor-agent's. None when it has none."""
+    for name in ("CCP_CURSOR_AUTH_TOKEN", "CURSOR_AUTH_TOKEN"):
+        if os.environ.get(name, "").strip():
+            return os.environ[name].strip(), "env"
+    config = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    stores = [os.path.join(os.environ.get("CCP_CONFIG_DIR") or os.path.join(config, "claude-code-proxy"), "cursor/auth.json"),
+              os.path.expanduser("~/.config/claude-code-proxy/cursor/auth.json")]
+    for path in dict.fromkeys(stores):
+        if (token := read_token(path)):
+            return token, "proxy"
+    if sys.platform == "darwin":
+        try:
+            raw = subprocess.run(["security", "find-generic-password", "-s", "claude-code-proxy.cursor", "-a", "auth", "-w"],
+                                 capture_output=True, text=True, timeout=5, check=False).stdout
+            token = json.loads(raw).get("accessToken") if raw.strip() else None
+        except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+            token = None
+        if isinstance(token, str) and token.strip():
+            return token.strip(), "proxy"
+    token = read_token()
+    return (token, "cursor-agent") if token else None
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None

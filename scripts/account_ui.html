@@ -409,7 +409,7 @@ function meter(name, w) {
   return `<div class="meter"><span class="muted">${esc(WINDOW[name] || name)}</span>
     <div class="track" title="${esc(until(w.resets_at))}"><div class="fill ${level}" style="width:${pct}%"></div></div>
     <span>${Math.round(pct)}%</span></div>
-    <div class="small muted" style="margin:-6px 0 0 72px">${esc(until(w.resets_at))}</div>`;
+    <div class="small muted" style="margin:-6px 0 0 72px">${[`${Math.round(100 - pct)}% left`, until(w.resets_at)].filter(Boolean).map(esc).join(" · ")}</div>`;
 }
 
 // One flat list, the global chain "*": Claude accounts (the `order`) interleaved with every backend in the
@@ -731,7 +731,7 @@ const FAMILIES = [["claude", "Claude models"], ["codex", "Codex / GPT models"], 
                   ["cursor-cli", "cursor-agent CLI"], ["agy", "Antigravity agy CLI"], ["cursor", "Cursor API"], ["kimi", "Kimi models"], ["grok", "Grok models"],
                   ["zai", "Z.ai GLM models"], ["minimax", "MiniMax models"]];
 const PROVIDER = {anthropic: "Claude", codex: "Codex", cursor: "Cursor API", "cursor-cli": "cursor-agent CLI", agy: "Antigravity agy CLI",
-                  gemini: "Gemini", kimi: "Kimi", grok: "Grok", zai: "Z.ai GLM", minimax: "MiniMax"};
+                  gemini: "Gemini", kimi: "Kimi", grok: "Grok", zai: "Z.ai GLM", minimax: "MiniMax", local: "Local"};
 const TRIGGERS = [["rate_limit", "Rate limited (429)", "Quota used up: try the next target, skip this one until it resets"],
                   ["auth", "Login rejected (401)", "A Claude account's login failed: skip it for a minute"],
                   ["server_error", "Server error (5xx)", "Backend down or overloaded: try the next target right away"],
@@ -785,13 +785,16 @@ function renderProviders() {
       <span class="small muted">${ids.length ? `${ids.length} model${ids.length === 1 ? "" : "s"}` : "unavailable"}</span></span>`).join("");
 }
 
-// No vendor quota reaches the dashboard for these backends, so a card says so instead of drawing a meter.
+// Why a backend's card has no quota reading: no reader exists, or its reader found no login.
 const QUOTA = {codex: "no Codex CLI login found on the dashboard host",
-               cursor: "this backend may use its own Cursor login; cursor-agent's quota is on the cursor-agent CLI card",
+               cursor: "no Cursor login readable on the dashboard host",
                "cursor-cli": "no readable cursor-agent login on the dashboard host",
                agy: "no readable agy login on the dashboard host",
-               gemini: "gemini-web-api exposes no quota", kimi: "Kimi balance unavailable; token quota is not reported",
-               grok: "Grok reports no quota through the router"};
+               gemini: "gemini-web-api reports no chat quota (its /v1/status has only media cooldowns)",
+               kimi: "Kimi balance and Coding plan usage unavailable",
+               grok: "Grok reports no quota through the router",
+               zai: "no Z.ai API key on the dashboard host", minimax: "no MiniMax API key on the dashboard host",
+               local: "a self-hosted model server has no vendor quota"};
 const ESTIMATED = {gemini: "gemini-web-api reports no usage, so token counts are the router's estimate"};
 const compact = (n) => n >= 1e9 ? (n / 1e9).toFixed(1) + "B" : n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(n);
 function chainSpots(provider) {
@@ -816,18 +819,16 @@ function providerUsage(u, r) {
 }
 // A vendor-reported quota snapshot; a meter only when the vendor gave both used and limit.
 function providerQuota(name, q) {
-  if (q?.state === "available" && q.balances?.available != null) {
-    return Object.entries(q.balances).map(([label, amount]) =>
-      `<div class="small"><strong>${esc(label === "available" ? "Available credit" : label === "cash" ? "Cash credit" : "Voucher credit")}</strong> ${esc(amount)} ${esc(q.currency)}</div>`).join("") +
-      `<div class="small muted">${esc(q.note)}. Balance from ${esc(q.source)}, as of ${esc(new Date(q.at * 1000).toLocaleTimeString())}.</div>`;
-  }
-  if (!q || q.error || !(q.windows || []).length) {
+  const windows = q?.windows || [], balances = q?.state === "available" && q.balances?.available != null ? q.balances : null;
+  if (!q || q.error || (!windows.length && !balances)) {
     return `<div class="small"><strong>Quota: unknown.</strong> <span class="muted">${esc(q?.error || q?.note || QUOTA[name])}</span></div>`;
   }
-  return q.windows.map((w) => w.used != null && w.limit
+  return windows.map((w) => w.used != null && w.limit
       ? meter(w.label, {utilization: w.used / w.limit * 100, resets_at: w.resets_at}) + (w.unit === "%" ? "" :
-        `<div class="small muted" style="margin:-4px 0 0 72px">${esc(w.used)} of ${esc(w.limit)} ${esc(w.unit || "")} used</div>`)
-      : `<div class="small"><span class="muted">${esc(w.label)}</span> ${w.used != null ? `${esc(w.used)} ${esc(w.unit || "")} used, limit not reported` : "unknown"}</div>`).join("") +
+        `<div class="small muted" style="margin:-4px 0 0 72px">${esc(w.used)} of ${esc(w.limit)} ${esc(w.unit || "")} used · ${esc(+Math.max(w.limit - w.used, 0).toFixed(2))} ${esc(w.unit || "")} left</div>`)
+      : `<div class="small"><span class="muted">${esc(w.label)}</span> ${w.used != null ? `${esc(w.used)} ${esc(w.unit || "")} used, limit not reported, remaining unknown` : "unknown"}</div>`).join("") +
+    Object.entries(balances || {}).map(([label, amount]) =>
+      `<div class="small"><strong>${esc(label === "available" ? "Available credit" : label === "cash" ? "Cash credit" : "Voucher credit")}</strong> ${esc(amount)} ${esc(q.currency)}</div>`).join("") +
     `<div class="small muted">${q.note ? esc(q.note) + ". " : ""}Quota from ${esc(q.source)}, as of ${esc(new Date(q.at * 1000).toLocaleTimeString())}.</div>`;
 }
 function providerBody(name) {

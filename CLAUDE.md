@@ -510,8 +510,13 @@ newest 2,000 replies for token totals). `scripts/account_cursor_quota.py` reads 
 `scripts/account_agy_quota.py` reads agy's `/usage` limits, each with its
 CLI's access token, never refreshing or writing it. Vendor failures are sanitized and isolated;
 other providers' unknown remaining quota must not become zero. `scripts/account_kimi_quota.py` reads
-Moonshot monetary credit using the existing Kimi access credential and the router's safe endpoint metadata.
-Credit is not token quota. `/v1/models` exposes `provider_catalog`; the dashboard consumes its identities.
+Moonshot monetary credit using the existing Kimi access credential and the router's safe endpoint metadata,
+plus the Coding plan windows (`api.kimi.com/coding/v1/usages`) with the Kimi login. Credit is not token quota.
+`scripts/account_keyed_quota.py` reads Z.ai (`api.z.ai/api/monitor/usage/quota/limit`) and MiniMax
+(`api.minimax.io/v1/token_plan/remains`) plan windows with the router's vendor key. The `cursor` card reads the login
+its backend uses (`account_cursor_quota.backend_token`); borrowed from cursor-agent, it shares that card's snapshot.
+Every meter shows what is left; a window without a limit shows remaining as unknown. gemini-web-api, grok and local
+expose no quota: their cards say why. `/v1/models` exposes `provider_catalog`; the dashboard consumes its identities.
 `src/fallback.rs` owns Kimi equivalence policy in both directions. Provider ordering stays in fallback chains.
 `scripts/account_remote_links.py` links each session to HQ (cchq) and its claude.ai mirror (`--hq`/`--hq-public-url`
 on `account_ui.py`). Remote Control traffic never carries the Claude session id, and folder/time matching was
