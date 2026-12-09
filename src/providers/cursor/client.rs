@@ -139,18 +139,19 @@ impl CursorHttpClient {
             .map(str::to_string);
         let mut stream = response.bytes_stream();
         let mut body_bytes = Vec::new();
-        let mut received_data = false;
+        let mut replied = false;
 
         loop {
-            let timeout = if received_data {
+            // Cursor stores the prompt in kv frames, then thinks for seconds on a large one; only model output opens the 5 s end-of-turn window.
+            let timeout = if replied {
                 std::time::Duration::from_secs(5)
             } else {
-                std::time::Duration::from_secs(60)
+                FIRST_REPLY_TIMEOUT
             };
             match tokio::time::timeout(timeout, stream.next()).await {
                 Ok(Some(Ok(chunk))) => {
-                    received_data = true;
                     body_bytes.extend_from_slice(&chunk);
+                    replied = replied || has_model_output(&body_bytes);
                     if contains_end_frame(&body_bytes) {
                         break;
                     }
@@ -159,14 +160,7 @@ impl CursorHttpClient {
                     sender.abort();
                     return Err(CursorError::internal(format!("read body: {error}")));
                 }
-                Ok(None) => break,
-                Err(_) if received_data => break,
-                Err(_) => {
-                    sender.abort();
-                    return Err(CursorError::internal(
-                        "Cursor upstream timed out before sending a response",
-                    ));
-                }
+                Ok(None) | Err(_) => break,
             }
         }
         sender.abort();
@@ -174,6 +168,13 @@ impl CursorHttpClient {
         if status >= 400 {
             let detail = parse_error_body(&body_bytes, &headers);
             return Err(CursorError::new(status, "Cursor upstream error", detail));
+        }
+        if !replied && !contains_end_frame(&body_bytes) {
+            return Err(CursorError::internal(format!(
+                "Cursor sent no reply to this {} KB prompt: the stream ended or stayed silent for {} s",
+                prompt.len() / 1024,
+                FIRST_REPLY_TIMEOUT.as_secs()
+            )));
         }
 
         Ok(CursorUpstreamResponse {
@@ -320,6 +321,20 @@ fn build_run_frames(
         frames.push(encode_connect_frame(field_bytes(3, &marker), 0));
     }
     frames
+}
+
+const FIRST_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn has_model_output(body: &[u8]) -> bool {
+    super::response::decode_upstream_response(body).is_ok_and(|events| {
+        events.iter().any(|event| {
+            !matches!(
+                event,
+                super::response::CursorStreamEvent::Session { .. }
+                    | super::response::CursorStreamEvent::End
+            )
+        })
+    })
 }
 
 fn heartbeat_frame() -> Bytes {

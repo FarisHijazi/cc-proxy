@@ -1544,3 +1544,107 @@ fn parse_sse_events(sse: &str) -> Vec<(String, serde_json::Value)> {
 
     events
 }
+
+// ---------------------------------------------------------------------------
+// A reply with no model output is an error, never an empty turn
+// ---------------------------------------------------------------------------
+
+fn proto_bytes(field: u64, value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    prost::encoding::encode_key(
+        field as u32,
+        prost::encoding::WireType::LengthDelimited,
+        &mut out,
+    );
+    prost::encoding::encode_varint(value.len() as u64, &mut out);
+    out.extend_from_slice(value);
+    out
+}
+
+/// The first frames Cursor sent for a 517 KB prompt on 2026-12-09, payloads
+/// shortened: an empty `interaction_update.13`, the exec request context, then
+/// `kv_server_message.set_blob_args` (field 4) storing the prompt. The model's
+/// output came more than 5 s later; this mock ends the stream before any.
+fn cursor_kv_only_reply() -> Vec<u8> {
+    use claude_codex::providers::cursor::connect::encode_connect_frame;
+    let mut frames = encode_connect_frame(proto_bytes(1, &proto_bytes(13, b"")), 0).to_vec();
+    frames.extend_from_slice(&encode_connect_frame(
+        proto_bytes(2, &proto_bytes(10, &proto_bytes(2, b"request-context-id"))),
+        0,
+    ));
+    for id in 0u8..4 {
+        let mut set_blob = proto_bytes(1, b"blob-id");
+        set_blob.extend(proto_bytes(2, b"{\"role\":\"user\",\"content\":\"...\"}"));
+        let mut kv = vec![0x08, id];
+        kv.extend(proto_bytes(3, &set_blob));
+        frames.extend_from_slice(&encode_connect_frame(proto_bytes(4, &kv), 0));
+    }
+    frames
+}
+
+async fn cursor_reply_for_prompt(prompt_bytes: usize) -> (u16, serde_json::Value) {
+    use axum::{Router, routing::post};
+    use claude_codex::provider::{Provider, RequestContext};
+    use claude_codex::providers::cursor::CursorProvider;
+
+    let app = Router::new().route(
+        "/agent.v1.AgentService/Run",
+        post(|| async {
+            (
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    "application/connect+proto",
+                )],
+                cursor_kv_only_reply(),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_url = format!("http://{}", listener.local_addr().unwrap());
+    unsafe {
+        std::env::set_var("CCP_CURSOR_BASE_URL", &mock_url);
+        std::env::set_var("CCP_CURSOR_AUTH_TOKEN", "mock-token-kv-only");
+        std::env::set_var("CCP_CURSOR_CLIENT_VERSION", "0.0.0");
+    }
+    let _handle = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let body = serde_json::from_value(serde_json::json!({
+        "model": "cursor-composer-fast",
+        "stream": true,
+        "messages": [{"role": "user", "content": "x".repeat(prompt_bytes)}]
+    }))
+    .unwrap();
+    let ctx = RequestContext {
+        req_id: "kv-only".into(),
+        session_id: None,
+        session_seq: None,
+        provider: "cursor".into(),
+        traffic: None,
+        monitor: None,
+        passthrough: None,
+    };
+    let response = CursorProvider::new().handle_messages(body, ctx).await;
+    let status = response.status().as_u16();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    unsafe {
+        std::env::remove_var("CCP_CURSOR_BASE_URL");
+        std::env::remove_var("CCP_CURSOR_AUTH_TOKEN");
+        std::env::remove_var("CCP_CURSOR_CLIENT_VERSION");
+    }
+    let json = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| serde_json::json!({"raw": String::from_utf8_lossy(&bytes)}));
+    (status, json)
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[allow(clippy::await_holding_lock)]
+async fn cursor_reply_without_model_output_is_an_error_not_an_empty_turn() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (status, json) = cursor_reply_for_prompt(500 * 1024).await;
+    assert_eq!(status, 502, "{json}");
+    assert_eq!(
+        json["error"]["message"],
+        "Cursor sent no reply to this 500 KB prompt: the stream ended or stayed silent for 60 s",
+        "{json}"
+    );
+}
