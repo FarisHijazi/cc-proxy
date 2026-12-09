@@ -1076,6 +1076,14 @@ pub async fn dispatch(
             Step::Substitute(model) => {
                 registry.prepare_model_catalog(model).await;
                 let Some(target) = registry.provider_for_model(model, None) else {
+                    log.warn(
+                        "fallback target not routable",
+                        Some(Map::from_iter([
+                            ("reqId".to_string(), json!(ctx.req_id)),
+                            ("requested".to_string(), json!(requested)),
+                            ("target".to_string(), json!(model)),
+                        ])),
+                    );
                     continue;
                 };
                 if !target.availability().is_ready() {
