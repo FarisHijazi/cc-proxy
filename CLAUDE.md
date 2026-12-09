@@ -242,6 +242,12 @@ any of the three.
    Bash, read to Read, edit to Write) and stores no bridge state, so the turn with the result is a fresh Cursor run.
    Claude Code's tool schemas stay out of the prompt: with them in view composer sends `file_path` to Cursor's tools,
    which reject the call before the proxy sees it. Measured 2026-12-08; field 2 used to decode as a text delta.
+17. **Cursor never sends an END frame, and kv frames are not a reply.** Every reply ends on silence, so `run_agent`
+   ends a turn 5 s after model output stops. Cursor first sends `kv_server_message.set_blob_args` (field 4) storing
+   the prompt, then thinks: on a 517 KB prompt for more than 5 s (answered in 18 s; a 1,085 KB request body in 19 s, measured
+   2026-12-09). Letting kv frames open the 5 s window turned every large prompt into an empty `end_turn`. Before
+   model output the client waits up to 60 s; no output at all is a 502, never an empty turn. A long window after the
+   output only delays the turn, since no END ever comes. `docs/devlog/claude_20261209-cursor-large-prompts.md` (plain path).
 
 ## Working on it
 
