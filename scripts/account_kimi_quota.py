@@ -1,7 +1,8 @@
-"""Read Moonshot monetary credit with the router's Moonshot API key, else its Kimi auth store.
+"""Read Moonshot monetary credit with the router's Moonshot API key, else its Kimi auth store, and
+the Kimi Coding plan windows (`api.kimi.com/coding/v1/usages`) with the Kimi login.
 
 The caller supplies the router's current endpoint from its model catalogue metadata.
-Coding quota has no verified API here. Never refresh, write auth, or infer token limits.
+Never refresh, write auth, or infer token limits.
 """
 
 import json
@@ -13,18 +14,27 @@ import urllib.request
 from pathlib import Path
 
 BALANCE_BASE = "https://api.moonshot.ai/v1"
+# shortcut: the global Coding host only; a kimi.ai account (CCP_KIMI_OAUTH_HOST) would need its own host here.
+CODING_USAGES = "https://api.kimi.com/coding/v1/usages"
+CODING_LABELS = {"limit_5h": "5h", "limit_month_total": "Monthly", "limit_month_code": "Monthly code"}
 TIMEOUT = 10
 
 
-def read_login():
-    root = Path(os.environ.get("CCP_CONFIG_DIR") or
+def _root():
+    return Path(os.environ.get("CCP_CONFIG_DIR") or
                 Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "claude-code-proxy")
+
+
+def read_login():
     try:
-        key = (root / "kimi/api_key").read_text().strip()
+        key = (_root() / "kimi/api_key").read_text().strip()
     except OSError:
         key = ""
-    if key:
-        return key
+    return key or read_coding_login()
+
+
+def read_coding_login():
+    root = _root()
     paths = [root / "kimi/auth.json", Path.home() / ".config/claude-code-proxy/kimi/auth.json"]
     for path in dict.fromkeys(paths):
         try:
@@ -48,12 +58,46 @@ def fetch(token, endpoint):
         return json.load(response)
 
 
-def kimi_quota(base_url=None, now=None, login=None, call=fetch):
+def _valid(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def coding_windows(reply):
+    windows = []
+    for key, window in (reply.get("usages") or {}).items():
+        ratio = window.get("used_ratio") if isinstance(window, dict) else None
+        if _valid(ratio):
+            windows.append({"label": CODING_LABELS.get(key, key), "used": ratio * 100, "limit": 100, "unit": "%",
+                            "resets_at": window.get("reset_time")})
+    return windows
+
+
+def kimi_quota(base_url=None, now=None, login=None, call=fetch, coding_login=None):
+    snapshot = _balance(base_url, now, login, call)
+    token = read_coding_login() if coding_login is None else coding_login
+    if not token:
+        return snapshot
+    try:
+        reply = call(token, CODING_USAGES)
+        windows = coding_windows(reply) if isinstance(reply, dict) else []
+    except Exception:  # noqa: BLE001 - an expired login or vendor failure leaves the plan unknown, never zero
+        windows = []
+    if not windows:
+        snapshot["note"] += "; Coding plan usage unreadable (Kimi login expired, refused or unreachable)"
+    else:
+        credit = snapshot["state"] == "available"
+        snapshot.pop("error", None)
+        snapshot.update(windows=windows, source="Kimi Coding usages API (Kimi login)" + (" and " + snapshot["source"] if credit else ""),
+                        note="Coding plan windows" + ("; credit is money, not a token allowance" if credit else ""))
+    return snapshot
+
+
+def _balance(base_url, now, login, call):
     snapshot = {"source": "Moonshot balance API", "at": time.time() if now is None else now,
                 "state": "unavailable", "windows": [],
                 "note": "Balance unavailable; token quota is not reported"}
     if not isinstance(base_url, str) or base_url.rstrip("/") != BALANCE_BASE:
-        snapshot["note"] = "Quota unavailable for this Kimi endpoint; no verified Coding quota API"
+        snapshot["note"] = "No Moonshot credit for this Kimi endpoint; Coding plan usage needs a readable Kimi login"
         return snapshot
     token = read_login() if login is None else login
     if not token:
@@ -67,11 +111,10 @@ def kimi_quota(base_url=None, now=None, login=None, call=fetch):
         if not isinstance(data, dict):
             return snapshot
         balances = {name: data.get(name + "_balance") for name in ("available", "voucher", "cash")}
-        valid = lambda value: isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
-        if not valid(balances["available"]):
+        if not _valid(balances["available"]):
             return snapshot
         snapshot.update(state="available", currency="credits",
-                        balances={name: value for name, value in balances.items() if valid(value)},
+                        balances={name: value for name, value in balances.items() if _valid(value)},
                         note="Monetary credit, not a token allowance or percentage quota")
     except urllib.error.HTTPError as error:
         snapshot.update(state="error", error=f"Kimi balance HTTP {error.code}")
