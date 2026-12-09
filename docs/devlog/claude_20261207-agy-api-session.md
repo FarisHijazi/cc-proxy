@@ -144,5 +144,4 @@ What Google's terms say about this backend (read the same day):
 
 State on 2026-12-09: the switch is committed and covered by unit and end-to-end tests against
 mock upstreams. It is not deployed and was never run with a real client end to end. The owner
-asked for the permitted route instead, so `agy` is now the last fallback target of every chain
-except the Fable ones.
+asked for the permitted route instead and keeps the switch off.
