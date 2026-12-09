@@ -2,7 +2,9 @@
 use claude_codex::{
     anthropic::schema::MessagesRequest,
     config::GrokToolImageMode,
-    providers::{codex, cursor, cursor_cli, gemini, grok, kimi, translate_shared::ProxyReasoning},
+    providers::{
+        agy_api, codex, cursor, cursor_cli, gemini, grok, kimi, translate_shared::ProxyReasoning,
+    },
 };
 use serde_json::{Value, json};
 
@@ -53,11 +55,18 @@ fn translate(destination: &str, req: &MessagesRequest) -> anyhow::Result<Value> 
         )?)?,
         "cursor" => json!(cursor::request::render_cursor_prompt(req)?),
         "cursor-cli" => json!(cursor_cli::prompt::render_prompt(req)?),
+        "agy-api" => agy_api::translate::request::translate_request(
+            req,
+            "arbitrary-upstream-model",
+            "1",
+            false,
+        )
+        .map_err(|error| anyhow::anyhow!(error.message))?,
         _ => unreachable!(),
     })
 }
 
-const DESTINATIONS: [&str; 7] = [
+const DESTINATIONS: [&str; 8] = [
     "codex",
     "kimi",
     "gemini",
@@ -65,6 +74,7 @@ const DESTINATIONS: [&str; 7] = [
     "grok",
     "cursor",
     "cursor-cli",
+    "agy-api",
 ];
 
 fn history_sources() -> Vec<(&'static str, Value)> {
@@ -229,6 +239,18 @@ fn image_inputs_are_pixels_or_an_explicit_capability_error() {
                     );
                     assert!(payload.to_string().contains("image/png"));
                 }
+                Ok(payload) if destination == "agy-api" => assert_eq!(
+                    payload
+                        .pointer("/request/contents/2/parts")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|part| part.get("inlineData"))
+                        .map(|data| (data["mimeType"].as_str(), data["data"].as_str()))
+                        .collect::<Vec<_>>(),
+                    [(Some("image/png"), Some("QUJD"))],
+                    "{destination}: {payload}"
+                ),
                 Ok(payload) => assert!(
                     payload.to_string().contains("data:image/png;base64,QUJD"),
                     "{destination}: {payload}"

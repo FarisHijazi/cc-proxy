@@ -48,6 +48,8 @@ struct FileConfig {
     #[serde(rename = "cursorCli")]
     pub cursor_cli: Option<CursorCliConfig>,
     pub agy: Option<AgyConfig>,
+    #[serde(rename = "agyApi")]
+    pub agy_api: Option<AgyApiConfig>,
     pub gemini: Option<GeminiConfig>,
     pub local: Option<LocalConfig>,
     pub grok: Option<GrokConfig>,
@@ -221,6 +223,26 @@ struct AgyConfig {
     #[serde(rename = "timeoutSecs")]
     pub timeout_secs: Option<u64>,
     pub workspace: Option<String>,
+}
+
+/// Direct HTTPS to Antigravity's model endpoint on the `agy` CLI's stored session.
+#[derive(Deserialize, Clone)]
+struct AgyApiConfig {
+    #[serde(rename = "tokenFile")]
+    pub token_file: Option<String>,
+    #[serde(rename = "baseUrl")]
+    pub base_url: Option<String>,
+    #[serde(rename = "tokenUrl")]
+    pub token_url: Option<String>,
+    #[serde(rename = "clientId")]
+    pub client_id: Option<String>,
+    #[serde(rename = "clientSecret")]
+    pub client_secret: Option<String>,
+    #[serde(rename = "userAgent")]
+    pub user_agent: Option<String>,
+    pub list: Option<bool>,
+    #[serde(rename = "systemAsUser")]
+    pub system_as_user: Option<bool>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -1164,6 +1186,95 @@ pub fn agy_workspace() -> Option<String> {
         .ok()
         .and_then(non_blank)
         .or_else(|| agy_file_config()?.workspace.and_then(non_blank))
+}
+
+// ---------------------------------------------------------------------------
+// agy-api (Antigravity model endpoint over HTTPS) config
+// ---------------------------------------------------------------------------
+
+const AGY_API_USER_AGENT: &str =
+    "antigravity/2.37.0 (aidev_client; os_type=linux; arch=amd64; cl=1031268331)";
+
+fn agy_api_file_config() -> Option<AgyApiConfig> {
+    read_file_config(&paths::config_dir())?.agy_api
+}
+
+fn agy_api_setting(env: &str, file: fn(AgyApiConfig) -> Option<String>) -> Option<String> {
+    std::env::var(env)
+        .ok()
+        .and_then(non_blank)
+        .or_else(|| file(agy_api_file_config()?).and_then(non_blank))
+}
+
+/// Whether `agy-api` ids are listed. Off by default: Cloud Code refuses Claude
+/// Code's own system prompt in `systemInstruction`, so for this proxy's main
+/// client a listed id answers 429 unless `agy_api_system_as_user` is on. An id
+/// asked for by name still routes.
+pub fn agy_api_listed() -> bool {
+    if let Ok(raw) = std::env::var("CCP_AGY_API_LIST") {
+        return matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        );
+    }
+    agy_api_file_config()
+        .and_then(|agy_api| agy_api.list)
+        .unwrap_or(false)
+}
+
+/// Whether `agy-api` sends the client's system prompt as the first part of the
+/// first user turn instead of `systemInstruction`. Off by default: Cloud Code
+/// answers a fake 429 to Claude Code's prompt in `systemInstruction` and serves
+/// the same text in a user turn (measured 2026-12-09).
+pub fn agy_api_system_as_user() -> bool {
+    if let Ok(raw) = std::env::var("CCP_AGY_API_SYSTEM_AS_USER") {
+        return matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        );
+    }
+    agy_api_file_config()
+        .and_then(|agy_api| agy_api.system_as_user)
+        .unwrap_or(false)
+}
+
+/// The session file the `agy` CLI writes when no OS keyring is available.
+pub fn agy_api_token_file() -> PathBuf {
+    agy_api_setting("CCP_AGY_API_TOKEN_FILE", |c| c.token_file)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_default()
+                .join(".gemini/antigravity-cli/antigravity-oauth-token")
+        })
+}
+
+pub fn agy_api_base_url() -> String {
+    agy_api_setting("CCP_AGY_API_BASE_URL", |c| c.base_url)
+        .unwrap_or_else(|| "https://daily-cloudcode-pa.googleapis.com".to_string())
+        .trim_end_matches('/')
+        .to_string()
+}
+
+pub fn agy_api_token_url() -> String {
+    agy_api_setting("CCP_AGY_API_TOKEN_URL", |c| c.token_url)
+        .unwrap_or_else(|| "https://oauth2.googleapis.com/token".to_string())
+}
+
+/// The OAuth client the session refreshes with, taken from the user's own
+/// Antigravity install. Nothing is built in: without it the backend is unavailable.
+pub fn agy_api_client_id() -> Option<String> {
+    agy_api_setting("CCP_AGY_API_CLIENT_ID", |c| c.client_id)
+}
+
+pub fn agy_api_client_secret() -> Option<String> {
+    agy_api_setting("CCP_AGY_API_CLIENT_SECRET", |c| c.client_secret)
+}
+
+pub fn agy_api_user_agent() -> String {
+    agy_api_setting("CCP_AGY_API_USER_AGENT", |c| c.user_agent)
+        .unwrap_or_else(|| AGY_API_USER_AGENT.to_string())
 }
 
 /// List every backend, including ones nothing is signed into.

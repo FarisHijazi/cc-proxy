@@ -1,0 +1,10 @@
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"thought": true,"text": ""}]}}],"usageMetadata": {"promptTokenCount": 1509,"totalTokenCount": 1509},"modelVersion": "gemini-3.5-flash-lite","responseId": "HQsWa8X5FrnOvdIP3vWTuAU"},"traceId": "a7a641764207201e","metadata": {}}
+
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"text": "The"}]}}],"usageMetadata": {"promptTokenCount": 1509,"candidatesTokenCount": 1,"totalTokenCount": 1510},"modelVersion": "gemini-3.5-flash-lite","responseId": "HQsWa8X5FrnOvdIP3vWTuAU"},"traceId": "a7a641764207201e","metadata": {}}
+
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"text": " build manifest is **`Cargo.toml`** (the standard build configuration and"}]}}],"usageMetadata": {"promptTokenCount": 1509,"candidatesTokenCount": 17,"totalTokenCount": 1526},"modelVersion": "gemini-3.5-flash-lite","responseId": "HQsWa8X5FrnOvdIP3vWTuAU"},"traceId": "a7a641764207201e","metadata": {}}
+
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"text": " dependency manifest file for Rust projects)."}]}}],"usageMetadata": {"promptTokenCount": 1509,"candidatesTokenCount": 24,"totalTokenCount": 1533},"modelVersion": "gemini-3.5-flash-lite","responseId": "HQsWa8X5FrnOvdIP3vWTuAU"},"traceId": "a7a641764207201e","metadata": {}}
+
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"thoughtSignature": "EqsBCqgBAVjVB3u8u7s1amVbuoZDm2AGpjuueOzPxY46Ottr/91A1effK7z3MBsJrbTICpMrscjXpibPCVP6u7wvl8rkAqk9hqNp4hgKPdOgioYSY1bIKrMH5nB/WDOZxL4OQ8/ejolvrrFeAuCQjau2nh/ffEUInz1jfHLlObz6LOqdGhSxzbmKjoXInOeBYXDi9XKACLf3b2Y65mxAXOv9DUlcs6uoSEyku2eo","text": ""}]},"finishReason": "STOP"}],"usageMetadata": {"promptTokenCount": 1509,"candidatesTokenCount": 24,"totalTokenCount": 1533},"modelVersion": "gemini-3.5-flash-lite","responseId": "HQsWa8X5FrnOvdIP3vWTuAU"},"traceId": "a7a641764207201e","metadata": {}}
+

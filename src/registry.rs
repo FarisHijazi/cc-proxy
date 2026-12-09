@@ -83,6 +83,10 @@ impl Registry {
             crate::providers::agy::models::supported_models(),
         );
         models.insert(
+            "agy-api".into(),
+            crate::providers::agy_api::AgyApiProvider::new().supported_models(),
+        );
+        models.insert(
             "grok".into(),
             GROK_MODELS
                 .iter()
@@ -112,6 +116,7 @@ impl Registry {
                 "cursor" => Arc::new(crate::providers::cursor::CursorProvider::new()),
                 "cursor-cli" => Arc::new(crate::providers::cursor_cli::CursorCliProvider::new()),
                 "agy" => Arc::new(crate::providers::agy::AgyProvider::new()),
+                "agy-api" => Arc::new(crate::providers::agy_api::AgyApiProvider::new()),
                 "gemini" => Arc::new(crate::providers::gemini::GeminiProvider::new()),
                 "local" => Arc::new(crate::providers::gemini::GeminiProvider::local()),
                 "grok" => Arc::new(crate::providers::grok::GrokProvider::new()),
@@ -238,6 +243,9 @@ impl Registry {
             if provider == "agy" {
                 models.extend(crate::providers::agy::models::discovered_model_ids());
             }
+            if provider == "agy-api" {
+                models.extend(crate::providers::agy_api::models::discovered_model_ids());
+            }
             for model in models {
                 out.push((model, provider.clone()));
             }
@@ -272,6 +280,7 @@ impl Registry {
             ("cursor", "Cursor API"),
             ("cursor-cli", "cursor-agent CLI"),
             ("agy", "Antigravity agy CLI"),
+            ("agy-api", "Antigravity direct"),
             ("gemini", "Gemini"),
             ("grok", "Grok"),
             ("local", "Local"),
@@ -344,6 +353,9 @@ impl Registry {
         // can never be swallowed by a `cursor*` prefix match.
         if crate::providers::cursor_cli::models::is_cursor_cli_model(&normalized) {
             return self.handlers.get("cursor-cli").cloned();
+        }
+        if crate::providers::agy_api::models::parse_model(&normalized).is_some() {
+            return self.handlers.get("agy-api").cloned();
         }
         if crate::providers::agy::models::is_agy_model(&normalized) {
             return self.handlers.get("agy").cloned();

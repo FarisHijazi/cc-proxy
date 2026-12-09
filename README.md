@@ -877,11 +877,20 @@ Added by this fork:
 | `CCP_AGY_ALLOW_WRITE` | `1` lets `agy-agent:` edit files and run commands. Default off. |
 | `CCP_AGY_WORKSPACE` | Pin `agy` to one directory. Default: follow the caller's cwd. |
 | `CCP_AGY_TIMEOUT_SECS` | Kill an `agy` run after this long. Default `900`. |
+| `CCP_AGY_API_TOKEN_FILE` | Path to the `agy` CLI's stored login, read by `agy-api`. Default `~/.gemini/antigravity-cli/antigravity-oauth-token`. |
+| `CCP_AGY_API_BASE_URL` | Antigravity Cloud Code endpoint for `agy-api`. Default `https://daily-cloudcode-pa.googleapis.com`. |
+| `CCP_AGY_API_TOKEN_URL` | Token endpoint used to refresh that login. Default `https://oauth2.googleapis.com/token`. |
+| `CCP_AGY_API_CLIENT_ID`, `CCP_AGY_API_CLIENT_SECRET` | The OAuth client `agy-api` refreshes the session with. Nothing is built in: take both values from your own Antigravity install. Until both are set, `agy-api` is unavailable. |
+| `CCP_AGY_API_USER_AGENT` | `User-Agent` sent to Cloud Code. It must contain `antigravity`. |
+| `CCP_AGY_API_LIST` | `1` lists the `agy-api` models. Off by default: Cloud Code refuses Claude Code's own system prompt unless `CCP_AGY_API_SYSTEM_AS_USER` is on. The ids still route when asked for by name. |
+| `CCP_AGY_API_SYSTEM_AS_USER` | `1` sends the client's system prompt as the first part of the first user turn instead of `systemInstruction`, where Cloud Code refuses Claude Code's prompt with a 429. Off by default. It applies to every client of this backend; turning it on is your call against Antigravity's terms. |
 | `CCP_CURSOR_MESSAGES_BASE_URL` | Optional loopback Anthropic Messages broker for exact `cursor:<catalog-id>` models. Unset keeps the legacy Cursor path. |
 | `CCP_CURSOR_MESSAGES_API_KEY` | Local broker key sent only to that loopback broker. It is not a Cursor or paid vendor key. |
 
 The same settings can live in `config.json` under `auth`, `gemini`,
-`cursorCli`, and `agy` (`binary`, `allowWrite`, `workspace`, `timeoutSecs`).
+`cursorCli`, and `agy` (`binary`, `allowWrite`, `workspace`, `timeoutSecs`),
+and `agyApi` (`tokenFile`, `baseUrl`, `tokenUrl`, `clientId`, `clientSecret`,
+`userAgent`, `list`, `systemAsUser`).
 
 Do not set `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_API_KEY`. Either one overrides
 the Claude subscription login and the Claude route returns 401.
@@ -907,6 +916,7 @@ are listed, never on the request path.
 | `cursor` | signed in through this proxy, **or** `cursor-agent` is signed in |
 | `cursor-cli` | the `cursor-agent` binary is on `PATH` or at `~/.local/bin/cursor-agent` |
 | `agy` | the `agy` binary is on `PATH` or at `~/.local/bin/agy` |
+| `agy-api` | `CCP_AGY_API_LIST=1` and the `agy` CLI's stored login file exists (`CCP_AGY_API_TOKEN_FILE`) |
 | `gemini` | something is listening at `gemini.baseUrl` |
 | `kimi`, `grok` | signed in through this proxy |
 | `zai`, `minimax` | an API key is in `<config dir>/zai/api_key` or `<config dir>/minimax/api_key` |
@@ -1186,9 +1196,87 @@ past roughly 50k tokens, which is where the newest message is, so the proxy
 sends only the newest 150,000 characters of a longer conversation.
 
 The dashboard's agy card shows the five-hour and weekly limits that agy's own
-`/usage` panel shows, read with agy's stored access token. It is never
-refreshed by the dashboard, so the card says unknown once that token expires,
-until agy's next run renews it.
+`/usage` panel shows, read with agy's stored access token. The dashboard never
+refreshes that token, so the card says unknown once it expires, until agy's next
+run or the next `agy-api` request renews it.
+
+### Antigravity direct (`agy-api`)
+
+Uses the same sign-in as `agy`, without the CLI on the request path: the proxy
+reads the login that `agy` stores, refreshes it itself, and calls Antigravity's
+Cloud Code endpoint over HTTPS. It is a model, not an agent: it returns
+`tool_use` for the caller's own tools, and each turn sends the conversation
+rather than a flattened prompt.
+
+**Claude Code cannot use this backend by default.** Cloud Code inspects the system prompt
+and does not serve other coding agents. To Claude Code's own prompt it answers a
+bare `429 RESOURCE_EXHAUSTED`, worded like a quota ("Resource has been
+exhausted"). Measured on 2026-12-07: Claude Code's opening line, the Claude
+Agent SDK's opening lines and OpenCode's first line are refused, while
+paraphrases of them, and the same sentences in a user message, are served. The
+proxy does not rewrite the prompt, so by default a Claude Code session on an
+`agy-api` model gets 429 on every request and a configured fallback chain moves
+on. With `CCP_AGY_API_SYSTEM_AS_USER=1` the system prompt goes out verbatim as
+the first part of the first user turn instead of `systemInstruction`. Measured
+on 2026-12-09, a real Claude Code request answered 429 the default way and 200
+that way. It applies to every client of this backend, and turning it on is your
+own call against Antigravity's terms. A client that sends its own system prompt, such as a script, is
+served:
+
+```sh
+curl -s localhost:18765/v1/messages -H 'content-type: application/json' -d '{
+  "model": "agy-api:gemini-3.5-flash-lite", "max_tokens": 64,
+  "messages": [{"role": "user", "content": "Reply with the single word pong."}]}'
+```
+
+| Model id | Meaning |
+| --- | --- |
+| `agy-api` | Antigravity's default agent model |
+| `agy-api:<model>` | any id the endpoint serves, listed or not |
+
+Because of the refusal above, `/v1/models` lists these ids only with
+`CCP_AGY_API_LIST=1`. They route whenever they are asked for by name.
+
+**Sign in once, with the CLI.** The proxy has no login flow of its own:
+
+```sh
+claude-codex agy-api auth login     # runs `agy acp --login`
+claude-codex agy-api auth status
+```
+
+**Configure the OAuth client.** Refreshing the session needs the OAuth client id
+and secret of your own Antigravity install. The proxy ships neither. Set
+`CCP_AGY_API_CLIENT_ID` and `CCP_AGY_API_CLIENT_SECRET` (or `agyApi.clientId`
+and `agyApi.clientSecret` in `config.json`). Until both are set, the backend is
+unavailable and every request answers 503 with a message naming both settings.
+
+**Sessions.** Without an OS keyring (SSH, systemd) `agy` keeps its session in
+`~/.gemini/antigravity-cli/antigravity-oauth-token`. With a keyring it keeps the
+session there instead, and this backend then reports no session. The access token
+lasts an hour. The proxy re-reads the file on every request, refreshes the token
+when it has less than five minutes left or Cloud Code answers 401, and writes
+the new access token back for the CLI. One refresh runs at a time, and a newer
+file that appeared meanwhile wins. Google returns the same refresh token, so the
+CLI and the proxy share one session and neither signs the other out.
+
+**When something is wrong.** A missing or unreadable file, and a refresh token
+that Google reports expired or revoked, answer 503 with the reason. The proxy
+never deletes the session, and a refresh token that Google rejected without
+saying why is tried again after five minutes. Any other refresh failure is
+retried on the next request. Quota and terms refusals stay 429. A configured
+fallback chain walks past both; `agy-api` is never a default fallback target.
+
+**Differences from Anthropic**, all measured (fixtures in
+`tests/fixtures/agy_api/`):
+
+- Reasoning from other backends is not replayed. This backend's own thinking
+  blocks carry a signature the endpoint requires back, so send them unchanged.
+- Forced tool choice (`any` or a named tool) is only advice on Antigravity's
+  Claude models, and `none` is only advice on its Gemini models.
+- Images go as base64. A document the endpoint cannot take is refused before
+  anything is sent.
+- A turn that comes back with no text and no tool call is reported as an error,
+  so the client retries it, rather than as an empty reply.
 
 ### Z.ai GLM (`zai`) and MiniMax (`minimax`)
 

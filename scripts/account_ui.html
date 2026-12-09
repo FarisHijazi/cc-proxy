@@ -142,7 +142,7 @@
   .chip.missing { --c: var(--bad); }
   .arrow { color: var(--muted); font-size: 11px; }
   .chips select { padding: 3px 6px; font-size: 12px; max-width: 190px; }
-  .p-anthropic { --c: #d97757; } .p-codex { --c: #10a37f; } .p-cursor { --c: #7c3aed; } .p-cursor-cli { --c: #a855f7; } .p-agy { --c: #ea4335; }
+  .p-anthropic { --c: #d97757; } .p-codex { --c: #10a37f; } .p-cursor { --c: #7c3aed; } .p-cursor-cli { --c: #a855f7; } .p-agy { --c: #ea4335; } .p-agy-api { --c: #f6786c; }
   .p-gemini { --c: #3b82f6; } .p-kimi { --c: #0891b2; } .p-grok { --c: #64748b; }
   .trigger { display: flex; align-items: center; gap: 10px; padding: 7px 0; }
   .trigger div { flex: 1; } .trigger small { display: block; color: var(--muted); font-size: 11px; }
@@ -728,9 +728,9 @@ async function openFlow(id) {
 }
 
 const FAMILIES = [["claude", "Claude models"], ["codex", "Codex / GPT models"], ["gemini", "Gemini models"],
-                  ["cursor-cli", "cursor-agent CLI"], ["agy", "Antigravity agy CLI"], ["cursor", "Cursor API"], ["kimi", "Kimi models"], ["grok", "Grok models"],
+                  ["cursor-cli", "cursor-agent CLI"], ["agy", "Antigravity agy CLI"], ["agy-api", "Antigravity direct"], ["cursor", "Cursor API"], ["kimi", "Kimi models"], ["grok", "Grok models"],
                   ["zai", "Z.ai GLM models"], ["minimax", "MiniMax models"]];
-const PROVIDER = {anthropic: "Claude", codex: "Codex", cursor: "Cursor API", "cursor-cli": "cursor-agent CLI", agy: "Antigravity agy CLI",
+const PROVIDER = {anthropic: "Claude", codex: "Codex", cursor: "Cursor API", "cursor-cli": "cursor-agent CLI", agy: "Antigravity agy CLI", "agy-api": "Antigravity direct",
                   gemini: "Gemini", kimi: "Kimi", grok: "Grok", zai: "Z.ai GLM", minimax: "MiniMax", local: "Local"};
 const TRIGGERS = [["rate_limit", "Rate limited (429)", "Quota used up: try the next target, skip this one until it resets"],
                   ["auth", "Login rejected (401)", "A Claude account's login failed: skip it for a minute"],
@@ -790,6 +790,7 @@ const QUOTA = {codex: "no Codex CLI login found on the dashboard host",
                cursor: "no Cursor login readable on the dashboard host",
                "cursor-cli": "no readable cursor-agent login on the dashboard host",
                agy: "no readable agy login on the dashboard host",
+               "agy-api": "no readable agy login on the dashboard host",
                gemini: "gemini-web-api reports no chat quota (its /v1/status has only media cooldowns)",
                kimi: "Kimi balance and Coding plan usage unavailable",
                grok: "Grok reports no quota through the router",

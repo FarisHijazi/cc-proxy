@@ -60,7 +60,7 @@ def test_no_login_is_unknown_and_expired_is_an_error_without_a_call(tmp_path, mo
     monkeypatch.setenv("HOME", str(tmp_path))
     assert quota["agy_quota"](NOW, call=lambda *a: calls.append(a)) is None
     assert quota["agy_quota"](NOW, login=("tok", True), call=lambda *a: calls.append(a)) == {
-        "error": "agy access token expired; agy renews it on its next run"}
+        "error": "agy access token expired; agy or the proxy's agy-api renews it on its next use"}
     assert calls == []
 
 

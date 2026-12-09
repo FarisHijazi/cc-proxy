@@ -1,0 +1,6 @@
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"thought": true,"text": ""}]}}],"usageMetadata": {"promptTokenCount": 1451,"totalTokenCount": 1451},"modelVersion": "gemini-3.5-flash-lite","responseId": "zwoWa-PsIdOGxN8Pl6mMgQU"},"traceId": "178dc362cfa4fb","metadata": {}}
+
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"thoughtSignature": "EqsBCqgBAVjVB3t/3hvR2k8HmTtNh3zC8DG1S2u8UFLUYMw0OcLdsbdrBtrlNyjm0+2wpwviW+MPb56XTHxfoLTYpsMwLjAd5dmr5OLy2GkVEPVOQRNjmR6J76C2Gm7eXqWMDxMztGpT4JArSeEaK4KhZV1ydNO8uE8aiT3wSghIX22N8ut/K73vL8enfnsRYUHbozw+m5AZ6/XYP9950y4AybFEzdoE5RRa5c+D","functionCall": {"name": "Bash","args": {"command": "ls -la","description": "List the files in the current directory"},"id": "call_16417469944620191696"}}]}}],"usageMetadata": {"promptTokenCount": 1451,"candidatesTokenCount": 28,"totalTokenCount": 1479},"modelVersion": "gemini-3.5-flash-lite","responseId": "zwoWa-PsIdOGxN8Pl6mMgQU"},"traceId": "178dc362cfa4fb","metadata": {}}
+
+data: {"response": {"candidates": [{"content": {"role": "model","parts": [{"text": ""}]},"finishReason": "STOP"}],"usageMetadata": {"promptTokenCount": 1451,"candidatesTokenCount": 28,"totalTokenCount": 1479},"modelVersion": "gemini-3.5-flash-lite","responseId": "zwoWa-PsIdOGxN8Pl6mMgQU"},"traceId": "178dc362cfa4fb","metadata": {}}
+

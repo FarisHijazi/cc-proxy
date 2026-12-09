@@ -256,3 +256,46 @@ fn agy_ids_route_to_agy_and_never_steal_claude_ids() {
         );
     }
 }
+
+/// `agy-api` claims its own ids before any looser prefix, never a Claude id, and is
+/// a chain target only when a chain names it: no default chain or tier does.
+#[test]
+fn agy_api_ids_route_to_agy_api_and_are_no_default_fallback_target() {
+    let registry = registry();
+    for model in [
+        "agy-api",
+        "agy-api:gemini-3.5-flash-lite",
+        "agy-api:claude-sonnet-5-5-low",
+        "agy-api:an-unlisted-model",
+    ] {
+        assert_eq!(
+            registry
+                .provider_for_model(model, None)
+                .unwrap_or_else(|| panic!("{model} should route"))
+                .name(),
+            "agy-api",
+            "{model}"
+        );
+    }
+    for (model, provider) in [
+        ("agy", "agy"),
+        ("agy:gemini-3.8-flash-high", "agy"),
+        ("claude-sonnet-5-5", "anthropic"),
+    ] {
+        assert_eq!(
+            registry.provider_for_model(model, None).unwrap().name(),
+            provider,
+            "{model}"
+        );
+    }
+    assert!(
+        !claude_codex::fallback::provider_targets(&registry).contains(&"agy-api".to_string()),
+        "agy-api routes as a model id, so a chain uses it literally"
+    );
+    assert!(
+        !claude_codex::fallback::defaults()
+            .to_string()
+            .contains("agy-api"),
+        "no default chain or tier reaches agy-api"
+    );
+}
