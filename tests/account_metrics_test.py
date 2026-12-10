@@ -29,9 +29,16 @@ def flow(db, id, ago, *, session="s1", host="laptop", model="claude-opus-5-5", s
          model, served, status, account, url, *tokens))
 
 
-def live(db, at, inflight=(), connections=()):
+def live(db, at, inflight=(), connections=(), dropped=0):
     db.execute("INSERT OR REPLACE INTO live VALUES ('now', ?, ?)",
-               (at, json.dumps({"connections": list(connections), "inflight": list(inflight), "dropped": 0})))
+               (at, json.dumps({"connections": list(connections), "inflight": list(inflight), "dropped": dropped})))
+
+
+def exporter(db):
+    """An exporter that has done its first scrape, which counts nothing: it counts the rows added from here on."""
+    metrics = Metrics()
+    metrics.scrape(db, NOW)
+    return metrics
 
 
 def samples(text):
@@ -51,12 +58,34 @@ def db():
     return db
 
 
+def test_first_scrape_counts_nothing_so_a_restart_never_double_counts(db):
+    flow(db, "old", 3600)
+    flow(db, "1", 60)
+    a = {"account": "a@example.com", "model": "claude-opus-5-5", "status": "200"}
+    metrics = Metrics()
+    first = samples(metrics.scrape(db, NOW))
+    assert not [1 for (name, _), count in first.items() if name == "cc_proxy_requests_total" and count], \
+        "rows recorded before the first scrape belong to the previous process"
+    assert value(first, "cc_proxy_active_machines") == 1, "the active gauges still read the last 15 minutes"
+    assert value(first, "cc_proxy_active_sessions", account="a@example.com") == 1
+    flow(db, "2", 1)
+    assert value(samples(metrics.scrape(db, NOW)), "cc_proxy_requests_total", **a) == 1
+    flow(db, "3", 1)
+    assert value(samples(metrics.scrape(db, NOW)), "cc_proxy_requests_total", **a) == 2, "no double counting"
+    restarted = Metrics()  # Prometheus adds both sides of a counter reset, so a restart must not count old rows again
+    flow(db, "4", 1)  # recorded while the previous exporter was down: before the first scrape, so never counted
+    assert not [1 for (name, _), count in samples(restarted.scrape(db, NOW)).items() if name == "cc_proxy_requests_total"]
+    flow(db, "5", 1)
+    assert value(samples(restarted.scrape(db, NOW)), "cc_proxy_requests_total", **a) == 1, "only the row added since"
+
+
 def test_counts_by_account_model_and_status(db):
+    metrics = exporter(db)
     flow(db, "1", 60)
     flow(db, "2", 60, served="codex/gpt-6.1-sol", tokens=(10, 0, 20))
     flow(db, "3", 60, served=None, status=429, model="sol", ttft=None, tokens=(None, None, None))
     flow(db, "4", 60, url="https://api.anthropic.com/v1/messages/count_tokens?beta=true")
-    m = samples(Metrics().scrape(db, NOW))
+    m = samples(metrics.scrape(db, NOW))
     a, codex = {"account": "a@example.com", "model": "claude-opus-5-5"}, {"account": "codex", "model": "gpt-6.1-sol"}
     assert value(m, "cc_proxy_requests_total", **a, status="200") == 1
     assert value(m, "cc_proxy_requests_total", **codex, status="200") == 1
@@ -67,13 +96,17 @@ def test_counts_by_account_model_and_status(db):
     assert value(m, "cc_proxy_tokens_total", **a, type="cache_read") == 900
     assert value(m, "cc_proxy_tokens_total", **codex, type="output") == 20
     assert value(m, "cc_proxy_tokens_total", account="a@example.com", model="sol", type="output") is None
+    assert (value(m, "cc_proxy_tokens_reported_total", **a), value(m, "cc_proxy_tokens_reported_total", **codex)) == (1, 1)
+    assert value(m, "cc_proxy_tokens_reported_total", account="a@example.com", model="sol") is None, \
+        "a 429 reported no usage: unknown, not zero"
     assert sum(v for (name, _), v in m.items() if name == "cc_proxy_requests_total") == 3, "count_tokens is left out"
 
 
 def test_histograms_hold_ttft_and_speed(db):
+    metrics = exporter(db)
     flow(db, "1", 60, ttft=1.0, duration=11.0, tokens=(1, 0, 500))  # 50 tok/s
     flow(db, "2", 60, ttft=4.0, duration=14.0, tokens=(1, 0, 1000))  # 100 tok/s
-    m = samples(Metrics().scrape(db, NOW))
+    m = samples(metrics.scrape(db, NOW))
     a = {"account": "a@example.com", "model": "claude-opus-5-5"}
     assert value(m, "cc_proxy_ttft_seconds_count", **a) == 2
     assert value(m, "cc_proxy_ttft_seconds_sum", **a) == 5.0
@@ -84,21 +117,10 @@ def test_histograms_hold_ttft_and_speed(db):
     assert value(m, "cc_proxy_output_tokens_per_second_bucket", **a, le="100") == 2
 
 
-def test_later_scrapes_count_only_new_rows_and_start_from_the_active_window(db):
-    flow(db, "old", 3600)  # before this process's window: never counted
-    flow(db, "1", 60)
-    metrics = Metrics()
-    a = {"account": "a@example.com", "model": "claude-opus-5-5", "status": "200"}
-    assert value(samples(metrics.scrape(db, NOW)), "cc_proxy_requests_total", **a) == 1
-    assert value(samples(metrics.scrape(db, NOW)), "cc_proxy_requests_total", **a) == 1, "no double counting"
-    flow(db, "2", 1)
-    assert value(samples(metrics.scrape(db, NOW)), "cc_proxy_requests_total", **a) == 2
-
-
 def test_active_sessions_and_machines_expire(db):
+    metrics = exporter(db)
     flow(db, "1", 60, session="s1", host="laptop")
     flow(db, "2", 60, session="s2", host="box", served="codex/gpt-6.1-sol")
-    metrics = Metrics()
     m = samples(metrics.scrape(db, NOW))
     assert value(m, "cc_proxy_active_sessions", account="a@example.com") == 1
     assert value(m, "cc_proxy_active_sessions", account="codex") == 1
@@ -125,16 +147,26 @@ def test_live_gauges_and_stale_snapshot_is_unknown(db):
     assert value(stale, "cc_proxy_inflight", account="a@example.com", model="claude-opus-5-5") is None
 
 
+def test_recorder_dropped_rows_show_only_with_a_fresh_snapshot(db):
+    live(db, NOW - 2, dropped=7)
+    metrics = Metrics()
+    assert value(samples(metrics.scrape(db, NOW)), "cc_proxy_recorder_dropped_rows") == 7
+    stale = samples(metrics.scrape(db, NOW + 120))
+    assert value(stale, "cc_proxy_recorder_dropped_rows") is None, "a stale snapshot is unknown, not zero"
+
+
 def test_idle_pairs_read_zero_in_flight(db):
+    metrics = exporter(db)
     flow(db, "1", 60)
     live(db, NOW)
-    m = samples(Metrics().scrape(db, NOW))
+    m = samples(metrics.scrape(db, NOW))
     assert value(m, "cc_proxy_inflight", account="a@example.com", model="claude-opus-5-5") == 0
 
 
 def test_label_values_are_escaped(db):
+    metrics = exporter(db)
     flow(db, "1", 60, served='x"y\\z/m\nn')
-    m = samples(Metrics().scrape(db, NOW))
+    m = samples(metrics.scrape(db, NOW))
     assert value(m, "cc_proxy_requests_total", account='x"y\\z', model="m\nn", status="200") == 1
 
 
@@ -149,7 +181,6 @@ def test_served_over_http_by_the_dashboard(tmp_path):
     path = tmp_path / "traffic.db"
     db = sqlite3.connect(path)
     db.executescript(traffic["SCHEMA"])
-    flow(db, "1", NOW - time.time())  # now: the dashboard counts from the real clock
     db.commit()
     db.close()
     accounts = tmp_path / "accounts.json"
@@ -157,9 +188,18 @@ def test_served_over_http_by_the_dashboard(tmp_path):
     board = ui["Dashboard"](accounts, "http://127.0.0.1:9", Path("/etc/ssl/certs/ca-certificates.crt"))
     server = ThreadingHTTPServer(("127.0.0.1", 0), ui["handler"](board))
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
+
+    def scrape():
         with urllib.request.urlopen(f"http://127.0.0.1:{server.server_port}/metrics") as response:
-            kind, text = response.headers["content-type"], response.read().decode()
+            return response.headers["content-type"], response.read().decode()
+
+    try:
+        scrape()  # the first scrape counts nothing
+        db = sqlite3.connect(path)
+        flow(db, "1", NOW - time.time())  # now: the dashboard counts from the real clock
+        db.commit()
+        db.close()
+        kind, text = scrape()
     finally:
         server.shutdown()
     assert kind.startswith("text/plain; version=0.0.4")
@@ -169,28 +209,27 @@ def test_served_over_http_by_the_dashboard(tmp_path):
 
 
 def test_account_model_cardinality_is_capped(db):
+    metrics = exporter(db)
     for i in range(300):
         flow(db, str(i), 60, served=f"account-{i}/model-{i}")
-    m = samples(Metrics().scrape(db, NOW))
+    m = samples(metrics.scrape(db, NOW))
     request_samples = [(key, v) for (name, key), v in m.items() if name == "cc_proxy_requests_total"]
     assert len(request_samples) == 257
     assert value(m, "cc_proxy_requests_total", account="other", model="other", status="200") == 44
     assert sum(v for _, v in request_samples) == 300
 
 
-def test_new_flow_can_finish_after_the_bootstrap_window(db):
-    flow(db, "1", 60)
-    metrics = Metrics()
-    metrics.scrape(db, NOW)
+def test_new_flow_can_finish_after_the_first_scrape(db):
+    metrics = exporter(db)
     flow(db, "late", 3600)  # a long-running call only just recorded: rowid, not started, is the cursor
     m = samples(metrics.scrape(db, NOW))
-    assert value(m, "cc_proxy_requests_total", account="a@example.com", model="claude-opus-5-5", status="200") == 2
+    assert value(m, "cc_proxy_requests_total", account="a@example.com", model="claude-opus-5-5", status="200") == 1
 
 
 def test_pruning_does_not_replay_retained_rows(db):
+    metrics = exporter(db)
     flow(db, "retained", 60)
     flow(db, "late", 30)
-    metrics = Metrics()
     metrics.scrape(db, NOW)
     db.execute("DELETE FROM flows WHERE id = 'late'")
     metrics.scrape(db, NOW)
@@ -199,12 +238,13 @@ def test_pruning_does_not_replay_retained_rows(db):
 
 
 def test_cache_writes_refusals_cost_and_duration(db):
+    metrics = exporter(db)
     flow(db, "1", 60, duration=11.0, tokens=(1_000_000, 0, 0))
     db.execute("UPDATE flows SET cache_write_tokens = 400000, cache_write_1h_tokens = 0, stop_reason = 'refusal'")
     flow(db, "2", 60, served="codex/gpt-6.1-sol", tokens=(10, 0, 20))  # no Anthropic price: no cost
     db.execute("UPDATE flows SET cache_write_tokens = 0, stop_reason = 'end_turn' WHERE id = '2'")
     flow(db, "3", 60, served="b@example.com/claude-opus-5-5")  # no cache writes or stop reason recorded
-    m = samples(Metrics().scrape(db, NOW))
+    m = samples(metrics.scrape(db, NOW))
     b = {"account": "b@example.com", "model": "claude-opus-5-5"}
     assert value(m, "cc_proxy_refusals_total", **b) is None, "no stop reason recorded: unknown, not zero"
     assert value(m, "cc_proxy_cost_usd_total", **b) is None, "partly reported usage is not priced"
@@ -223,7 +263,7 @@ def test_cache_writes_refusals_cost_and_duration(db):
 
 def test_standing_renders_what_the_accounts_view_shows():
     standing = runpy.run_path(str(scripts / "account_metrics.py"))["standing"]
-    accounts = [{"alias": "a@example.com", "spend_usd": None, "usage": {
+    accounts = [{"alias": "a@example.com", "spend_usd": None, "usage_at": NOW, "usage": {
                     "five_hour": {"utilization": 48.0, "resets_at": "1970-01-12T13:46:40+00:00"},
                     "seven_day": {"utilization": 99.0, "resets_at": None}}},
                 {"alias": "key", "kind": "api_key", "usage": {}, "spend_usd": 12.5}]
@@ -237,6 +277,9 @@ def test_standing_renders_what_the_accounts_view_shows():
     assert value(m, "cc_proxy_account_usage_percent", account="a@example.com", window="five_hour") == 48
     assert value(m, "cc_proxy_account_usage_reset_timestamp_seconds", account="a@example.com", window="five_hour") == NOW
     assert value(m, "cc_proxy_account_usage_reset_timestamp_seconds", account="a@example.com", window="seven_day") is None
+    assert value(m, "cc_proxy_account_usage_from_reply_timestamp_seconds", account="a@example.com") == NOW
+    assert value(m, "cc_proxy_account_usage_from_reply_timestamp_seconds", account="key") is None, \
+        "read live, or not yet: unknown, not zero"
     assert value(m, "cc_proxy_account_usage_percent", account="b@example.com", window="five_hour") is None, "not read yet"
     assert value(m, "cc_proxy_account_disabled", account="b@example.com") == 1
     assert value(m, "cc_proxy_account_disabled", account="key") == 0

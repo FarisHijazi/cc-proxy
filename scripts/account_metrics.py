@@ -1,8 +1,12 @@
 """Prometheus metrics for the dashboard's /metrics: account_insights.py's numbers as counters, histograms and gauges.
 
 account_traffic.py inserts a flows row once, when its call ends, so rowid only grows and each scrape reads just the
-rows added since the last one. Counters and histograms start when this process does, from the last ACTIVE_S of rows
-(Prometheus reads that as a counter reset). Gauges come from the recorder's `live` snapshot and the active window;
+rows added since the last one. Counters and histograms start at zero when this process does and count every row once:
+the first scrape counts nothing, so a restart never re-counts rows the previous process already exported (Prometheus
+adds both sides of a counter reset; that measured +3.5% over a day with four restarts). Rows recorded while no
+exporter was running are not counted; the dashboard's own /api/usage is the exact total for any window.
+The active-session and active-machine gauges still read the last ACTIVE_S of rows at the first scrape.
+Gauges come from the recorder's `live` snapshot and the active window;
 a stale snapshot leaves the live gauges out (unknown, not zero) and sets cc_proxy_recorder_up to 0.
 Labels are bounded on purpose: account, model and status, never a session id or an address.
 `standing()` renders what the dashboard's Accounts view shows (subscription usage, ceilings, budgets, month spend,
@@ -45,7 +49,7 @@ class Metrics:
     def __init__(self):
         self.lock = threading.Lock()
         self.cursor = None  # last flows rowid counted
-        self.requests, self.errors, self.fallbacks, self.tokens = {}, {}, {}, {}
+        self.requests, self.errors, self.fallbacks, self.tokens, self.reported = {}, {}, {}, {}, {}
         self.refusals, self.cost = {}, {}
         self.ttft, self.speed, self.duration = {}, {}, {}
         self.pairs = set()
@@ -72,7 +76,8 @@ class Metrics:
 
     def count_new(self, db, now):
         newest = db.execute("SELECT max(rowid) FROM flows").fetchone()[0] or 0
-        if self.cursor is None:  # first scrape only; retention must never rewind counters
+        counting = self.cursor is not None
+        if not counting:  # first scrape only: the active gauges read the last ACTIVE_S of rows; the counters none
             first = db.execute("SELECT min(rowid) FROM flows INDEXED BY flows_started WHERE started > ?", (now - ACTIVE_S,)).fetchone()[0]
             self.cursor = newest if first is None else first - 1
         columns = {row[1] for row in db.execute("PRAGMA table_info(flows)")}
@@ -88,6 +93,11 @@ class Metrics:
         for _, started, finished, first, session, host, status, model, served, placeholder, stop, write_1h, *counts in rows:
             actual = (account_of(served, placeholder), model_of(served, model))
             key = self.pair(*actual)
+            if session:
+                self.sessions[(key[0], session)] = max(started, self.sessions.get((key[0], session), 0))
+            self.machines[host] = max(started, self.machines.get(host, 0))
+            if not counting:
+                continue  # those rows were exported by the previous process: counting them again would double them
             code = str(status) if isinstance(status, int) and 100 <= status <= 599 else "none"
             self.requests[key + (code,)] = self.requests.get(key + (code,), 0) + 1
             self.errors[key] = self.errors.get(key, 0) + (status is None or status >= 400)
@@ -95,6 +105,7 @@ class Metrics:
             if stop is not None:  # no structured stop reason: unknown, so a pair with none has no series
                 self.refusals[key] = self.refusals.get(key, 0) + (stop == "refusal")
             if counts[0] is not None:
+                self.reported[key] = self.reported.get(key, 0) + 1
                 for kind, value in zip(TOKEN_TYPES, counts):
                     if kind != "cache_write" or value is not None:
                         self.tokens[key + (kind,)] = self.tokens.get(key + (kind,), 0) + (value or 0)
@@ -107,9 +118,6 @@ class Metrics:
                 self.ttft.setdefault(key, Histogram(TTFT_BUCKETS)).observe(first - started)
                 if finished and counts[2] and finished - first >= MIN_GENERATION_S:
                     self.speed.setdefault(key, Histogram(SPEED_BUCKETS)).observe(counts[2] / (finished - first))
-            if session:
-                self.sessions[(key[0], session)] = max(started, self.sessions.get((key[0], session), 0))
-            self.machines[host] = max(started, self.machines.get(host, 0))
         self.cursor = max(self.cursor, newest)
         for seen in (self.sessions, self.machines):
             for name in [name for name, started in seen.items() if now - started > ACTIVE_S]:
@@ -145,6 +153,8 @@ def render(m, live, now, has_db):
            m.fallbacks, pair)
     family(lines, "cc_proxy_tokens_total", "counter", "Tokens the replies reported, by type (input includes cache "
            "writes; cache_read, output, cache_write).", m.tokens, pair + ("type",))
+    family(lines, "cc_proxy_tokens_reported_total", "counter", "Model calls whose reply reported token usage; the "
+           "others are unknown, never zero.", m.reported, pair)
     family(lines, "cc_proxy_refusals_total", "counter", "Replies that stopped with stop_reason refusal.", m.refusals, pair)
     family(lines, "cc_proxy_cost_usd_total", "counter", "Anthropic API list-price USD of successful replies with a "
            "known price (a subscription's figure is an equivalent, not a bill).", m.cost, pair)
@@ -176,6 +186,10 @@ def render(m, live, now, has_db):
                {(): len({ip for ip in live["connections"] if ip})})
         family(lines, "cc_proxy_live_snapshot_age_seconds", "gauge", "Age of the recorder's live snapshot.",
                {(): round(now - live["at"], 3)})
+        if isinstance(live.get("dropped"), int):
+            family(lines, "cc_proxy_recorder_dropped_rows", "gauge", "Flows the recorder dropped because its writer "
+                   "fell behind, since it started: each one is missing from every counter above.",
+                   {(): live["dropped"]})
     return "\n".join(lines) + "\n"
 
 
@@ -189,7 +203,7 @@ def timestamp(iso):
 def standing(accounts, cfg, quota, db_bytes, disk_free, router_up):
     """What the Accounts view shows, as gauges. `accounts` are the dashboard's account entries read so far
     (an alias missing from them is not read yet), `quota` its vendor snapshots or None."""
-    usage, resets, spend = {}, {}, {}
+    usage, resets, spend, from_reply = {}, {}, {}, {}
     for entry in accounts:
         alias = entry.get("alias")
         for window, reading in (entry.get("usage") or {}).items():
@@ -199,6 +213,8 @@ def standing(accounts, cfg, quota, db_bytes, disk_free, router_up):
                 resets[(alias, window)] = timestamp(reading["resets_at"])
         if entry.get("spend_usd") is not None:
             spend[(alias,)] = entry["spend_usd"]
+        if isinstance(entry.get("usage_at"), (int, float)):
+            from_reply[(alias,)] = entry["usage_at"]
     aliases = [*cfg.get("accounts", {}), *cfg.get("api_key_accounts", {})]
     used, limit, quota_resets, balances = {}, {}, {}, {}
     for provider, snapshot in (quota or {}).items():
@@ -220,6 +236,9 @@ def standing(accounts, cfg, quota, db_bytes, disk_free, router_up):
            "(five_hour, seven_day, ...).", usage, ("account", "window"))
     family(lines, "cc_proxy_account_usage_reset_timestamp_seconds", "gauge", "When that usage window resets.",
            resets, ("account", "window"))
+    family(lines, "cc_proxy_account_usage_from_reply_timestamp_seconds", "gauge", "Start of the reply whose headers "
+           "supplied an account's usage; absent when the provider reported it live or nothing was read yet.",
+           from_reply, ("account",))
     family(lines, "cc_proxy_account_disabled", "gauge", "1 when the account is disabled in the dashboard.",
            {(a,): int(a in cfg.get("disabled", [])) for a in aliases}, ("account",))
     family(lines, "cc_proxy_account_failover_at_percent", "gauge", "Usage ceiling at which the account leaves the "
