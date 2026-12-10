@@ -449,6 +449,9 @@ async fn handler_models(
     if crate::config::agy_api_listed() {
         crate::providers::agy_api::models::prepare().await;
     }
+    if let Ok(Some(auth)) = crate::providers::cursor::auth::load_cursor_auth() {
+        crate::providers::cursor::model::prepare_catalog(&auth.access_token).await;
+    }
     let registry = state.registry.clone();
     let models = tokio::task::spawn_blocking(move || registry.all_supported_models())
         .await

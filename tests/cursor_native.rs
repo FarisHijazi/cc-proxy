@@ -1648,3 +1648,166 @@ async fn cursor_reply_without_model_output_is_an_error_not_an_empty_turn() {
         "{json}"
     );
 }
+
+/// Runs one request against a mock that serves `AvailableModels` with a trimmed copy of
+/// Cursor's 2026-12-10 catalog and answers `Run` with `reply`; returns status, body and the
+/// first Run frame.
+async fn cursor_catalog_exchange(
+    model: &str,
+    stream: bool,
+    reply: Vec<u8>,
+) -> (u16, String, Vec<u8>) {
+    use axum::{Router, routing::post};
+    use claude_codex::provider::{Provider, RequestContext};
+    use claude_codex::providers::cursor::CursorProvider;
+    use claude_codex::providers::cursor::connect::ConnectFrameDecoder;
+    use std::sync::Arc;
+
+    let variant = |slug: &str, context: &str, effort: &str, max: bool| {
+        serde_json::json!({
+            "legacySlug": slug,
+            "isMaxMode": max,
+            "parameterValues": [
+                {"id": "context", "value": context},
+                {"id": "reasoning_effort", "value": effort}
+            ]
+        })
+    };
+    let catalog = serde_json::json!({"models": [
+        {"name": "default", "variants": [{"legacySlug": "default", "isDefaultNonMaxConfig": true}]},
+        {"name": "gemini-4-carbon", "variants": [
+            variant("gemini-4-carbon-high", "1m", "high", true),
+            variant("gemini-4-carbon-high", "300k", "high", false),
+        ]}
+    ]});
+    let first_frame: Arc<Mutex<Vec<u8>>> = Arc::default();
+    let captured = Arc::clone(&first_frame);
+    let app = Router::new()
+        .route(
+            "/aiserver.v1.AiService/AvailableModels",
+            post(move || async move { axum::Json(catalog) }),
+        )
+        .route(
+            "/agent.v1.AgentService/Run",
+            post(move |mut body: axum::body::Body| async move {
+                let mut bytes = Vec::new();
+                while let Some(Ok(frame)) = body.frame().await {
+                    if let Ok(data) = frame.into_data() {
+                        bytes.extend_from_slice(&data);
+                    }
+                    if let Ok(frames) = ConnectFrameDecoder::new().push(&bytes)
+                        && let Some(first) = frames.first()
+                    {
+                        *captured.lock().unwrap() = first.payload.to_vec();
+                        break;
+                    }
+                }
+                (
+                    [(
+                        axum::http::header::CONTENT_TYPE,
+                        "application/connect+proto",
+                    )],
+                    reply,
+                )
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_url = format!("http://{}", listener.local_addr().unwrap());
+    unsafe {
+        std::env::set_var("CCP_CURSOR_BASE_URL", &mock_url);
+        std::env::set_var("CCP_CURSOR_AUTH_TOKEN", "mock-token-catalog");
+        std::env::set_var("CCP_CURSOR_CLIENT_VERSION", "0.0.0");
+    }
+    let _handle = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let body = serde_json::from_value(serde_json::json!({
+        "model": model,
+        "stream": stream,
+        "messages": [{"role": "user", "content": "reply with the word hi"}]
+    }))
+    .unwrap();
+    let ctx = RequestContext {
+        req_id: "catalog".into(),
+        session_id: None,
+        session_seq: None,
+        provider: "cursor".into(),
+        traffic: None,
+        monitor: None,
+        passthrough: None,
+    };
+    let response = CursorProvider::new().handle_messages(body, ctx).await;
+    let status = response.status().as_u16();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let listed = claude_codex::providers::cursor::model::discovered_model_ids();
+    unsafe {
+        std::env::remove_var("CCP_CURSOR_BASE_URL");
+        std::env::remove_var("CCP_CURSOR_AUTH_TOKEN");
+        std::env::remove_var("CCP_CURSOR_CLIENT_VERSION");
+    }
+    assert_eq!(listed, ["cursor:gemini-4-carbon-high"]);
+    let frame = first_frame.lock().unwrap().clone();
+    (status, String::from_utf8_lossy(&bytes).into_owned(), frame)
+}
+
+fn cursor_text_reply(chunks: &[&str]) -> Vec<u8> {
+    use claude_codex::providers::cursor::connect::encode_connect_frame;
+    let mut body = Vec::new();
+    for chunk in chunks {
+        body.extend_from_slice(&encode_connect_frame(
+            proto_bytes(1, &proto_bytes(1, &proto_bytes(1, chunk.as_bytes()))),
+            0,
+        ));
+    }
+    body.extend_from_slice(&encode_connect_frame(
+        proto_bytes(1, &proto_bytes(14, b"")),
+        0,
+    ));
+    body.extend_from_slice(&encode_connect_frame(b"", 2));
+    body
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[allow(clippy::await_holding_lock)]
+async fn cursor_cli_model_id_sends_the_catalog_variant_without_follow_ups() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let reply = cursor_text_reply(&[
+        "hi",
+        "\n\n",
+        "**",
+        "Follow",
+        "-ups:**",
+        " say something else · ask a coding question",
+    ]);
+    for stream in [false, true] {
+        let (status, body, frame) =
+            cursor_catalog_exchange("cursor:gemini-4-carbon-high", stream, reply.clone()).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"hi\""), "{body}");
+        assert!(!body.contains("Follow"), "{body}");
+        let mut requested = proto_bytes(1, b"gemini-4-carbon");
+        for (id, value) in [("context", "300k"), ("reasoning_effort", "high")] {
+            let mut parameter = proto_bytes(1, id.as_bytes());
+            parameter.extend(proto_bytes(2, value.as_bytes()));
+            requested.extend(proto_bytes(3, &parameter));
+        }
+        let requested = proto_bytes(9, &requested);
+        assert!(
+            frame.windows(requested.len()).any(|w| w == requested),
+            "requested_model is gemini-4-carbon with the non-Max variant's parameters"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[allow(clippy::await_holding_lock)]
+async fn cursor_unknown_model_is_a_client_error_so_fallback_stops() {
+    use claude_codex::providers::cursor::connect::encode_connect_frame;
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let reply = encode_connect_frame(br#"{"error":{"code":"not_found","message":"Error"}}"#, 2);
+    for stream in [false, true] {
+        let (status, body, _) =
+            cursor_catalog_exchange("cursor:no-such-model", stream, reply.to_vec()).await;
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("invalid_request_error"), "{body}");
+        assert!(body.contains("cursor:no-such-model"), "{body}");
+    }
+}

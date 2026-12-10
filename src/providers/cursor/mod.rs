@@ -187,6 +187,9 @@ impl Provider for CursorProvider {
         if let Some(traffic) = ctx.traffic.as_ref() {
             traffic.write_bytes("032-upstream-response-body.bin", &upstream.body);
         }
+        if let Some(err) = model_not_found(&upstream) {
+            return map_cursor_decode_error_to_response(&err, model);
+        }
 
         if want_stream {
             let session_id = ctx.session_id.as_deref();
@@ -195,7 +198,7 @@ impl Provider for CursorProvider {
             if bridge_eligible {
                 let events = match decode_upstream_response(&upstream.body) {
                     Ok(e) => e,
-                    Err(e) => return map_cursor_decode_error_to_response(&e),
+                    Err(e) => return map_cursor_decode_error_to_response(&e, model),
                 };
 
                 let allowed = advertised_tool_names(&body);
@@ -256,7 +259,7 @@ impl Provider for CursorProvider {
                     }
                     (StatusCode::OK, Json(json)).into_response()
                 }
-                Err(e) => map_cursor_decode_error_to_response(&e),
+                Err(e) => map_cursor_decode_error_to_response(&e, model),
             }
         }
     }
@@ -380,9 +383,12 @@ impl Provider for CursorProvider {
         if let Some(traffic) = ctx.traffic.as_ref() {
             traffic.write_bytes("032-upstream-response-body.bin", &upstream.body);
         }
+        if let Some(err) = model_not_found(&upstream) {
+            return Err(cursor_decode_provider_error(err, &requested));
+        }
         let bytes = if can_bridge_cursor_native_tools(&body, ctx.session_id.as_deref()) {
-            let events =
-                decode_upstream_response(&upstream.body).map_err(cursor_decode_provider_error)?;
+            let events = decode_upstream_response(&upstream.body)
+                .map_err(|err| cursor_decode_provider_error(err, &requested))?;
             let allowed = advertised_tool_names(&body);
             start_cursor_tool_bridge(
                 &message_id,
@@ -444,13 +450,33 @@ fn cursor_provider_error(err: client::CursorError) -> ProviderError {
     error
 }
 
-fn cursor_decode_provider_error(err: CursorDecodeError) -> ProviderError {
+fn cursor_decode_provider_error(err: CursorDecodeError, model: &str) -> ProviderError {
     let (status, kind) = match err.status() {
         Some(401 | 403) => (StatusCode::UNAUTHORIZED, ProviderErrorKind::Authentication),
         Some(429) => (StatusCode::TOO_MANY_REQUESTS, ProviderErrorKind::RateLimit),
+        Some(404) => {
+            return ProviderError::new(
+                StatusCode::BAD_REQUEST,
+                ProviderErrorKind::InvalidRequest,
+                unknown_model_message(model, &err),
+            );
+        }
         _ => (StatusCode::BAD_GATEWAY, ProviderErrorKind::Api),
     };
     ProviderError::new(status, kind, format!("Response decoding error: {err}"))
+}
+
+/// A 4xx, so fallback stops and the caller sees the bad id instead of another backend's answer.
+fn unknown_model_message(model: &str, err: &CursorDecodeError) -> String {
+    format!(
+        "Model \"{model}\" is not supported: Cursor answered {err}. `cursor-agent --list-models` lists the ids it serves."
+    )
+}
+
+fn model_not_found(upstream: &client::CursorUpstreamResponse) -> Option<CursorDecodeError> {
+    decode_upstream_response(&upstream.body)
+        .err()
+        .filter(|err| err.status() == Some(404))
 }
 
 fn map_cursor_error_to_response(err: &client::CursorError) -> Response {
@@ -478,8 +504,13 @@ fn map_cursor_error_to_response(err: &client::CursorError) -> Response {
     }
 }
 
-fn map_cursor_decode_error_to_response(err: &CursorDecodeError) -> Response {
+fn map_cursor_decode_error_to_response(err: &CursorDecodeError, model: &str) -> Response {
     match err.status() {
+        Some(404) => json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            unknown_model_message(model, err),
+        ),
         Some(401 | 403) => json_error(
             StatusCode::UNAUTHORIZED,
             "authentication_error",

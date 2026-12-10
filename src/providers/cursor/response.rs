@@ -100,7 +100,40 @@ pub fn decode_upstream_response(body: &[u8]) -> Result<Vec<CursorStreamEvent>, C
         events_from_message(&msg, &mut events);
     }
 
+    drop_follow_ups(&mut events);
     Ok(events)
+}
+
+static FOLLOW_UPS: once_cell::sync::Lazy<regex_lite::Regex> = once_cell::sync::Lazy::new(|| {
+    regex_lite::Regex::new(
+        r"\s*\n\s*\n(?:\*\*)?Follow-ups?:[^\n]*(?:\n\s*(?:\d+[.)]|[-*•])[^\n]*)*\s*$",
+    )
+    .expect("follow-ups regex")
+});
+
+/// Cursor's agent prompt has the model close with a "Follow-ups:" line of next steps for its
+/// own UI; it arrives as ordinary text deltas, so the trailing block is cut from the text.
+fn drop_follow_ups(events: &mut Vec<CursorStreamEvent>) {
+    let text: String = events
+        .iter()
+        .filter_map(|event| match event {
+            CursorStreamEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    let Some(found) = FOLLOW_UPS.find(&text) else {
+        return;
+    };
+    let mut keep = found.start();
+    events.retain_mut(|event| {
+        let CursorStreamEvent::TextDelta { text } = event else {
+            return true;
+        };
+        let len = text.len();
+        text.truncate(keep.min(len));
+        keep = keep.saturating_sub(len);
+        !text.is_empty()
+    });
 }
 
 /// Build an accumulated Anthropic response JSON from upstream bytes for
@@ -406,6 +439,37 @@ mod tests {
     use crate::providers::cursor::proto::*;
     use crate::providers::cursor::test_frames;
     use prost::Message;
+
+    fn text_after_follow_ups_cut(chunks: &[&str]) -> String {
+        let mut events: Vec<_> = chunks
+            .iter()
+            .map(|text| CursorStreamEvent::TextDelta {
+                text: text.to_string(),
+            })
+            .collect();
+        drop_follow_ups(&mut events);
+        events
+            .iter()
+            .map(|event| match event {
+                CursorStreamEvent::TextDelta { text } => text.as_str(),
+                _ => "",
+            })
+            .collect()
+    }
+
+    #[test]
+    fn follow_ups_tail_is_cut_from_the_text() {
+        assert_eq!(
+            text_after_follow_ups_cut(&["hi", "\n\n**", "Follow", "-ups:**", " a · b"]),
+            "hi"
+        );
+        assert_eq!(
+            text_after_follow_ups_cut(&["hi\n\nFollow-up:\n1. Ask\n2. Explore a file\n"]),
+            "hi"
+        );
+        let kept = "Follow-ups:\n- ship it\n\nThat is all.";
+        assert_eq!(text_after_follow_ups_cut(&[kept]), kept);
+    }
 
     #[test]
     fn decodes_text_and_usage_events() {

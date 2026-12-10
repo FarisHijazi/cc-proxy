@@ -240,6 +240,9 @@ impl Registry {
             if provider == "cursor-cli" {
                 models.extend(crate::providers::cursor_cli::models::discovered_model_ids());
             }
+            if provider == "cursor" {
+                models.extend(crate::providers::cursor::model::discovered_model_ids());
+            }
             if provider == "agy" {
                 models.extend(crate::providers::agy::models::discovered_model_ids());
             }
