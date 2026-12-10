@@ -7,7 +7,7 @@
 use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdout, Command};
 
 use super::models::{AgentMode, ParsedModel};
@@ -36,7 +36,7 @@ impl RunOptions {
     }
 
     /// Arguments for a headless, machine-readable run.
-    pub fn args(&self, prompt: &str) -> Vec<String> {
+    pub fn args(&self) -> Vec<String> {
         let mut args = vec![
             "-p".to_string(),
             "--output-format".to_string(),
@@ -54,8 +54,6 @@ impl RunOptions {
             args.push("--workspace".to_string());
             args.push(workspace.to_string());
         }
-        // The prompt is a positional argument and must come last.
-        args.push(prompt.to_string());
         args
     }
 }
@@ -122,11 +120,12 @@ impl RunningAgent {
     }
 }
 
-pub fn spawn(options: &RunOptions, prompt: &str) -> Result<RunningAgent, SpawnError> {
+/// The prompt goes on stdin: as an argument, one over 128 KiB fails with E2BIG.
+pub async fn spawn(options: &RunOptions, prompt: &str) -> Result<RunningAgent, SpawnError> {
     let mut command = Command::new(&options.binary);
     command
-        .args(options.args(prompt))
-        .stdin(Stdio::null())
+        .args(options.args())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         // Leaving the group attached would let a Ctrl-C in the proxy's terminal
@@ -153,6 +152,12 @@ pub fn spawn(options: &RunOptions, prompt: &str) -> Result<RunningAgent, SpawnEr
         }
     })?;
 
+    let mut stdin = child.stdin.take().expect("stdin was piped");
+    stdin
+        .write_all(prompt.as_bytes())
+        .await
+        .map_err(SpawnError::Io)?;
+    drop(stdin);
     let stdout = child.stdout.take().expect("stdout was piped");
     Ok(RunningAgent { child, stdout })
 }
@@ -173,30 +178,41 @@ mod tests {
 
     #[test]
     fn headless_flags_are_always_present() {
-        let args = options(AgentMode::Ask, "auto").args("do a thing");
+        let args = options(AgentMode::Ask, "auto").args();
         assert!(args.contains(&"-p".to_string()));
         assert!(args.contains(&"--output-format".to_string()));
         assert!(args.contains(&"stream-json".to_string()));
         assert!(args.contains(&"--stream-partial-output".to_string()));
     }
 
-    #[test]
-    fn prompt_is_the_final_positional_argument() {
-        let args = options(AgentMode::Ask, "auto").args("the prompt");
-        assert_eq!(args.last().map(String::as_str), Some("the prompt"));
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_prompt_over_the_argument_limit_reaches_the_agent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("agent");
+        std::fs::write(&script, "#!/bin/sh\nexec wc -c\n").expect("script");
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("chmod");
+        let mut opts = options(AgentMode::Ask, "auto");
+        opts.binary = script.display().to_string();
+        let prompt = "x".repeat(300_000);
+        let mut agent = spawn(&opts, &prompt).await.expect("spawn");
+        let mut out = String::new();
+        agent.stdout.read_to_string(&mut out).await.expect("read");
+        assert!(out.contains("300000"), "{out}");
     }
 
     /// `auto` is the CLI's own default; passing it explicitly is unnecessary
     /// and would break if the id is ever renamed.
     #[test]
     fn auto_model_is_not_passed_explicitly() {
-        let args = options(AgentMode::Ask, "auto").args("x");
+        let args = options(AgentMode::Ask, "auto").args();
         assert!(!args.contains(&"--model".to_string()));
     }
 
     #[test]
     fn explicit_model_is_passed() {
-        let args = options(AgentMode::Ask, "composer-2.5").args("x");
+        let args = options(AgentMode::Ask, "composer-2.5").args();
         let index = args
             .iter()
             .position(|arg| arg == "--model")
@@ -210,7 +226,7 @@ mod tests {
     #[test]
     fn read_only_modes_never_pass_the_write_grant() {
         for mode in [AgentMode::Ask, AgentMode::Plan] {
-            let args = options(mode, "auto").args("x");
+            let args = options(mode, "auto").args();
             assert!(!args.contains(&"--force".to_string()), "{mode:?}: {args:?}");
             assert!(!args.contains(&"--yolo".to_string()), "{mode:?}: {args:?}");
             assert!(args.contains(&"--mode".to_string()), "{mode:?}: {args:?}");
@@ -219,7 +235,7 @@ mod tests {
 
     #[test]
     fn agent_mode_passes_force_and_trust() {
-        let args = options(AgentMode::Agent, "auto").args("x");
+        let args = options(AgentMode::Agent, "auto").args();
         assert!(args.contains(&"--force".to_string()));
         assert!(args.contains(&"--trust".to_string()));
     }
@@ -228,7 +244,7 @@ mod tests {
     fn workspace_is_forwarded_when_configured() {
         let mut opts = options(AgentMode::Ask, "auto");
         opts.workspace = Some("/tmp/project".into());
-        let args = opts.args("x");
+        let args = opts.args();
         let index = args
             .iter()
             .position(|arg| arg == "--workspace")
@@ -236,11 +252,11 @@ mod tests {
         assert_eq!(args[index + 1], "/tmp/project");
     }
 
-    #[test]
-    fn missing_binary_produces_actionable_guidance() {
+    #[tokio::test]
+    async fn missing_binary_produces_actionable_guidance() {
         let mut opts = options(AgentMode::Ask, "auto");
         opts.binary = "definitely-not-a-real-binary-xyz".into();
-        let Err(error) = spawn(&opts, "hi") else {
+        let Err(error) = spawn(&opts, "hi").await else {
             panic!("spawning a missing binary must fail");
         };
         let message = error.to_string();
