@@ -122,6 +122,7 @@ pub fn parse_connect_error(payload: &[u8]) -> Option<ConnectEndError> {
     let message = error.get("message")?.as_str().unwrap_or("Connect error");
     let status = match code {
         "resource_exhausted" => 429,
+        "not_found" => 404,
         _ => 502,
     };
     Some(ConnectEndError {

@@ -973,24 +973,17 @@ pub fn cursor_client_version() -> String {
     detect_cursor_agent_version().unwrap_or_else(|| "cli-2026.07.23-e383d2b".to_string())
 }
 
+/// Reads the version from the install path (`.../cursor-agent/versions/<version>/cursor-agent`)
+/// so a request never spawns `cursor-agent`.
 fn detect_cursor_agent_version() -> Option<String> {
-    let output = std::process::Command::new("cursor-agent")
-        .arg("--version")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let version = String::from_utf8(output.stdout).ok()?;
-    let version = version.lines().next()?.trim();
-    if version.is_empty() {
-        return None;
-    }
-    Some(if version.starts_with("cli-") {
-        version.to_string()
-    } else {
-        format!("cli-{version}")
-    })
+    let path = std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join("cursor-agent"))
+        .find(|path| path.is_file())?;
+    let resolved = std::fs::canonicalize(path).ok()?;
+    let version = resolved.parent()?.file_name()?.to_str()?;
+    version
+        .starts_with(|c: char| c.is_ascii_digit())
+        .then(|| format!("cli-{version}"))
 }
 
 pub fn cursor_agent_bundle() -> Option<String> {

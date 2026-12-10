@@ -219,6 +219,11 @@ any of the three.
    its own. Read fresh every time, never written to the proxy's store — copying
    it would go stale the moment the CLI refreshed. Not to be confused with the
    `cursor-cli` backend, which spawns the CLI rather than reusing its token.
+   Its ids are `cursor-agent --list-models` ids: `AiService/AvailableModels` maps each
+   (`legacySlug`) to a model `name` plus parameter values, and `requested_model` carries
+   both, as the CLI sends them (`gemini-4-carbon-high` = `gemini-4-carbon` with
+   `context=300k`, `reasoning_effort=high`). The slug alone gets Connect `not_found`,
+   mapped to 400 so fallback stops. The "Follow-ups:" tail is plain model text, cut in `response.rs`.
 12. **`gemini` overlaps with `claude-code-router`**, which routes to any
    OpenAI-compatible endpoint from config. It is kept to avoid running a second
    gateway alongside the Claude/Codex subscription logic here — see the devlog

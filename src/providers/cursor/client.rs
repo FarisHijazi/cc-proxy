@@ -73,6 +73,8 @@ impl CursorHttpClient {
     ) -> Result<CursorUpstreamResponse, CursorError> {
         let resolved = super::model::resolve_cursor_model(model)
             .map_err(|e| CursorError::internal(format!("model resolution: {e}")))?;
+        super::model::prepare_catalog(token).await;
+        let resolved = super::model::apply_catalog(resolved, &super::model::catalog());
 
         let request_id = uuid::Uuid::new_v4().to_string();
         let frames = build_run_frames(prompt, &resolved, images, &request_id);
@@ -212,11 +214,14 @@ fn field_varint(field: u64, value: u64) -> Vec<u8> {
     out
 }
 
-fn model_message(model: &str, fast: bool) -> Vec<u8> {
-    let mut out = field_string(1, model);
-    let mut parameter = field_string(1, "fast");
-    parameter.extend(field_string(2, if fast { "true" } else { "false" }));
-    out.extend(field_bytes(3, &parameter));
+fn model_message(resolved: &CursorModelResolution) -> Vec<u8> {
+    let mut out = field_string(1, &resolved.model_id);
+    let fast = [("fast".to_string(), resolved.fast.to_string())];
+    for (id, value) in resolved.parameters.as_deref().unwrap_or(&fast) {
+        let mut parameter = field_string(1, id);
+        parameter.extend(field_string(2, value));
+        out.extend(field_bytes(3, &parameter));
+    }
     out
 }
 
@@ -267,16 +272,10 @@ fn build_run_frames(
     request.extend(field_bytes(2, &action));
     request.extend(field_bytes(4, &[]));
     request.extend(field_string(5, &conversation_id));
-    request.extend(field_bytes(
-        9,
-        &model_message(&resolved.model_id, resolved.fast),
-    ));
+    request.extend(field_bytes(9, &model_message(resolved)));
     request.extend(field_varint(12, 0));
     request.extend(field_bytes(14, &field_string(1, "default")));
-    request.extend(field_bytes(
-        14,
-        &model_message(&resolved.model_id, resolved.fast),
-    ));
+    request.extend(field_bytes(14, &model_message(resolved)));
     request.extend(field_string(16, &conversation_id));
     let first = encode_connect_frame(field_bytes(1, &request), 0);
 
