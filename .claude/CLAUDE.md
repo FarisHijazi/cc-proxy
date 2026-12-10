@@ -89,6 +89,8 @@ changes made on top of it.
 - Codex credentials come only from the Codex CLI's `~/.codex/auth.json`. The
   proxy has no Codex login of its own. Token refresh writes back to that file so
   the Codex CLI keeps working (OpenAI rotates the refresh token on use).
+- No request spawns a vendor CLI (owner's rule, root `CLAUDE.md` "Never spawn a vendor CLI").
+  Cursor models go to the `cursor` backend on `cursor-agent`'s stored token, never to `cursor-cli`.
 - agy-api credentials come only from the `agy` CLI's token file (root `CLAUDE.md`
   trap 13). Token refresh writes back to that file so the CLI keeps working. Google
   returns no rotated refresh token there, so the CLI and the proxy share one session.

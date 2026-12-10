@@ -94,6 +94,15 @@ these are the only vendor-key exceptions.
 On 2026-11-23 the owner also authorized one Anthropic Console API key as a pool member tried before
 the subscriptions; the proxy's own monthly budget stops it before Anthropic does (quota fallback paragraph).
 
+**Never spawn a vendor CLI per request (owner's rule, 2026-12-10).** A backend reuses the CLI's
+stored login and calls the vendor's API itself, the way `codex` reads `~/.codex/auth.json`. Cursor
+goes through the `cursor` backend, which borrows `cursor-agent`'s token
+(`~/.config/cursor/auth.json`, or the macOS Keychain) and speaks Cursor's API. It never goes
+through `cursor-cli`, which starts a `cursor-agent` process for every request. Do not route,
+list, tier or chain a Cursor model to `cursor-cli`, and do not add a new backend that shells out
+to a CLI. The only exception is `agy`: Google's terms forbid replaying the Antigravity login
+(`agy-api`, root trap 18), so the headless `agy` CLI is the permitted last fallback.
+
 ## Architecture
 
 One `Provider` trait (`src/provider.rs`) per backend; `src/registry.rs` maps a
