@@ -141,7 +141,7 @@ impl Provider for CursorCliProvider {
         if let Some(monitor) = ctx.monitor.as_ref() {
             monitor.upstream_started(&ctx.req_id);
         }
-        let agent = match spawn(&options, &prompt) {
+        let agent = match spawn(&options, &prompt).await {
             Ok(agent) => agent,
             Err(error) => {
                 return json_error(
@@ -235,7 +235,7 @@ impl Provider for CursorCliProvider {
                 error.to_string(),
             )
         })?;
-        let agent = spawn(&options, &prompt).map_err(|error| {
+        let agent = spawn(&options, &prompt).await.map_err(|error| {
             ProviderError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 ProviderErrorKind::Api,
