@@ -85,3 +85,36 @@ pub(crate) fn edit_tool_call_started_frame(call_id: &str, path: &str, content: &
     args.extend(bytes_field(6, content.as_bytes()));
     tool_call_started_frame(call_id, 12, &args)
 }
+
+/// `exec_server_message` (field 2) with its exec id (field 1) and one args variant.
+pub(crate) fn exec_frame(exec_id: u64, variant: u64, args: &[u8]) -> Vec<u8> {
+    let mut exec = varint_field(1, exec_id);
+    exec.extend(bytes_field(variant, args));
+    encode_connect_frame(bytes_field(2, &exec), 0).to_vec()
+}
+
+/// Captured 2026-12-10: the read Cursor's server sends before applying an edit.
+pub(crate) fn read_exec_frame(exec_id: u64, call_id: &str, path: &str) -> Vec<u8> {
+    let mut args = bytes_field(1, path.as_bytes());
+    args.extend(bytes_field(2, call_id.as_bytes()));
+    exec_frame(exec_id, 7, &args)
+}
+
+/// Captured 2026-12-10: the write that carries the file with the edit applied.
+pub(crate) fn write_exec_frame(exec_id: u64, call_id: &str, path: &str, text: &str) -> Vec<u8> {
+    let mut args = bytes_field(1, path.as_bytes());
+    args.extend(bytes_field(2, text.as_bytes()));
+    args.extend(bytes_field(3, call_id.as_bytes()));
+    exec_frame(exec_id, 3, &args)
+}
+
+pub(crate) fn args(fields: &[(u64, &str)], numbers: &[(u64, u64)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (field, value) in fields {
+        out.extend(bytes_field(*field, value.as_bytes()));
+    }
+    for (field, value) in numbers {
+        out.extend(varint_field(*field, *value));
+    }
+    out
+}

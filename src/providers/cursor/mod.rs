@@ -32,11 +32,11 @@ use crate::providers::cursor::client::CursorHttpClient;
 use crate::providers::cursor::model::resolve_cursor_model;
 use crate::providers::cursor::request::render_cursor_prompt;
 use crate::providers::cursor::response::{
-    CursorDecodeError, decode_cursor_upstream, decode_upstream_response,
+    CursorDecodeError, RequestTools, decode_cursor_upstream, decode_upstream_response,
 };
 use crate::providers::cursor::tool_bridge::{
-    BridgeRegistry, advertised_tool_names, can_bridge_cursor_native_tools, find_tool_result,
-    resume_cursor_tool_bridge, start_cursor_tool_bridge,
+    BridgeRegistry, can_bridge_cursor_native_tools, find_tool_result, resume_cursor_tool_bridge,
+    start_cursor_tool_bridge,
 };
 
 // ---------------------------------------------------------------------------
@@ -173,12 +173,16 @@ impl Provider for CursorProvider {
         let token = auth.access_token;
 
         let images = request::cursor_selected_images(&body);
+        let tools = RequestTools::of(&body);
 
         let client = CursorHttpClient::new();
         if let Some(monitor) = ctx.monitor.as_ref() {
             monitor.upstream_started(&ctx.req_id);
         }
-        let upstream = match client.run_agent(&token, &prompt, model, &images).await {
+        let upstream = match client
+            .run_agent(&token, &prompt, model, &images, &tools)
+            .await
+        {
             Ok(r) => r,
             Err(e) => {
                 return map_cursor_error_to_response(&e);
@@ -197,17 +201,16 @@ impl Provider for CursorProvider {
 
             if bridge_eligible {
                 let events = match decode_upstream_response(&upstream.body) {
-                    Ok(e) => e,
+                    Ok(e) => tools.resolve(e),
                     Err(e) => return map_cursor_decode_error_to_response(&e, model),
                 };
 
-                let allowed = advertised_tool_names(&body);
                 let (sse_bytes, _paused) = start_cursor_tool_bridge(
                     &message_id,
                     model,
                     session_id.unwrap(),
                     &events,
-                    allowed,
+                    tools.allowed.clone(),
                     Box::new(|| uuid::Uuid::new_v4().to_string().replace('-', "")),
                 );
                 if let Some(monitor) = ctx.monitor.as_ref() {
@@ -228,7 +231,7 @@ impl Provider for CursorProvider {
                 ];
                 (headers, sse_bytes).into_response()
             } else {
-                let sse_bytes = sse::frame_cursor_stream(&upstream, &message_id, model);
+                let sse_bytes = sse::frame_cursor_stream(&upstream, &message_id, model, &tools);
                 if let Some(monitor) = ctx.monitor.as_ref() {
                     let (input_tokens, output_tokens) = usage_from_anthropic_sse(&sse_bytes);
                     monitor.stream_progress(
@@ -247,7 +250,7 @@ impl Provider for CursorProvider {
                 (headers, sse_bytes).into_response()
             }
         } else {
-            match decode_cursor_upstream(&upstream, &message_id, model) {
+            match decode_cursor_upstream(&upstream, &message_id, model, &tools) {
                 Ok(json) => {
                     if let Some(monitor) = ctx.monitor.as_ref() {
                         monitor.usage_updated(
@@ -363,6 +366,7 @@ impl Provider for CursorProvider {
             ));
         }
         let images = request::cursor_selected_images(&body);
+        let tools = RequestTools::of(&body);
         if let Some(traffic) = ctx.traffic.as_ref() {
             traffic.write_json(
                 "020-upstream-request",
@@ -377,7 +381,7 @@ impl Provider for CursorProvider {
             monitor.upstream_started(&ctx.req_id);
         }
         let upstream = CursorHttpClient::new()
-            .run_agent(&auth.access_token, &prompt, &requested, &images)
+            .run_agent(&auth.access_token, &prompt, &requested, &images, &tools)
             .await
             .map_err(cursor_provider_error)?;
         if let Some(traffic) = ctx.traffic.as_ref() {
@@ -387,20 +391,21 @@ impl Provider for CursorProvider {
             return Err(cursor_decode_provider_error(err, &requested));
         }
         let bytes = if can_bridge_cursor_native_tools(&body, ctx.session_id.as_deref()) {
-            let events = decode_upstream_response(&upstream.body)
-                .map_err(|err| cursor_decode_provider_error(err, &requested))?;
-            let allowed = advertised_tool_names(&body);
+            let events = tools.resolve(
+                decode_upstream_response(&upstream.body)
+                    .map_err(|err| cursor_decode_provider_error(err, &requested))?,
+            );
             start_cursor_tool_bridge(
                 &message_id,
                 &requested,
                 ctx.session_id.as_deref().expect("bridge session validated"),
                 &events,
-                allowed,
+                tools.allowed.clone(),
                 Box::new(|| uuid::Uuid::new_v4().simple().to_string()),
             )
             .0
         } else {
-            sse::frame_cursor_stream(&upstream, &message_id, &requested)
+            sse::frame_cursor_stream(&upstream, &message_id, &requested, &tools)
         };
         if let Some(traffic) = ctx.traffic.as_ref() {
             traffic.write_bytes("050-anthropic-intermediate.sse", &bytes);

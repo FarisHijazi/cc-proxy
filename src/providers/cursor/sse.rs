@@ -1,5 +1,7 @@
 use crate::providers::cursor::client::CursorUpstreamResponse;
-use crate::providers::cursor::response::{CursorStreamEvent, decode_upstream_response};
+use crate::providers::cursor::response::{
+    CursorStreamEvent, RequestTools, decode_upstream_response,
+};
 
 /// SSE event name constants.
 pub const EVENT_MESSAGE_START: &str = "message_start";
@@ -24,9 +26,10 @@ pub fn frame_cursor_stream(
     upstream: &CursorUpstreamResponse,
     message_id: &str,
     model: &str,
+    tools: &RequestTools,
 ) -> Vec<u8> {
     let events = match decode_upstream_response(&upstream.body) {
-        Ok(e) => e,
+        Ok(e) => tools.resolve(e),
         Err(e) => {
             return format_sse_error(&e.to_string());
         }
@@ -62,9 +65,7 @@ pub fn frame_cursor_stream(
             CursorStreamEvent::End => {
                 framer.finalize();
             }
-            CursorStreamEvent::Session { .. } => {
-                // Session events are informational, not mapped to SSE
-            }
+            CursorStreamEvent::Session { .. } | CursorStreamEvent::NativeEdit { .. } => {}
         }
     }
 
@@ -390,7 +391,7 @@ mod tests {
             error_detail: None,
         };
 
-        let sse = frame_cursor_stream(&upstream, "msg_1", "cursor-test");
+        let sse = frame_cursor_stream(&upstream, "msg_1", "cursor-test", &RequestTools::default());
         let sse_str = String::from_utf8_lossy(&sse);
 
         // Verify event structure with explicit parsing
@@ -423,7 +424,7 @@ mod tests {
             error_detail: None,
         };
 
-        let sse = frame_cursor_stream(&upstream, "msg_1", "cursor-test");
+        let sse = frame_cursor_stream(&upstream, "msg_1", "cursor-test", &RequestTools::default());
         let sse_str = String::from_utf8_lossy(&sse);
         let events = parse_sse_events(&sse_str);
 
@@ -448,7 +449,7 @@ mod tests {
             error_detail: None,
         };
 
-        let sse = frame_cursor_stream(&upstream, "msg_1", "cursor-test");
+        let sse = frame_cursor_stream(&upstream, "msg_1", "cursor-test", &RequestTools::default());
         let sse_str = String::from_utf8_lossy(&sse);
         let events = parse_sse_events(&sse_str);
 
@@ -475,7 +476,7 @@ mod tests {
             error_detail: None,
         };
 
-        let sse = frame_cursor_stream(&upstream, "msg_1", "cursor-test");
+        let sse = frame_cursor_stream(&upstream, "msg_1", "cursor-test", &RequestTools::default());
         let sse_str = String::from_utf8_lossy(&sse);
 
         // Should still produce events even with empty body
@@ -495,7 +496,11 @@ mod tests {
             error_detail: None,
         };
 
-        let sse = frame_cursor_stream(&upstream, "msg_1", "cursor-test");
+        let tools = RequestTools {
+            allowed: Some(["Bash".to_string()].into()),
+            ..Default::default()
+        };
+        let sse = frame_cursor_stream(&upstream, "msg_1", "cursor-test", &tools);
         let events = parse_sse_events(&String::from_utf8_lossy(&sse));
         let block = events
             .iter()
@@ -526,7 +531,7 @@ mod tests {
             error_detail: None,
         };
 
-        let sse = frame_cursor_stream(&upstream, "msg_1", "cursor-test");
+        let sse = frame_cursor_stream(&upstream, "msg_1", "cursor-test", &RequestTools::default());
         let sse_str = String::from_utf8_lossy(&sse);
         let events = parse_sse_events(&sse_str);
         assert!(events.iter().any(|(_, data)| {

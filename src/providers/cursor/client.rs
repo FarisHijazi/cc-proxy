@@ -10,7 +10,8 @@ use crate::providers::cursor::connect::{
 };
 use crate::providers::cursor::model::CursorModelResolution;
 use crate::providers::cursor::proto;
-use crate::providers::cursor::request::CursorSelectedImage;
+use crate::providers::cursor::request::{CursorSelectedImage, KnownFile};
+use crate::providers::cursor::response::{NativeExec, RequestTools};
 
 /// Upstream response from the Cursor API.
 ///
@@ -70,6 +71,7 @@ impl CursorHttpClient {
         prompt: &str,
         model: &str,
         images: &[CursorSelectedImage],
+        tools: &RequestTools,
     ) -> Result<CursorUpstreamResponse, CursorError> {
         let resolved = super::model::resolve_cursor_model(model)
             .map_err(|e| CursorError::internal(format!("model resolution: {e}")))?;
@@ -79,6 +81,7 @@ impl CursorHttpClient {
         let request_id = uuid::Uuid::new_v4().to_string();
         let frames = build_run_frames(prompt, &resolved, images, &request_id);
         let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+        let replies = tx.clone();
         let sender = tokio::spawn(async move {
             for (index, frame) in frames.into_iter().enumerate() {
                 if tx.send(Ok(frame)).await.is_err() {
@@ -142,6 +145,9 @@ impl CursorHttpClient {
         let mut stream = response.bytes_stream();
         let mut body_bytes = Vec::new();
         let mut replied = false;
+        let mut answered = std::collections::HashSet::new();
+        // Model output seen when the proxy last answered an exec: the turn goes on after it.
+        let mut output_mark = 0;
 
         loop {
             // Cursor stores the prompt in kv frames, then thinks for seconds on a large one; only model output opens the 5 s end-of-turn window.
@@ -153,10 +159,46 @@ impl CursorHttpClient {
             match tokio::time::timeout(timeout, stream.next()).await {
                 Ok(Some(Ok(chunk))) => {
                     body_bytes.extend_from_slice(&chunk);
-                    replied = replied || has_model_output(&body_bytes);
                     if contains_end_frame(&body_bytes) {
                         break;
                     }
+                    let mut stop = false;
+                    for exec in super::response::native_execs(&body_bytes) {
+                        match exec {
+                            NativeExec::Read {
+                                exec_id,
+                                path,
+                                for_edit,
+                            } if !answered.contains(&exec_id) => {
+                                // The model's own read goes to Claude Code's Read when advertised.
+                                if !for_edit && tools.can("Read") {
+                                    continue;
+                                }
+                                let known = if for_edit {
+                                    tools.files.get(&path)
+                                } else {
+                                    Some(&KnownFile::Missing)
+                                };
+                                let Some(frame) =
+                                    known.and_then(|known| read_reply(exec_id, &path, known))
+                                else {
+                                    stop = true;
+                                    continue;
+                                };
+                                if replies.send(Ok(frame)).await.is_err() {
+                                    stop = true;
+                                }
+                                answered.insert(exec_id);
+                                output_mark = model_output_count(&body_bytes);
+                            }
+                            NativeExec::Write { .. } => stop = true,
+                            NativeExec::Read { .. } => {}
+                        }
+                    }
+                    if stop {
+                        break;
+                    }
+                    replied = model_output_count(&body_bytes) > output_mark;
                 }
                 Ok(Some(Err(error))) => {
                     sender.abort();
@@ -171,7 +213,7 @@ impl CursorHttpClient {
             let detail = parse_error_body(&body_bytes, &headers);
             return Err(CursorError::new(status, "Cursor upstream error", detail));
         }
-        if !replied && !contains_end_frame(&body_bytes) {
+        if model_output_count(&body_bytes) == 0 && !contains_end_frame(&body_bytes) {
             return Err(CursorError::internal(format!(
                 "Cursor sent no reply to this {} KB prompt: the stream ended or stayed silent for {} s",
                 prompt.len() / 1024,
@@ -324,16 +366,38 @@ fn build_run_frames(
 
 const FIRST_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-fn has_model_output(body: &[u8]) -> bool {
-    super::response::decode_upstream_response(body).is_ok_and(|events| {
-        events.iter().any(|event| {
-            !matches!(
-                event,
-                super::response::CursorStreamEvent::Session { .. }
-                    | super::response::CursorStreamEvent::End
-            )
-        })
+fn model_output_count(body: &[u8]) -> usize {
+    super::response::decode_upstream_response(body).map_or(0, |events| {
+        events
+            .iter()
+            .filter(|event| {
+                !matches!(
+                    event,
+                    super::response::CursorStreamEvent::Session { .. }
+                        | super::response::CursorStreamEvent::End
+                )
+            })
+            .count()
     })
+}
+
+/// The `exec_client_message` (field 2) the real client sends for a read: `read_result`
+/// (7) holding `success` (1: path, content, total lines, size) or `file_not_found` (4).
+fn read_reply(exec_id: u64, path: &str, known: &KnownFile) -> Option<Bytes> {
+    let result = match known {
+        KnownFile::Content(text) => {
+            let mut success = field_string(1, path);
+            success.extend(field_string(2, text));
+            success.extend(field_varint(3, text.lines().count() as u64));
+            success.extend(field_varint(4, text.len() as u64));
+            field_bytes(1, &success)
+        }
+        KnownFile::Missing => field_bytes(4, &field_string(1, path)),
+        KnownFile::Unreadable => return None,
+    };
+    let mut exec = field_varint(1, exec_id);
+    exec.extend(field_bytes(7, &result));
+    Some(encode_connect_frame(field_bytes(2, &exec), 0))
 }
 
 fn heartbeat_frame() -> Bytes {
@@ -468,6 +532,24 @@ mod tests {
     use super::*;
     use crate::providers::cursor::request::{cursor_selected_images, render_cursor_prompt};
     use serde_json::json;
+
+    #[test]
+    fn read_reply_has_the_captured_client_shape() {
+        let frame = read_reply(3, "/w/a.py", &KnownFile::Content("a\nb".into())).unwrap();
+        let mut success = field_string(1, "/w/a.py");
+        success.extend(field_string(2, "a\nb"));
+        success.extend(field_varint(3, 2));
+        success.extend(field_varint(4, 3));
+        let mut exec = field_varint(1, 3);
+        exec.extend(field_bytes(7, &field_bytes(1, &success)));
+        assert_eq!(frame, encode_connect_frame(field_bytes(2, &exec), 0));
+
+        let missing = read_reply(5, "/x", &KnownFile::Missing).unwrap();
+        let mut exec = field_varint(1, 5);
+        exec.extend(field_bytes(7, &field_bytes(4, &field_string(1, "/x"))));
+        assert_eq!(missing, encode_connect_frame(field_bytes(2, &exec), 0));
+        assert!(read_reply(6, "/x", &KnownFile::Unreadable).is_none());
+    }
 
     #[derive(Clone, PartialEq, Message)]
     struct WireContext {

@@ -358,6 +358,7 @@ async fn cursor_client_sends_connect_proto_headers_and_run_request_frame() {
                 path: "claude-image-1.png".into(),
                 mime_type: "image/png".into(),
             }],
+            &Default::default(),
         )
         .await
         .expect("mock upstream request should succeed");
@@ -505,7 +506,13 @@ fn response_decode_extracts_text_and_usage() {
         error_detail: None,
     };
 
-    let json = decode_cursor_upstream(&upstream, "msg_test", "cursor-test").unwrap();
+    let json = decode_cursor_upstream(
+        &upstream,
+        "msg_test",
+        "cursor-test",
+        &claude_codex::providers::cursor::response::RequestTools::default(),
+    )
+    .unwrap();
     assert_eq!(json["id"], "msg_test");
     assert_eq!(json["content"][0]["text"], "Hello");
     assert_eq!(json["usage"]["input_tokens"].as_u64(), Some(10));
@@ -562,7 +569,12 @@ fn sse_parses_event_names_and_data() {
         error_detail: None,
     };
 
-    let sse = frame_cursor_stream(&upstream, "msg_sse", "cursor-test");
+    let sse = frame_cursor_stream(
+        &upstream,
+        "msg_sse",
+        "cursor-test",
+        &claude_codex::providers::cursor::response::RequestTools::default(),
+    );
     let sse_str = String::from_utf8_lossy(&sse);
 
     let events = parse_sse_events(&sse_str);
@@ -620,7 +632,12 @@ fn sse_message_delta_contains_usage() {
         error_detail: None,
     };
 
-    let sse = frame_cursor_stream(&upstream, "msg_u", "cursor-test");
+    let sse = frame_cursor_stream(
+        &upstream,
+        "msg_u",
+        "cursor-test",
+        &claude_codex::providers::cursor::response::RequestTools::default(),
+    );
     let sse_str = String::from_utf8_lossy(&sse);
     let events = parse_sse_events(&sse_str);
 
@@ -762,19 +779,36 @@ async fn cursor_provider_streams_text_and_usage_from_mock_upstream() {
     let token = load_cursor_token().unwrap();
     let client = CursorHttpClient::new();
     let upstream = client
-        .run_agent(&token, "test prompt", "cursor:gpt-5.5", &[])
+        .run_agent(
+            &token,
+            "test prompt",
+            "cursor:gpt-5.5",
+            &[],
+            &Default::default(),
+        )
         .await
         .expect("mock upstream request should succeed");
 
     assert!(upstream.is_success());
     assert_eq!(upstream.status, 200);
 
-    let json = decode_cursor_upstream(&upstream, "msg_mock", "cursor-test").unwrap();
+    let json = decode_cursor_upstream(
+        &upstream,
+        "msg_mock",
+        "cursor-test",
+        &claude_codex::providers::cursor::response::RequestTools::default(),
+    )
+    .unwrap();
     assert_eq!(json["content"][0]["text"], "Hello from mock");
     assert_eq!(json["usage"]["input_tokens"].as_u64(), Some(15));
     assert_eq!(json["usage"]["output_tokens"].as_u64(), Some(3));
 
-    let sse = frame_cursor_stream(&upstream, "msg_sse_mock", "cursor-test");
+    let sse = frame_cursor_stream(
+        &upstream,
+        "msg_sse_mock",
+        "cursor-test",
+        &claude_codex::providers::cursor::response::RequestTools::default(),
+    );
     let sse_str = String::from_utf8_lossy(&sse);
     let events = parse_sse_events(&sse_str);
     let names: Vec<&str> = events.iter().map(|(n, _)| n.as_str()).collect();

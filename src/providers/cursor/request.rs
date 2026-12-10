@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use crate::anthropic::schema::MessagesRequest;
 use crate::providers::translate_shared::{
     ImageInput, InputSupport, public_history_text, tool_reference_text,
@@ -264,6 +266,87 @@ fn image_extension(media_type: &str) -> &'static str {
     }
 }
 
+/// What the history says a file holds, so the proxy can answer the read Cursor sends
+/// before it applies its edit tool's snippet to the whole file.
+#[derive(Debug, Clone, PartialEq)]
+pub enum KnownFile {
+    Content(String),
+    Missing,
+    /// A whole-file Read came back in a shape the proxy cannot turn into file text.
+    Unreadable,
+}
+
+/// The latest whole-file Claude Code `Read` result for each path, its line numbers
+/// stripped. A later Edit or Write of the path forgets it, since the text is stale.
+pub fn known_files(req: &MessagesRequest) -> HashMap<String, KnownFile> {
+    let mut reads: HashMap<String, String> = HashMap::new();
+    let mut files = HashMap::new();
+    for message in &req.messages {
+        for block in message_blocks(message) {
+            match block.get("type").and_then(|t| t.as_str()) {
+                Some("tool_use") => {
+                    let input = &block["input"];
+                    let Some(path) = input["file_path"].as_str() else {
+                        continue;
+                    };
+                    match block["name"].as_str() {
+                        Some("Read")
+                            if input.get("offset").is_none() && input.get("limit").is_none() =>
+                        {
+                            let id = block["id"].as_str().unwrap_or_default();
+                            reads.insert(id.to_string(), path.to_string());
+                        }
+                        Some("Edit" | "Write") => {
+                            files.remove(path);
+                        }
+                        _ => {}
+                    }
+                }
+                Some("tool_result") => {
+                    let Some(path) = block["tool_use_id"]
+                        .as_str()
+                        .and_then(|id| reads.remove(id))
+                    else {
+                        continue;
+                    };
+                    let text = render_tool_result_content(&block);
+                    let known = if block["is_error"].as_bool().unwrap_or(false) {
+                        if !text.contains("does not exist") {
+                            continue;
+                        }
+                        KnownFile::Missing
+                    } else {
+                        strip_read_line_numbers(&text)
+                            .map_or(KnownFile::Unreadable, KnownFile::Content)
+                    };
+                    files.insert(path, known);
+                }
+                _ => {}
+            }
+        }
+    }
+    files
+}
+
+/// Claude Code's Read prints each line as `<number>\t<text>` (older builds pad the
+/// number or use `→`), then may append a blank line and `<system-reminder>` blocks.
+fn strip_read_line_numbers(text: &str) -> Option<String> {
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with("<system-reminder>") {
+            break;
+        }
+        let rest = line.trim_start_matches(' ');
+        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        let content = rest[digits..]
+            .strip_prefix('\t')
+            .or_else(|| rest[digits..].strip_prefix('→'))
+            .filter(|_| digits > 0)?;
+        lines.push(content);
+    }
+    Some(lines.join("\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -478,5 +561,40 @@ mod tests {
         let rendered = render_cursor_prompt(&req).unwrap();
         assert!(rendered.contains("\"tool_use_id\":\"ws1\""));
         assert!(rendered.contains("\"type\":\"web_search_tool_result\""));
+    }
+
+    #[test]
+    fn known_files_keep_the_latest_whole_read_until_an_edit() {
+        let req: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "model": "cursor:x",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "r1", "name": "Read", "input": {"file_path": "/a"}},
+                    {"type": "tool_use", "id": "r2", "name": "Read", "input": {"file_path": "/b", "offset": 3}},
+                    {"type": "tool_use", "id": "r3", "name": "Read", "input": {"file_path": "/c"}},
+                    {"type": "tool_use", "id": "r4", "name": "Read", "input": {"file_path": "/d"}},
+                    {"type": "tool_use", "id": "r5", "name": "Read", "input": {"file_path": "/e"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "r1", "content": "1\tdef a():\n2\t\n     3→    pass\n\n<system-reminder>\nnote\n</system-reminder>"},
+                    {"type": "tool_result", "tool_use_id": "r2", "content": "3\tx"},
+                    {"type": "tool_result", "tool_use_id": "r3", "content": "File does not exist.", "is_error": true},
+                    {"type": "tool_result", "tool_use_id": "r4", "content": "1\tx"},
+                    {"type": "tool_result", "tool_use_id": "r5", "content": [{"type": "text", "text": "no numbers here"}]}
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "w1", "name": "Edit", "input": {"file_path": "/d", "old_string": "x", "new_string": "y"}}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let files = known_files(&req);
+        assert_eq!(
+            files["/a"],
+            KnownFile::Content("def a():\n\n    pass".into())
+        );
+        assert_eq!(files["/c"], KnownFile::Missing);
+        assert_eq!(files["/e"], KnownFile::Unreadable);
+        assert!(!files.contains_key("/b") && !files.contains_key("/d"));
     }
 }

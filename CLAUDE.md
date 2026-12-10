@@ -258,10 +258,31 @@ any of the three.
    in the sonnet-luna tier. A new keyed vendor is one more `Vendor` static plus its `ProxyReasoning` variant.
 
 16. **The legacy `cursor` backend's tools are Cursor's own.** Composer calls them, never the `<tool_use>` XML the bridge
-   recovers. `response.rs` maps each `interaction_update.tool_call_started` (field 2) to a Claude Code tool (shell to
-   Bash, read to Read, edit to Write) and stores no bridge state, so the turn with the result is a fresh Cursor run.
-   Claude Code's tool schemas stay out of the prompt: with them in view composer sends `file_path` to Cursor's tools,
-   which reject the call before the proxy sees it. Measured 2026-12-08; field 2 used to decode as a text delta.
+   recovers. `response.rs` maps each `interaction_update.tool_call_started` (field 2) to a Claude Code tool and stores
+   no bridge state, so the turn with the result is a fresh Cursor run. Claude Code's tool schemas stay out of the
+   prompt: with them in view composer sends `file_path` to Cursor's tools, which reject the call before the proxy sees
+   it. `agent.v1.ToolCall` variants (numbers from the cursor-agent bundle's descriptors, args captured through mitmdump
+   on 2026-12-10, cursor-agent 2026.12.10):
+
+   | # | Cursor tool | args (field: name) | Claude Code tool |
+   |---|---|---|---|
+   | 1 | shell | 1 command | Bash |
+   | 3 | delete | 1 path | Bash `rm -- '<path>'` |
+   | 4 | glob | 1 target_directory, 2 glob_pattern | Glob, `**/` prefixed (Cursor's server runs `*.md` as `**/*.md`) |
+   | 5 | grep | 1 pattern, 2 path, 3 glob, 4 output_mode, 5-7 before/after/context, 8 case_insensitive, 9 type, 10 head_limit, 11 multiline, 16 offset | Grep |
+   | 8 | read | 1 path, 2 offset, 3 limit | Read |
+   | 12 | edit | 1 path, 6 stream_content | Read, then Edit (below) |
+   | 13 | ls | 1 path, 2 ignore | Bash `ls -la -- '<path>'` (descriptor only; never called live) |
+
+   Any other variant (44 get_mcp_tools, 15 mcp, 18 web_search, ...) and any tool the request does not advertise
+   becomes a visible `[cursor: ...]` note, never a `tool_use` the client cannot run. **Edit's `stream_content` is a
+   snippet, not the file**: Cursor's server sends `exec_server_message.read_args` (field 7), applies the snippet to the
+   text the client returns, and sends `write_args` (field 3) with the whole new file. `run_agent` answers that read
+   from the latest whole-file Read in the history (`request::known_files`); with none it stops and the edit becomes a
+   Read, so the next turn can answer it. The write becomes one `Edit` (changed lines plus enough context to be unique),
+   or a `Write` for a new file. A request that does not advertise Read (Cursor injects the account's user rules, which
+   tell the model to read `~/.claude/CLAUDE.md`) gets every native read answered `file_not_found` in the stream: the
+   proxy host is not the caller's machine, and an unanswered read stalls the turn.
 17. **Cursor never sends an END frame, and kv frames are not a reply.** Every reply ends on silence, so `run_agent`
    ends a turn 5 s after model output stops. Cursor first sends `kv_server_message.set_blob_args` (field 4) storing
    the prompt, then thinks: on a 517 KB prompt for more than 5 s (answered in 18 s; a 1,085 KB request body in 19 s, measured
