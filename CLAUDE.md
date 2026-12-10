@@ -269,7 +269,7 @@ any of the three.
    | 1 | shell | 1 command | Bash |
    | 3 | delete | 1 path | Bash `rm -- '<path>'` |
    | 4 | glob | 1 target_directory, 2 glob_pattern | Glob (or advertised Bash `rg --files`), `**/` prefixed |
-   | 5 | grep | 1 pattern, 2 path, 3 glob, 4 output_mode, 5-7 before/after/context, 8 case_insensitive, 9 type, 10 head_limit, 11 multiline, 16 offset | Grep |
+   | 5 | grep | 1 pattern, 2 path, 3 glob, 4 output_mode, 5-7 before/after/context, 8 case_insensitive, 9 type, 10 head_limit, 11 multiline, 16 offset | Grep (or advertised Bash `rg`, with quoted arguments) |
    | 8 | read | 1 path, 2 offset, 3 limit | answered in the stream from the history, else a whole-file Read |
    | 12 | edit | 1 path, 6 stream_content | Read, then Edit (below) |
    | 13 | ls | 1 path, 2 ignore | Bash `ls -la -- '<path>'` (descriptor only; never called live) |
@@ -278,7 +278,7 @@ any of the three.
    becomes a visible `[cursor: ...]` note, never a `tool_use` the client cannot run. **A turn is a fresh Cursor run, so
    the model re-reads files every turn**: handing each re-read to Claude Code looped forever (59 Reads, no edit). So
    `run_agent` answers a native read in the stream (`read_result`, the range sliced) from the latest whole-file Read in
-   the history (`request::known_files`, which forgets a path after an Edit or Write of it). A read it cannot answer
+   the history (`request::known_files`; a newer failed Read of a path forgets it, and any tool but Read, Grep and Glob forgets every file, since a Bash command may have changed any of them). A read it cannot answer
    becomes a whole-file Read, since a ranged one never makes the file known. **Edit's `stream_content` is a snippet,
    not the file**: Cursor's server sends `exec_server_message.read_args` (field 7), applies the snippet to the text the
    client returns, and sends `write_args` (field 3) with the whole new file. `run_agent` answers that read the same

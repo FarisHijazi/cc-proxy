@@ -458,6 +458,54 @@ fn put(
     }
 }
 
+fn grep_command(input: &serde_json::Value) -> String {
+    let mode = input["output_mode"]
+        .as_str()
+        .unwrap_or("files_with_matches");
+    let mut command = format!(
+        "rg --hidden {}",
+        match mode {
+            "content" => "-n",
+            "count" => "-c",
+            _ => "-l",
+        }
+    );
+    for (key, flag) in [("-i", "-i"), ("multiline", "-U")] {
+        if input[key].as_bool() == Some(true) {
+            command.push_str(&format!(" {flag}"));
+        }
+    }
+    for (key, flag) in [("glob", "-g"), ("type", "--type")] {
+        if let Some(value) = input[key].as_str() {
+            command.push_str(&format!(" {flag} {}", shell_quote(value)));
+        }
+    }
+    for key in ["-A", "-B", "-C"] {
+        if let Some(value) = input[key].as_u64() {
+            command.push_str(&format!(" {key} {value}"));
+        }
+    }
+    command.push_str(&format!(
+        " -- {} {}",
+        shell_quote(input["pattern"].as_str().unwrap_or_default()),
+        shell_quote(input["path"].as_str().unwrap_or("."))
+    ));
+    let offset = input["offset"].as_u64().unwrap_or(0);
+    let limit = input["head_limit"].as_u64().unwrap_or(0);
+    if offset > 0 || limit > 0 {
+        let end = if limit == 0 {
+            "$".to_string()
+        } else {
+            offset.saturating_add(limit).to_string()
+        };
+        command = format!(
+            "set -o pipefail; {command} | sed -n '{},{end}p'",
+            offset.saturating_add(1)
+        );
+    }
+    command
+}
+
 fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
@@ -640,6 +688,10 @@ impl RequestTools {
                         "command": format!("rg --files --hidden -g {} -- {}", shell_quote(pattern), shell_quote(path))
                     })))
                 }
+                CursorStreamEvent::ToolUse { ref name, ref input, .. }
+                    if name == "Grep" && !self.can(name) && self.can("Bash") => {
+                    Some(tool_use("Bash", serde_json::json!({"command": grep_command(input)})))
+                }
                 CursorStreamEvent::ToolUse { ref name, .. } if !self.can(name) => Some(text_note(
                     format!("its {name} call has no tool in this request"),
                 )),
@@ -675,6 +727,12 @@ impl RequestTools {
     }
 }
 
+fn occurrences(text: &str, needle: &str) -> usize {
+    (0..=text.len().saturating_sub(needle.len()))
+        .filter(|&at| text.is_char_boundary(at) && text[at..].starts_with(needle))
+        .count()
+}
+
 /// The changed lines with as much surrounding context as makes `old_string` unique.
 fn edit_input(path: &str, old: &str, new: &str) -> Option<serde_json::Value> {
     let old_lines: Vec<&str> = old.lines().collect();
@@ -699,7 +757,12 @@ fn edit_input(path: &str, old: &str, new: &str) -> Option<serde_json::Value> {
         (prefix, old_lines.len() - suffix, new_lines.len() - suffix);
     loop {
         let old_string = old_lines[start..old_end].join("\n");
-        if !old_string.is_empty() && old.matches(&old_string).count() == 1 {
+        let whole = start == 0 && old_end == old_lines.len();
+        // Both sides need a line: replacing a deleted line with "" would leave its newline behind.
+        if !old_string.is_empty()
+            && (new_end > start || whole)
+            && occurrences(old, &old_string) == 1
+        {
             return Some(serde_json::json!({
                 "file_path": path,
                 "old_string": old_string,
@@ -1088,6 +1151,29 @@ mod tests {
         );
     }
 
+    fn apply(old: &str, input: &serde_json::Value) -> String {
+        old.replacen(
+            input["old_string"].as_str().unwrap(),
+            input["new_string"].as_str().unwrap(),
+            1,
+        )
+    }
+
+    #[test]
+    fn edit_deleting_a_line_removes_its_newline_too() {
+        for (old, new) in [
+            ("a\nb\nc\n", "a\nc\n"),
+            ("a\nb\nc\n", "b\nc\n"),
+            ("a\nb\nc\n", "a\nb\n"),
+            ("a\nb\nc", "a\nc"),
+            ("x\nx\nx\n", "x\nx\n"),
+            ("x\ny\nx\ny\n", "x\ny\nx\n"),
+        ] {
+            let input = edit_input("/f", old, new).unwrap();
+            assert_eq!(apply(old, &input), new, "{old:?} -> {new:?}: {input}");
+        }
+    }
+
     #[test]
     fn edit_old_string_grows_until_unique() {
         let old = "x = 1\ny = 0\nx = 1\nz = 0";
@@ -1151,6 +1237,30 @@ mod tests {
         body.extend(test_frames::read_exec_frame(3, "r1", "/w/a.py"));
         body.extend(test_frames::exec_frame(4, 14, b""));
         assert_eq!(exec_ids(&body), vec![3, 4]);
+    }
+
+    #[test]
+    fn grep_falls_back_only_to_advertised_bash_with_quoted_arguments() {
+        let input = serde_json::json!({"pattern":"a'b", "path":"/w;exit", "output_mode":"content", "-C":3, "-i":true});
+        let events = vec![tool_use("Grep", input.clone())];
+        assert_eq!(
+            tool_uses(&tools(&["Bash"], &[]).resolve(events.clone()))[0].0,
+            "Bash"
+        );
+        assert!(tool_uses(&RequestTools::default().resolve(events)).is_empty());
+        assert_eq!(
+            grep_command(&input),
+            "rg --hidden -n -i -C 3 -- 'a'\\''b' '/w;exit'"
+        );
+    }
+
+    #[test]
+    fn grep_fallback_preserves_filters_context_and_pagination() {
+        let input = serde_json::json!({"pattern":"-pattern", "path":"-path", "glob":"*.rs", "type":"rust", "output_mode":"count", "multiline":true, "-A":2, "-B":1, "offset":4, "head_limit":8});
+        assert_eq!(
+            grep_command(&input),
+            "set -o pipefail; rg --hidden -c -U -g '*.rs' --type 'rust' -A 2 -B 1 -- '-pattern' '-path' | sed -n '5,12p'"
+        );
     }
 
     #[test]

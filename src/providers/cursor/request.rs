@@ -277,7 +277,8 @@ pub enum KnownFile {
 }
 
 /// The latest whole-file Claude Code `Read` result for each path, its line numbers
-/// stripped. A later Edit or Write of the path forgets it, since the text is stale.
+/// stripped. A later failed Read of the path forgets it, and any tool that may write
+/// (everything but Read, Grep and Glob) forgets every file.
 pub fn known_files(req: &MessagesRequest) -> HashMap<String, KnownFile> {
     let mut reads: HashMap<String, String> = HashMap::new();
     let mut files = HashMap::new();
@@ -286,20 +287,20 @@ pub fn known_files(req: &MessagesRequest) -> HashMap<String, KnownFile> {
             match block.get("type").and_then(|t| t.as_str()) {
                 Some("tool_use") => {
                     let input = &block["input"];
-                    let Some(path) = input["file_path"].as_str() else {
-                        continue;
-                    };
-                    match block["name"].as_str() {
-                        Some("Read")
+                    match (block["name"].as_str(), input["file_path"].as_str()) {
+                        (Some("Read"), Some(path))
                             if input.get("offset").is_none() && input.get("limit").is_none() =>
                         {
                             let id = block["id"].as_str().unwrap_or_default();
                             reads.insert(id.to_string(), path.to_string());
                         }
-                        Some("Edit" | "Write") => {
-                            files.remove(path);
+                        (Some("Read" | "Grep" | "Glob"), _) => {}
+                        // Bash, Edit, Write or any other tool may change any file: forget them all,
+                        // including Reads whose results may land after it.
+                        _ => {
+                            files.clear();
+                            reads.clear();
                         }
-                        _ => {}
                     }
                 }
                 Some("tool_result") => {
@@ -312,6 +313,7 @@ pub fn known_files(req: &MessagesRequest) -> HashMap<String, KnownFile> {
                     let text = render_tool_result_content(&block);
                     let known = if block["is_error"].as_bool().unwrap_or(false) {
                         if !text.contains("does not exist") {
+                            files.remove(&path);
                             continue;
                         }
                         KnownFile::Missing
@@ -564,7 +566,7 @@ mod tests {
     }
 
     #[test]
-    fn known_files_keep_the_latest_whole_read_until_an_edit() {
+    fn known_files_keep_each_whole_read() {
         let req: MessagesRequest = serde_json::from_value(serde_json::json!({
             "model": "cursor:x",
             "messages": [
@@ -581,9 +583,6 @@ mod tests {
                     {"type": "tool_result", "tool_use_id": "r3", "content": "File does not exist.", "is_error": true},
                     {"type": "tool_result", "tool_use_id": "r4", "content": "1\tx"},
                     {"type": "tool_result", "tool_use_id": "r5", "content": [{"type": "text", "text": "no numbers here"}]}
-                ]},
-                {"role": "assistant", "content": [
-                    {"type": "tool_use", "id": "w1", "name": "Edit", "input": {"file_path": "/d", "old_string": "x", "new_string": "y"}}
                 ]}
             ]
         }))
@@ -595,6 +594,51 @@ mod tests {
         );
         assert_eq!(files["/c"], KnownFile::Missing);
         assert_eq!(files["/e"], KnownFile::Unreadable);
-        assert!(!files.contains_key("/b") && !files.contains_key("/d"));
+        assert_eq!(files["/d"], KnownFile::Content("x".into()));
+        assert!(!files.contains_key("/b"));
+    }
+
+    fn files_after(blocks: serde_json::Value) -> HashMap<String, KnownFile> {
+        let req: MessagesRequest =
+            serde_json::from_value(serde_json::json!({"model": "cursor:x", "messages": blocks}))
+                .unwrap();
+        known_files(&req)
+    }
+
+    #[test]
+    fn a_tool_that_may_write_forgets_every_file_and_reads_in_flight() {
+        for (name, input) in [
+            ("Bash", serde_json::json!({"command": "sed -i s/x/y/ /a"})),
+            ("Bash", serde_json::json!({"command": "rm /a"})),
+            (
+                "Edit",
+                serde_json::json!({"file_path": "/c", "old_string": "x", "new_string": "y"}),
+            ),
+        ] {
+            let files = files_after(serde_json::json!([
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "r1", "name": "Read", "input": {"file_path": "/a"}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "r1", "content": "1\tx"}]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "r2", "name": "Read", "input": {"file_path": "/b"}},
+                    {"type": "tool_use", "id": "b1", "name": name, "input": input}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "r2", "content": "1\ty"},
+                    {"type": "tool_result", "tool_use_id": "b1", "content": ""}
+                ]}
+            ]));
+            assert!(files.is_empty(), "{name}: {files:?}");
+        }
+    }
+
+    #[test]
+    fn a_newer_failed_read_forgets_the_older_text() {
+        let files = files_after(serde_json::json!([
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "r1", "name": "Read", "input": {"file_path": "/a"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "r1", "content": "1\tx"}]},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "r2", "name": "Read", "input": {"file_path": "/a"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "r2", "content": "EACCES: permission denied", "is_error": true}]}
+        ]));
+        assert!(files.is_empty(), "{files:?}");
     }
 }

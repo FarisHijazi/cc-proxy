@@ -167,7 +167,7 @@ impl CursorHttpClient {
                     };
                     // A closed request side is Cursor's choice; the response stream still decides the turn.
                     for frame in kv_replies {
-                        let _ = replies.send(Ok(frame)).await;
+                        send_within(&replies, frame, REPLY_SEND_TIMEOUT).await;
                     }
                     body_bytes.extend_from_slice(&chunk);
                     if contains_end_frame(&body_bytes) {
@@ -206,7 +206,7 @@ impl CursorHttpClient {
                                     stop = true;
                                     continue;
                                 };
-                                if replies.send(Ok(frame)).await.is_err() {
+                                if !send_within(&replies, frame, REPLY_SEND_TIMEOUT).await {
                                     stop = true;
                                 }
                                 answered.insert(exec_id);
@@ -436,6 +436,21 @@ impl KvReplies {
 }
 
 const FIRST_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a reply may wait for room on the request stream before the turn gives up on it.
+const REPLY_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Sends `frame` unless the request stream is closed or stays full past `limit`.
+async fn send_within(
+    replies: &mpsc::Sender<Result<Bytes, std::io::Error>>,
+    frame: Bytes,
+    limit: std::time::Duration,
+) -> bool {
+    matches!(
+        tokio::time::timeout(limit, replies.send(Ok(frame))).await,
+        Ok(Ok(()))
+    )
+}
+
 /// After an exec the caller must run, how long to keep collecting parallel tool calls.
 const CALLER_EXEC_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -632,6 +647,38 @@ mod tests {
     use super::*;
     use crate::providers::cursor::request::{cursor_selected_images, render_cursor_prompt};
     use serde_json::json;
+
+    #[tokio::test]
+    async fn a_reply_to_a_blocked_request_stream_gives_up_at_its_deadline() {
+        let (tx, mut rx) = mpsc::channel(1);
+        assert!(
+            send_within(
+                &tx,
+                Bytes::from_static(b"a"),
+                std::time::Duration::from_millis(50)
+            )
+            .await
+        );
+        let started = std::time::Instant::now();
+        assert!(
+            !send_within(
+                &tx,
+                Bytes::from_static(b"b"),
+                std::time::Duration::from_millis(50)
+            )
+            .await
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        rx.close();
+        assert!(
+            !send_within(
+                &tx,
+                Bytes::from_static(b"c"),
+                std::time::Duration::from_millis(50)
+            )
+            .await
+        );
+    }
 
     #[test]
     fn line_range_is_one_based_and_zero_means_unbounded() {
