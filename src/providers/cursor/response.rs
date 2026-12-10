@@ -669,7 +669,7 @@ impl RequestTools {
     pub fn resolve(&self, events: Vec<CursorStreamEvent>) -> Vec<CursorStreamEvent> {
         events
             .into_iter()
-            .filter_map(|event| match event {
+            .flat_map(|event| match event {
                 // `run_agent` answered it in the stream, as the real client would.
                 CursorStreamEvent::ToolUse {
                     ref name,
@@ -678,51 +678,58 @@ impl RequestTools {
                 } if name == "Read"
                     && self.answers_read(input["file_path"].as_str().unwrap_or_default()) =>
                 {
-                    None
+                    vec![]
                 }
                 CursorStreamEvent::ToolUse { ref name, ref input, .. }
                     if name == "Glob" && !self.can(name) && self.can("Bash") => {
                     let pattern = input["pattern"].as_str().unwrap_or("**/*");
                     let path = input["path"].as_str().unwrap_or(".");
-                    Some(tool_use("Bash", serde_json::json!({
+                    vec![tool_use("Bash", serde_json::json!({
                         "command": format!("rg --files --hidden -g {} -- {}", shell_quote(pattern), shell_quote(path))
-                    })))
+                    }))]
                 }
                 CursorStreamEvent::ToolUse { ref name, ref input, .. }
                     if name == "Grep" && !self.can(name) && self.can("Bash") => {
-                    Some(tool_use("Bash", serde_json::json!({"command": grep_command(input)})))
+                    vec![tool_use("Bash", serde_json::json!({"command": grep_command(input)}))]
                 }
-                CursorStreamEvent::ToolUse { ref name, .. } if !self.can(name) => Some(text_note(
+                CursorStreamEvent::ToolUse { ref name, .. } if !self.can(name) => vec![text_note(
                     format!("its {name} call has no tool in this request"),
-                )),
+                )],
                 CursorStreamEvent::NativeEdit { path, new_text, .. } => {
-                    Some(self.edit(path, new_text))
+                    self.edit(path, new_text)
                 }
-                other => Some(other),
+                other => vec![other],
             })
             .collect()
     }
 
     /// No file text yet: Read it, so the next turn can answer Cursor's read. With
     /// the text: the change Cursor's server made, as one Edit (or a Write for a new file).
-    fn edit(&self, path: String, new_text: Option<String>) -> CursorStreamEvent {
+    fn edit(&self, path: String, new_text: Option<String>) -> Vec<CursorStreamEvent> {
         match (self.files.get(&path), new_text) {
-            (None, None) if self.can("Read") => {
-                tool_use("Read", serde_json::json!({ "file_path": path }))
-            }
+            // Without the note the model sees its edit answered by a plain Read and decides it
+            // did not save (composer-2.5 then gave up, 2026-12-10).
+            (None, None) if self.can("Read") => vec![
+                text_note(format!(
+                    "reading {path} so its edit can be applied; the edit was not applied yet, send it again"
+                )),
+                tool_use("Read", serde_json::json!({ "file_path": path })),
+            ],
             (Some(KnownFile::Content(old)), Some(new)) if self.can("Edit") && !old.is_empty() => {
-                match edit_input(&path, old, &new) {
+                vec![match edit_input(&path, old, &new) {
                     Some(input) => tool_use("Edit", input),
                     None => text_note(format!("its edit left {path} unchanged")),
-                }
+                }]
             }
             (Some(KnownFile::Missing | KnownFile::Content(_)), Some(new)) if self.can("Write") => {
-                tool_use(
+                vec![tool_use(
                     "Write",
                     serde_json::json!({ "file_path": path, "content": new }),
-                )
+                )]
             }
-            _ => text_note(format!("its edit of {path} could not be applied here")),
+            _ => vec![text_note(format!(
+                "its edit of {path} could not be applied here"
+            ))],
         }
     }
 }

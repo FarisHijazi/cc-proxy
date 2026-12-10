@@ -487,6 +487,31 @@ mod tests {
     }
 
     #[test]
+    fn free_form_tool_xml_stays_text_even_when_edit_is_advertised() {
+        let xml = r#"<tool_use name="Edit">{"file_path":"/a","old_string":"x","new_string":"y"}</tool_use>"#;
+        let upstream = CursorUpstreamResponse {
+            status: 200,
+            body: test_frames::text_frame(xml),
+            error_detail: None,
+        };
+        let tools = RequestTools {
+            allowed: Some(["Edit".to_string()].into()),
+            ..Default::default()
+        };
+        let sse = frame_cursor_stream(&upstream, "m", "cursor-test", &tools);
+        let events = parse_sse_events(&String::from_utf8_lossy(&sse));
+        assert!(!events.iter().any(|(_, data)| {
+            data.pointer("/content_block/type")
+                .is_some_and(|v| v == "tool_use")
+        }));
+        assert!(
+            events
+                .iter()
+                .any(|(_, data)| data.pointer("/delta/text").is_some_and(|v| v == xml))
+        );
+    }
+
+    #[test]
     fn sse_native_tool_call_stops_with_tool_use() {
         let mut body = test_frames::shell_tool_call_started_frame("call-a", "echo ok");
         body.extend_from_slice(&test_frames::usage_frame(10, 5));

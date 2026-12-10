@@ -257,8 +257,9 @@ any of the three.
    `error.code`; the key, balance, plan-window and plan-model codes listed in `MINIMAX.unusable_codes` and any 401-403 become the same generic 429, chain `minimax, accounts, codex`
    in the sonnet-luna tier. A new keyed vendor is one more `Vendor` static plus its `ProxyReasoning` variant.
 
-16. **The legacy `cursor` backend's tools are Cursor's own.** Composer calls them, never the `<tool_use>` XML the bridge
-   recovers. `response.rs` maps each `interaction_update.tool_call_started` (field 2) to a Claude Code tool and stores
+16. **The `cursor` backend maps only structured native tool calls.** Free-form assistant XML remains text, never execution.
+   History uses plain previous-call/result records rather than XML call syntax. `response.rs` maps each
+   `interaction_update.tool_call_started` (field 2) to a Claude Code tool and stores
    no bridge state, so the turn with the result is a fresh Cursor run. Claude Code's tool schemas stay out of the
    prompt: with them in view composer sends `file_path` to Cursor's tools, which reject the call before the proxy sees
    it. `agent.v1.ToolCall` variants (numbers from the cursor-agent bundle's descriptors, args captured through mitmdump

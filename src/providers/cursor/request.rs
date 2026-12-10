@@ -152,7 +152,7 @@ fn render_block(block: &serde_json::Value) -> Option<String> {
                 .and_then(|i| serde_json::to_string(i).ok())
                 .unwrap_or_else(|| "{}".to_string());
             Some(format!(
-                "<tool_use id=\"{id}\" name=\"{name}\">\n{input}\n</tool_use>"
+                "Previously requested tool {name} (id {id}):\n{input}"
             ))
         }
         "tool_result" => {
@@ -164,10 +164,10 @@ fn render_block(block: &serde_json::Value) -> Option<String> {
                 .get("is_error")
                 .and_then(|e| e.as_bool())
                 .unwrap_or(false);
-            let error_attr = if is_error { " is_error=\"true\"" } else { "" };
+            let error_attr = if is_error { " (failed)" } else { "" };
             let content = render_tool_result_content(block);
             Some(format!(
-                "<tool_result tool_use_id=\"{tool_use_id}\"{error_attr}>\n{content}\n</tool_result>"
+                "Caller result for {tool_use_id}{error_attr}:\n{content}"
             ))
         }
         _ => None,
@@ -474,7 +474,7 @@ mod tests {
         }))
         .unwrap();
         let rendered = render_cursor_prompt(&req).unwrap();
-        assert!(rendered.contains("<tool_use id=\"tu1\" name=\"Read\">"));
+        assert!(rendered.contains("Previously requested tool Read (id tu1):"));
     }
 
     #[test]
@@ -489,7 +489,7 @@ mod tests {
         }))
         .unwrap();
         let rendered = render_cursor_prompt(&req).unwrap();
-        assert!(rendered.contains("<tool_result tool_use_id=\"tu1\">"));
+        assert!(rendered.contains("Caller result for tu1:"));
         assert!(rendered.contains("file contents"));
     }
 
