@@ -144,20 +144,31 @@ impl CursorHttpClient {
             .map(str::to_string);
         let mut stream = response.bytes_stream();
         let mut body_bytes = Vec::new();
-        let mut replied = false;
         let mut answered = std::collections::HashSet::new();
-        // Model output seen when the proxy last answered an exec: the turn goes on after it.
-        let mut output_mark = 0;
+        let mut kv = KvReplies::default();
+        // An exec left for Claude Code to run: Cursor waits on it and never ends the turn.
+        let mut waiting_on_caller = false;
 
         loop {
-            // Cursor stores the prompt in kv frames, then thinks for seconds on a large one; only model output opens the 5 s end-of-turn window.
-            let timeout = if replied {
-                std::time::Duration::from_secs(5)
+            // With every RPC answered Cursor ends the turn itself (turn_ended, END), however long it thinks.
+            let timeout = if waiting_on_caller {
+                CALLER_EXEC_GRACE
             } else {
                 FIRST_REPLY_TIMEOUT
             };
             match tokio::time::timeout(timeout, stream.next()).await {
                 Ok(Some(Ok(chunk))) => {
+                    let kv_replies = match kv.push(&chunk) {
+                        Ok(frames) => frames,
+                        Err(error) => {
+                            sender.abort();
+                            return Err(error);
+                        }
+                    };
+                    // A closed request side is Cursor's choice; the response stream still decides the turn.
+                    for frame in kv_replies {
+                        let _ = replies.send(Ok(frame)).await;
+                    }
                     body_bytes.extend_from_slice(&chunk);
                     if contains_end_frame(&body_bytes) {
                         break;
@@ -169,19 +180,29 @@ impl CursorHttpClient {
                                 exec_id,
                                 path,
                                 for_edit,
+                                offset,
+                                limit,
                             } if !answered.contains(&exec_id) => {
-                                // The model's own read goes to Claude Code's Read when advertised.
-                                if !for_edit && tools.can("Read") {
-                                    continue;
-                                }
-                                let known = if for_edit {
+                                let frame = if for_edit {
+                                    tools
+                                        .files
+                                        .get(&path)
+                                        .and_then(|known| read_reply(exec_id, &path, known))
+                                } else if !tools.can("Read") {
+                                    Some(unavailable_read_reply(exec_id, &path))
+                                } else if let Some(KnownFile::Content(text)) =
                                     tools.files.get(&path)
+                                {
+                                    read_reply(
+                                        exec_id,
+                                        &path,
+                                        &KnownFile::Content(line_range(text, offset, limit)),
+                                    )
                                 } else {
-                                    Some(&KnownFile::Missing)
+                                    // Claude Code's Read runs it; the next turn answers it from the history.
+                                    continue;
                                 };
-                                let Some(frame) =
-                                    known.and_then(|known| read_reply(exec_id, &path, known))
-                                else {
+                                let Some(frame) = frame else {
                                     stop = true;
                                     continue;
                                 };
@@ -189,7 +210,6 @@ impl CursorHttpClient {
                                     stop = true;
                                 }
                                 answered.insert(exec_id);
-                                output_mark = model_output_count(&body_bytes);
                             }
                             NativeExec::Write { .. } => stop = true,
                             NativeExec::Read { .. } => {}
@@ -198,7 +218,9 @@ impl CursorHttpClient {
                     if stop {
                         break;
                     }
-                    replied = model_output_count(&body_bytes) > output_mark;
+                    waiting_on_caller = super::response::exec_ids(&body_bytes)
+                        .iter()
+                        .any(|id| !answered.contains(id));
                 }
                 Ok(Some(Err(error))) => {
                     sender.abort();
@@ -352,19 +374,70 @@ fn build_run_frames(
         field_bytes(5, &field_string(1, "")),
         0,
     ));
-    frames.push(encode_connect_frame(
-        field_bytes(3, &field_string(3, "")),
-        0,
-    ));
-    for sequence in 1..=8 {
-        let mut marker = field_varint(1, sequence);
-        marker.extend(field_string(3, ""));
-        frames.push(encode_connect_frame(field_bytes(3, &marker), 0));
-    }
     frames
 }
 
+// Cursor's per-stream blob protocol, not filesystem access. Field numbers come from
+// cursor-agent's KvServerMessage/KvClientMessage descriptors.
+#[derive(Default)]
+struct KvReplies {
+    decoder: ConnectFrameDecoder,
+    blobs: std::collections::HashMap<Vec<u8>, Vec<u8>>,
+    bytes: usize,
+}
+
+impl KvReplies {
+    fn push(&mut self, chunk: &[u8]) -> Result<Vec<Bytes>, CursorError> {
+        use super::response::{message_field, varint_field};
+        let frames = self
+            .decoder
+            .push(chunk)
+            .map_err(|e| CursorError::internal(e.to_string()))?;
+        let mut replies = Vec::new();
+        for frame in frames {
+            if frame.flags & FLAG_END != 0 {
+                continue;
+            }
+            let payload = if frame.flags & FLAG_GZIP != 0 {
+                super::connect::decode_gzip_frame(&frame.payload)
+                    .map_err(|e| CursorError::internal(e.to_string()))?
+            } else {
+                frame.payload.to_vec()
+            };
+            let Some(kv) = message_field(&payload, 4) else {
+                continue;
+            };
+            let mut result = field_varint(1, varint_field(kv, 1).unwrap_or(0));
+            if let Some(set) = message_field(kv, 3) {
+                let key = message_field(set, 1).unwrap_or_default();
+                let data = message_field(set, 2).unwrap_or_default();
+                let old_len = self.blobs.get(key).map_or(0, Vec::len);
+                self.bytes = self.bytes - old_len + data.len();
+                if self.bytes > 64 * 1024 * 1024 {
+                    return Err(CursorError::internal(
+                        "Cursor stream blob storage exceeded 64 MiB",
+                    ));
+                }
+                self.blobs.insert(key.to_vec(), data.to_vec());
+                result.extend(field_bytes(3, &[]));
+            } else if let Some(get) = message_field(kv, 2) {
+                let key = message_field(get, 1).unwrap_or_default();
+                let data = self.blobs.get(key).ok_or_else(|| {
+                    CursorError::internal("Cursor requested an unknown stream blob")
+                })?;
+                result.extend(field_bytes(2, &field_bytes(1, data)));
+            } else {
+                continue;
+            }
+            replies.push(encode_connect_frame(field_bytes(3, &result), 0));
+        }
+        Ok(replies)
+    }
+}
+
 const FIRST_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// After an exec the caller must run, how long to keep collecting parallel tool calls.
+const CALLER_EXEC_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn model_output_count(body: &[u8]) -> usize {
     super::response::decode_upstream_response(body).map_or(0, |events| {
@@ -379,6 +452,21 @@ fn model_output_count(body: &[u8]) -> usize {
             })
             .count()
     })
+}
+
+/// Lines `offset..offset + limit` (1-based; 0 means from the start / to the end).
+fn line_range(text: &str, offset: u64, limit: u64) -> String {
+    let skip = offset.saturating_sub(1) as usize;
+    let take = if limit == 0 {
+        usize::MAX
+    } else {
+        limit as usize
+    };
+    text.lines()
+        .skip(skip)
+        .take(take)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The `exec_client_message` (field 2) the real client sends for a read: `read_result`
@@ -398,6 +486,18 @@ fn read_reply(exec_id: u64, path: &str, known: &KnownFile) -> Option<Bytes> {
     let mut exec = field_varint(1, exec_id);
     exec.extend(field_bytes(7, &result));
     Some(encode_connect_frame(field_bytes(2, &exec), 0))
+}
+
+// No host filesystem access: an unadvertised Read is a protocol error, not a missing file.
+fn unavailable_read_reply(exec_id: u64, path: &str) -> Bytes {
+    let mut error = field_string(1, path);
+    error.extend(field_string(
+        2,
+        "Read unavailable: the caller did not advertise Read. Answer without reading files.",
+    ));
+    let mut exec = field_varint(1, exec_id);
+    exec.extend(field_bytes(7, &field_bytes(2, &error)));
+    encode_connect_frame(field_bytes(2, &exec), 0)
 }
 
 fn heartbeat_frame() -> Bytes {
@@ -532,6 +632,57 @@ mod tests {
     use super::*;
     use crate::providers::cursor::request::{cursor_selected_images, render_cursor_prompt};
     use serde_json::json;
+
+    #[test]
+    fn line_range_is_one_based_and_zero_means_unbounded() {
+        let text = "a\nb\nc\nd";
+        assert_eq!(line_range(text, 0, 0), text);
+        assert_eq!(line_range(text, 2, 2), "b\nc");
+        assert_eq!(line_range(text, 3, 0), "c\nd");
+    }
+
+    #[test]
+    fn stream_blobs_are_acknowledged_and_replayed_without_disk_access() {
+        let mut state = KvReplies::default();
+        let mut set = field_bytes(1, b"id");
+        set.extend(field_bytes(2, b"opaque file text"));
+        let mut kv = field_varint(1, 19);
+        kv.extend(field_bytes(3, &set));
+        let frame = encode_connect_frame(field_bytes(4, &kv), 0);
+        assert!(state.push(&frame[..3]).unwrap().is_empty());
+        let mut ack = field_varint(1, 19);
+        ack.extend(field_bytes(3, &[]));
+        assert_eq!(
+            state.push(&frame[3..]).unwrap(),
+            vec![encode_connect_frame(field_bytes(3, &ack), 0)]
+        );
+        let mut get = field_varint(1, 20);
+        get.extend(field_bytes(2, &field_bytes(1, b"id")));
+        let mut result = field_varint(1, 20);
+        result.extend(field_bytes(2, &field_bytes(1, b"opaque file text")));
+        assert_eq!(
+            state
+                .push(&encode_connect_frame(field_bytes(4, &get), 0))
+                .unwrap(),
+            vec![encode_connect_frame(field_bytes(3, &result), 0)]
+        );
+    }
+
+    #[test]
+    fn unadvertised_read_returns_error_even_for_an_existing_host_file() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        let frame = unavailable_read_reply(7, path);
+        let frames = decode_upstream_frames(&frame).unwrap();
+        let mut error = field_string(1, path);
+        error.extend(field_string(
+            2,
+            "Read unavailable: the caller did not advertise Read. Answer without reading files.",
+        ));
+        let mut exec = field_varint(1, 7);
+        exec.extend(field_bytes(7, &field_bytes(2, &error)));
+        assert_eq!(frames[0].payload.as_ref(), field_bytes(2, &exec));
+        assert!(!String::from_utf8_lossy(&frame).contains("[package]"));
+    }
 
     #[test]
     fn read_reply_has_the_captured_client_shape() {

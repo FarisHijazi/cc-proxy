@@ -331,7 +331,7 @@ fn current_usage(payload: &[u8]) -> Option<(u64, u64, u64, u64)> {
     Some((usage[0], usage[1], usage[2], usage[3]))
 }
 
-fn message_field(bytes: &[u8], number: u64) -> Option<&[u8]> {
+pub(crate) fn message_field(bytes: &[u8], number: u64) -> Option<&[u8]> {
     proto_fields(bytes)
         .find(|field| field.number == number && field.wire_type == 2)
         .map(|field| field.data)
@@ -341,7 +341,7 @@ fn string_field(bytes: &[u8], number: u64) -> Option<&str> {
     std::str::from_utf8(message_field(bytes, number)?).ok()
 }
 
-fn varint_field(bytes: &[u8], number: u64) -> Option<u64> {
+pub(crate) fn varint_field(bytes: &[u8], number: u64) -> Option<u64> {
     proto_fields(bytes)
         .find(|field| field.number == number && field.wire_type == 0)
         .map(|field| field.value)
@@ -430,10 +430,10 @@ fn native_tool_input(variant: u64, args: &[u8]) -> Option<(&'static str, serde_j
             put(&mut input, "offset", count(16));
             "Grep"
         }
+        // Always the whole file: once its text is in the history, `run_agent` answers
+        // the next native read of it in the stream (any range), which ends the re-read loop.
         8 => {
             input.insert("file_path".into(), text(1)?.into());
-            put(&mut input, "offset", count(2));
-            put(&mut input, "limit", count(3));
             "Read"
         }
         13 => {
@@ -488,6 +488,9 @@ pub enum NativeExec {
         path: String,
         /// The read Cursor's server makes before applying an edit snippet.
         for_edit: bool,
+        /// `read_args` offset (4, 1-based line) and limit (5).
+        offset: u64,
+        limit: u64,
     },
     Write {
         call_id: String,
@@ -506,6 +509,8 @@ fn native_exec(payload: &[u8]) -> Option<(String, NativeExec)> {
                 exec_id: varint_field(exec, 1)?,
                 path: string_field(read, 1)?.to_string(),
                 for_edit: false,
+                offset: varint_field(read, 4).unwrap_or(0),
+                limit: varint_field(read, 5).unwrap_or(0),
             },
         ));
     }
@@ -513,6 +518,29 @@ fn native_exec(payload: &[u8]) -> Option<(String, NativeExec)> {
     let call_id = string_field(write, 3)?.to_string();
     let text = string_field(write, 2).unwrap_or_default().to_string();
     Some((call_id.clone(), NativeExec::Write { call_id, text }))
+}
+
+/// The ids of every `exec_server_message` in `body` except `request_context_args` (10),
+/// which `build_run_frames` answers up front.
+pub fn exec_ids(body: &[u8]) -> Vec<u64> {
+    let Ok(frames) = decode_upstream_frames(body) else {
+        return Vec::new();
+    };
+    frames
+        .iter()
+        .filter(|frame| frame.flags & FLAG_END == 0)
+        .filter_map(|frame| {
+            let payload = if frame.flags & crate::providers::cursor::connect::FLAG_GZIP != 0 {
+                crate::providers::cursor::connect::decode_gzip_frame(&frame.payload).ok()?
+            } else {
+                frame.payload.to_vec()
+            };
+            let exec = message_field(&payload, 2)?;
+            message_field(exec, 10)
+                .is_none()
+                .then(|| varint_field(exec, 1).unwrap_or(0))
+        })
+        .collect()
 }
 
 /// The native exec steps in `body`, in order. Only an edit call's write is kept:
@@ -537,13 +565,22 @@ pub fn native_execs(body: &[u8]) -> Vec<NativeExec> {
             continue;
         }
         match native_exec(&payload) {
-            Some((call_id, NativeExec::Read { exec_id, path, .. })) => {
-                execs.push(NativeExec::Read {
+            Some((
+                call_id,
+                NativeExec::Read {
                     exec_id,
                     path,
-                    for_edit: edits.contains(&call_id),
-                })
-            }
+                    offset,
+                    limit,
+                    ..
+                },
+            )) => execs.push(NativeExec::Read {
+                exec_id,
+                path,
+                for_edit: edits.contains(&call_id),
+                offset,
+                limit,
+            }),
             Some((call_id, write)) if edits.contains(&call_id) => execs.push(write),
             _ => {}
         }
@@ -567,6 +604,12 @@ impl RequestTools {
         }
     }
 
+    /// Whether `run_agent` answers a native read of `path` in the stream: from the
+    /// caller's own earlier Read of it, or with an error when Read is not advertised.
+    pub fn answers_read(&self, path: &str) -> bool {
+        !self.can("Read") || matches!(self.files.get(path), Some(KnownFile::Content(_)))
+    }
+
     pub fn can(&self, name: &str) -> bool {
         self.allowed
             .as_ref()
@@ -580,10 +623,22 @@ impl RequestTools {
             .into_iter()
             .filter_map(|event| match event {
                 // `run_agent` answered it in the stream, as the real client would.
-                CursorStreamEvent::ToolUse { ref name, .. }
-                    if name == "Read" && !self.can(name) =>
+                CursorStreamEvent::ToolUse {
+                    ref name,
+                    ref input,
+                    ..
+                } if name == "Read"
+                    && self.answers_read(input["file_path"].as_str().unwrap_or_default()) =>
                 {
                     None
+                }
+                CursorStreamEvent::ToolUse { ref name, ref input, .. }
+                    if name == "Glob" && !self.can(name) && self.can("Bash") => {
+                    let pattern = input["pattern"].as_str().unwrap_or("**/*");
+                    let path = input["path"].as_str().unwrap_or(".");
+                    Some(tool_use("Bash", serde_json::json!({
+                        "command": format!("rg --files --hidden -g {} -- {}", shell_quote(pattern), shell_quote(path))
+                    })))
                 }
                 CursorStreamEvent::ToolUse { ref name, .. } if !self.can(name) => Some(text_note(
                     format!("its {name} call has no tool in this request"),
@@ -954,10 +1009,7 @@ mod tests {
             tool_uses(&events),
             vec![
                 ("Bash".into(), serde_json::json!({"command": "echo ok"})),
-                (
-                    "Read".into(),
-                    serde_json::json!({"file_path": "/w/big.py", "offset": 18, "limit": 15})
-                ),
+                ("Read".into(), serde_json::json!({"file_path": "/w/big.py"})),
                 (
                     "Grep".into(),
                     serde_json::json!({"pattern": r"\bf7\b", "path": "/w/big.py", "output_mode": "content", "-C": 5})
@@ -1061,7 +1113,9 @@ mod tests {
                 NativeExec::Read {
                     exec_id: 3,
                     path: "/w/a.py".into(),
-                    for_edit: true
+                    for_edit: true,
+                    offset: 0,
+                    limit: 0
                 },
                 NativeExec::Write {
                     call_id: "e1".into(),
@@ -1070,10 +1124,50 @@ mod tests {
                 NativeExec::Read {
                     exec_id: 5,
                     path: "/w/CLAUDE.md".into(),
-                    for_edit: false
+                    for_edit: false,
+                    offset: 0,
+                    limit: 0
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_read_the_history_already_answers_is_not_sent_to_claude_code_again() {
+        let known = tools(&["Read"], &[("/w/a.py", KnownFile::Content("x".into()))]);
+        let events = vec![
+            tool_use("Read", serde_json::json!({"file_path": "/w/a.py"})),
+            tool_use("Read", serde_json::json!({"file_path": "/w/b.py"})),
+        ];
+        assert_eq!(
+            tool_uses(&known.resolve(events)),
+            vec![("Read".into(), serde_json::json!({"file_path": "/w/b.py"}))]
+        );
+    }
+
+    #[test]
+    fn exec_ids_skip_the_request_context_exec() {
+        let mut body = test_frames::exec_frame(0, 10, b"");
+        body.extend(test_frames::read_exec_frame(3, "r1", "/w/a.py"));
+        body.extend(test_frames::exec_frame(4, 14, b""));
+        assert_eq!(exec_ids(&body), vec![3, 4]);
+    }
+
+    #[test]
+    fn glob_uses_only_an_advertised_counterpart() {
+        let events = vec![tool_use(
+            "Glob",
+            serde_json::json!({"pattern":"**/*.py","path":"/w/a'b"}),
+        )];
+        let resolved = tools(&["Bash"], &[]).resolve(events.clone());
+        assert_eq!(
+            tool_uses(&resolved),
+            vec![(
+                "Bash".into(),
+                serde_json::json!({"command":r"rg --files --hidden -g '**/*.py' -- '/w/a'\''b'"})
+            )]
+        );
+        assert!(tool_uses(&RequestTools::default().resolve(events)).is_empty());
     }
 
     #[test]

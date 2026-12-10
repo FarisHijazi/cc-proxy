@@ -268,27 +268,35 @@ any of the three.
    |---|---|---|---|
    | 1 | shell | 1 command | Bash |
    | 3 | delete | 1 path | Bash `rm -- '<path>'` |
-   | 4 | glob | 1 target_directory, 2 glob_pattern | Glob, `**/` prefixed (Cursor's server runs `*.md` as `**/*.md`) |
+   | 4 | glob | 1 target_directory, 2 glob_pattern | Glob (or advertised Bash `rg --files`), `**/` prefixed |
    | 5 | grep | 1 pattern, 2 path, 3 glob, 4 output_mode, 5-7 before/after/context, 8 case_insensitive, 9 type, 10 head_limit, 11 multiline, 16 offset | Grep |
-   | 8 | read | 1 path, 2 offset, 3 limit | Read |
+   | 8 | read | 1 path, 2 offset, 3 limit | answered in the stream from the history, else a whole-file Read |
    | 12 | edit | 1 path, 6 stream_content | Read, then Edit (below) |
    | 13 | ls | 1 path, 2 ignore | Bash `ls -la -- '<path>'` (descriptor only; never called live) |
 
    Any other variant (44 get_mcp_tools, 15 mcp, 18 web_search, ...) and any tool the request does not advertise
-   becomes a visible `[cursor: ...]` note, never a `tool_use` the client cannot run. **Edit's `stream_content` is a
-   snippet, not the file**: Cursor's server sends `exec_server_message.read_args` (field 7), applies the snippet to the
-   text the client returns, and sends `write_args` (field 3) with the whole new file. `run_agent` answers that read
-   from the latest whole-file Read in the history (`request::known_files`); with none it stops and the edit becomes a
-   Read, so the next turn can answer it. The write becomes one `Edit` (changed lines plus enough context to be unique),
-   or a `Write` for a new file. A request that does not advertise Read (Cursor injects the account's user rules, which
-   tell the model to read `~/.claude/CLAUDE.md`) gets every native read answered `file_not_found` in the stream: the
-   proxy host is not the caller's machine, and an unanswered read stalls the turn.
-17. **Cursor never sends an END frame, and kv frames are not a reply.** Every reply ends on silence, so `run_agent`
-   ends a turn 5 s after model output stops. Cursor first sends `kv_server_message.set_blob_args` (field 4) storing
-   the prompt, then thinks: on a 517 KB prompt for more than 5 s (answered in 18 s; a 1,085 KB request body in 19 s, measured
-   2026-12-09). Letting kv frames open the 5 s window turned every large prompt into an empty `end_turn`. Before
-   model output the client waits up to 60 s; no output at all is a 502, never an empty turn. A long window after the
-   output only delays the turn, since no END ever comes. `docs/devlog/claude_20261209-cursor-large-prompts.md` (plain path).
+   becomes a visible `[cursor: ...]` note, never a `tool_use` the client cannot run. **A turn is a fresh Cursor run, so
+   the model re-reads files every turn**: handing each re-read to Claude Code looped forever (59 Reads, no edit). So
+   `run_agent` answers a native read in the stream (`read_result`, the range sliced) from the latest whole-file Read in
+   the history (`request::known_files`, which forgets a path after an Edit or Write of it). A read it cannot answer
+   becomes a whole-file Read, since a ranged one never makes the file known. **Edit's `stream_content` is a snippet,
+   not the file**: Cursor's server sends `exec_server_message.read_args` (field 7), applies the snippet to the text the
+   client returns, and sends `write_args` (field 3) with the whole new file. `run_agent` answers that read the same
+   way; with no known text it stops and the edit becomes a Read, so the next turn can answer it. The write becomes one
+   `Edit` (changed lines plus enough context to be unique), or a `Write` for a new file. A request that does not
+   advertise Read (Cursor injects the account's user rules, which tell the model to read `~/.claude/CLAUDE.md`) gets
+   every native read answered with a structured `Read unavailable` error in the stream. Never read proxy-host files for
+   a native tool: only text the caller's own tools returned is ever replayed.
+17. **Cursor's turn ends only when every server RPC is answered.** That means the kv blob RPCs too
+   (`kv_server_message`, field 4: `set_blob_args` 3 and `get_blob_args` 2, answered as `kv_client_message`, client field 3,
+   with the same id). `run_agent` keeps the blobs in memory for that one stream (capped at 64 MiB; never disk) and acks or
+   replays them, the way cursor-agent does. Then Cursor sends `turn_ended` (real usage) and an END frame. Without the replies
+   no-tools turns came back empty with usage 0 (2026-12-10). So the proxy never ends a turn on silence while Cursor is
+   only thinking: a 5 s window cut gemini off mid-thought before its edit call. Only while an exec waits on Claude Code
+   (Cursor waits forever then) does the turn end, 2 s after the last frame so parallel calls arrive. Otherwise the client
+   waits up to 60 s per silent gap, since Cursor thinks for seconds on a large prompt
+   (517 KB answered in 18 s, 2026-12-09); no output at all is a 502, never an empty turn. kv frames are not model output.
+   `docs/devlog/claude_20261209-cursor-large-prompts.md` (plain path).
 
 18. **`agy-api` traps** (all measured live on 2026-12-07 against the endpoint agy 1.5.24 uses;
    fixtures in `tests/fixtures/agy_api/`, the measurements in
