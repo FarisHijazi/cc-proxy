@@ -1163,6 +1163,29 @@ def test_picker_lists_every_router_model_after_saved_rows(tmp_path, monkeypatch)
     ]
 
 
+def test_full_cursor_catalogue_fits_one_settings_argument_and_matches_the_synced_menu(tmp_path, monkeypatch):
+    picker = runpy.run_path(str(Path(__file__).parents[1] / "scripts/claude-model-picker"))
+    efforts = ("low", "medium", "high", "xhigh", "max", "high-thinking", "max-thinking", "high-fast")
+    served = [f"cursor:vendor-model-{n}.{m}-{effort} (cursor)" for n in range(12) for m in range(5) for effort in efforts]
+    served += [f"agy:gemini-4-{n}-high (agy)" for n in range(21)] + ["kimi-k3 (kimi)", "claude-opus-5 (anthropic)"]
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    stale = {"model": "cursor-cli:old", "label": "cursor-cli:old (cursor-cli)", "description": "cursor-cli via cc-proxy"}
+    saved = picker["synced"]({"modelPicker": {"options": [{"model": "mine", "label": "Mine"}, stale]}},
+                             launcher["served_rows"](served))
+    (profile / "settings.json").write_text(json.dumps(saved))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(profile))
+    monkeypatch.setitem(launcher["client_environment"].__globals__, "served_models", lambda proxy_url, ca: served)
+    _, serialized = launcher["client_environment"](tmp_path, 19999, tmp_path / "secure")
+    assert len(serialized.encode()) < 128 * 1024, len(serialized.encode())
+    models = [row["model"] for row in json.loads(serialized)["modelPicker"]["options"]]
+    assert len(models) == len(set(models))
+    assert "cursor-cli:old" not in models
+    expected = {name.rpartition(" (")[0] for name in served if not name.endswith("(anthropic)")}
+    assert expected <= set(models)
+    assert len([model for model in models if model.startswith("cursor:")]) == 480
+
+
 def test_served_models_is_empty_when_the_router_cannot_be_asked(tmp_path):
     assert launcher["served_models"]("http://127.0.0.1:9", tmp_path / "missing.pem") == []
 

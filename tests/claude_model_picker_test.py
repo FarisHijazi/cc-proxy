@@ -126,6 +126,40 @@ def test_a_removed_backend_disappears_on_the_next_run(tmp_path, run):
     assert {path.name for path in agent_files(real).iterdir()} == {"glm-5-4.md"}
 
 
+def test_cursor_cutover_lists_every_catalog_variant_and_drops_cursor_cli_rows(tmp_path, run):
+    link, real = settings_file(tmp_path, {})
+    run(link)
+    variants = ["cursor:gpt-5.5-low", "cursor:gpt-5.5-high", "cursor:gpt-5.5-high-fast",
+                "cursor:claude-opus-5-5-high", "cursor:claude-opus-5-5-max"]
+    run(link, models=[f"{model} (cursor)" for model in variants])
+    assert models(real) == variants
+    assert not list(agent_files(real).glob("cursor*.md"))
+
+
+def test_cursor_discovery_never_enables_handback_and_prunes_only_generated_agents(tmp_path, run):
+    picker = runpy.run_path(str(SCRIPT))
+    link, real = settings_file(tmp_path, {})
+    directory = agent_files(real)
+    directory.mkdir()
+    for name, model in [("cursor-gpt-5-5", "cursor:gpt-5.5"),
+                        ("cursor-cli-gpt-5-5", "cursor-cli:gpt-5.5"),
+                        ("agy-gemini-4-high", "agy:gemini-4-high")]:
+        (directory / f"{name}.md").write_text(picker["agent_text"](name, model))
+    manual = directory / "cursor-reviewer.md"
+    manual.write_text("---\nname: cursor-reviewer\nmodel: cursor:gpt-5.5\n---\nHand-written agent.\n")
+    before = manual.read_bytes()
+    served = ["cursor:gpt-5.5 (cursor)", "cursor:gpt-5.5-high (cursor)",
+              "cursor-cli:gpt-5.5 (cursor-cli)", "agy:gemini-4-high (agy)", "kimi-k3 (kimi)"]
+    run(link, "--dry-run", models=served)
+    assert len(list(directory.glob("*.md"))) == 4
+    assert json.loads(real.read_text()) == {}
+    run(link, models=served)
+    assert {path.name for path in directory.glob("*.md")} == {"cursor-reviewer.md", "kimi-k3.md"}
+    assert manual.read_bytes() == before
+    assert "cursor:gpt-5.5" in models(real)
+    assert frontmatter(directory / "kimi-k3.md")["model"] == "kimi-k3"
+
+
 def test_hand_written_agents_are_preserved_and_reported(tmp_path, run, capsys):
     link, real = settings_file(tmp_path, {})
     agent_files(real).mkdir()

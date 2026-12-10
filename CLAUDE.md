@@ -257,17 +257,47 @@ any of the three.
    `error.code`; the key, balance, plan-window and plan-model codes listed in `MINIMAX.unusable_codes` and any 401-403 become the same generic 429, chain `minimax, accounts, codex`
    in the sonnet-luna tier. A new keyed vendor is one more `Vendor` static plus its `ProxyReasoning` variant.
 
-16. **The legacy `cursor` backend's tools are Cursor's own.** Composer calls them, never the `<tool_use>` XML the bridge
-   recovers. `response.rs` maps each `interaction_update.tool_call_started` (field 2) to a Claude Code tool (shell to
-   Bash, read to Read, edit to Write) and stores no bridge state, so the turn with the result is a fresh Cursor run.
-   Claude Code's tool schemas stay out of the prompt: with them in view composer sends `file_path` to Cursor's tools,
-   which reject the call before the proxy sees it. Measured 2026-12-08; field 2 used to decode as a text delta.
-17. **Cursor never sends an END frame, and kv frames are not a reply.** Every reply ends on silence, so `run_agent`
-   ends a turn 5 s after model output stops. Cursor first sends `kv_server_message.set_blob_args` (field 4) storing
-   the prompt, then thinks: on a 517 KB prompt for more than 5 s (answered in 18 s; a 1,085 KB request body in 19 s, measured
-   2026-12-09). Letting kv frames open the 5 s window turned every large prompt into an empty `end_turn`. Before
-   model output the client waits up to 60 s; no output at all is a 502, never an empty turn. A long window after the
-   output only delays the turn, since no END ever comes. `docs/devlog/claude_20261209-cursor-large-prompts.md` (plain path).
+16. **The `cursor` backend maps only structured native tool calls.** Free-form assistant XML remains text, never execution.
+   History uses plain previous-call/result records rather than XML call syntax. `response.rs` maps each
+   `interaction_update.tool_call_started` (field 2) to a Claude Code tool and stores
+   no bridge state, so the turn with the result is a fresh Cursor run. Claude Code's tool schemas stay out of the
+   prompt: with them in view composer sends `file_path` to Cursor's tools, which reject the call before the proxy sees
+   it. `agent.v1.ToolCall` variants (numbers from the cursor-agent bundle's descriptors, args captured through mitmdump
+   on 2026-12-10, cursor-agent 2026.12.10):
+
+   | # | Cursor tool | args (field: name) | Claude Code tool |
+   |---|---|---|---|
+   | 1 | shell | 1 command | Bash |
+   | 3 | delete | 1 path | Bash `rm -- '<path>'` |
+   | 4 | glob | 1 target_directory, 2 glob_pattern | Glob (or advertised Bash `rg --files`), `**/` prefixed |
+   | 5 | grep | 1 pattern, 2 path, 3 glob, 4 output_mode, 5-7 before/after/context, 8 case_insensitive, 9 type, 10 head_limit, 11 multiline, 16 offset | Grep (or advertised Bash `rg`, with quoted arguments) |
+   | 8 | read | 1 path, 2 offset, 3 limit | answered in the stream from the history, else a whole-file Read |
+   | 12 | edit | 1 path, 6 stream_content | Read, then Edit (below) |
+   | 13 | ls | 1 path, 2 ignore | Bash `ls -la -- '<path>'` (descriptor only; never called live) |
+
+   Any other variant (44 get_mcp_tools, 15 mcp, 18 web_search, ...) and any tool the request does not advertise
+   becomes a visible `[cursor: ...]` note, never a `tool_use` the client cannot run. **A turn is a fresh Cursor run, so
+   the model re-reads files every turn**: handing each re-read to Claude Code looped forever (59 Reads, no edit). So
+   `run_agent` answers a native read in the stream (`read_result`, the range sliced) from the latest whole-file Read in
+   the history (`request::known_files`; a newer failed Read of a path forgets it, and any tool but Read, Grep and Glob forgets every file, since a Bash command may have changed any of them). A read it cannot answer
+   becomes a whole-file Read, since a ranged one never makes the file known. **Edit's `stream_content` is a snippet,
+   not the file**: Cursor's server sends `exec_server_message.read_args` (field 7), applies the snippet to the text the
+   client returns, and sends `write_args` (field 3) with the whole new file. `run_agent` answers that read the same
+   way; with no known text it stops and the edit becomes a Read, so the next turn can answer it. The write becomes one
+   `Edit` (changed lines plus enough context to be unique), or a `Write` for a new file. A request that does not
+   advertise Read (Cursor injects the account's user rules, which tell the model to read `~/.claude/CLAUDE.md`) gets
+   every native read answered with a structured `Read unavailable` error in the stream. Never read proxy-host files for
+   a native tool: only text the caller's own tools returned is ever replayed.
+17. **Cursor's turn ends only when every server RPC is answered.** That means the kv blob RPCs too
+   (`kv_server_message`, field 4: `set_blob_args` 3 and `get_blob_args` 2, answered as `kv_client_message`, client field 3,
+   with the same id). `run_agent` keeps the blobs in memory for that one stream (capped at 64 MiB; never disk) and acks or
+   replays them, the way cursor-agent does. Then Cursor sends `turn_ended` (real usage) and an END frame. Without the replies
+   no-tools turns came back empty with usage 0 (2026-12-10). So the proxy never ends a turn on silence while Cursor is
+   only thinking: a 5 s window cut gemini off mid-thought before its edit call. Only while an exec waits on Claude Code
+   (Cursor waits forever then) does the turn end, 2 s after the last frame so parallel calls arrive. Otherwise the client
+   waits up to 60 s per silent gap, since Cursor thinks for seconds on a large prompt
+   (517 KB answered in 18 s, 2026-12-09); no output at all is a 502, never an empty turn. kv frames are not model output.
+   `docs/devlog/claude_20261209-cursor-large-prompts.md` (plain path).
 
 18. **`agy-api` traps** (all measured live on 2026-12-07 against the endpoint agy 1.5.24 uses;
    fixtures in `tests/fixtures/agy_api/`, the measurements in
@@ -397,9 +427,10 @@ RC owner rather than rewriting usage percentages. Live TUI and regression eviden
 Model access differs across Claude accounts: `fallback.on.model_unavailable` defaults to true and
 tries the same requested model on the next account after a 404. A model rejection never disables
 that account or creates a cooldown; quota/auth errors take precedence over model-not-found errors.
-Cursor CLI discovery advertises signed-in CLI models as `cursor-cli:<id>`, one row per model (`listed_models` in
-`src/providers/cursor_cli/models.rs`: no `-fast`, highest effort, thinking variant); the legacy `cursor-agent`
-id remains a Cursor API alias. See `docs/devlog/claude_20261028-model-access-and-cursor-cli.md` (plain path).
+`cursor-cli` is not registered: nothing lists it, and `/v1/models` lists every `AvailableModels` variant as
+`cursor:<legacySlug>`. A saved `cursor-cli[-ask|-plan|-agent][:<id>]` pick routes to the `cursor` backend. Ask/plan return 400 because read-only tool enforcement cannot be preserved;
+`-agent` needs `CCP_CURSOR_CLI_ALLOW_WRITE`, and bare/auto resolves to `default` without a warm catalogue. The legacy `cursor-agent`
+id remains a Cursor API alias. History: `docs/devlog/claude_20261028-model-access-and-cursor-cli.md` (plain path).
 
 Quota fallback: `account_inject` (the credential owner) attaches every usable login,
 session alias first, as `x-claude-codex-account-pool` on `POST /v1/messages` and `/v1/messages/count_tokens`;

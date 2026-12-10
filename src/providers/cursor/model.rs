@@ -35,6 +35,30 @@ fn resolve_wire_model(raw: &str) -> (String, bool) {
 
 pub fn resolve_cursor_model(model: &str) -> Result<CursorModelResolution, String> {
     let model = model.trim();
+    if crate::providers::cursor_cli::models::is_cursor_cli_model(model) {
+        use crate::providers::cursor_cli::models::{AgentMode, parse_model};
+        let parsed = parse_model(model);
+        let prefix = match parsed.mode {
+            AgentMode::Ask | AgentMode::Plan => {
+                return Err(format!(
+                    "{model} is retired: the Cursor API cannot guarantee the old read-only permissions. Select cursor:<id> explicitly only if client-side tool permissions are acceptable; otherwise use a read-only backend."
+                ));
+            }
+            AgentMode::Agent if crate::config::cursor_cli_allow_write() => "cursor-agent",
+            AgentMode::Agent => {
+                return Err(format!(
+                    "{model} needs CCP_CURSOR_CLI_ALLOW_WRITE=1; pick cursor:{} instead, which runs its tools through Claude Code",
+                    parsed.model
+                ));
+            }
+        };
+        let id = if parsed.model == "auto" {
+            "default"
+        } else {
+            &parsed.model
+        };
+        return resolve_cursor_model(&format!("{prefix}:{id}"));
+    }
     for (prefix, mode) in [
         ("cursor-agent:", CursorAgentMode::Agent),
         ("cursor-plan:", CursorAgentMode::Plan),
@@ -251,6 +275,64 @@ pub fn cursor_supported_models() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_read_only_picks_fail_closed_before_catalog_warmup() {
+        for id in [
+            "cursor-cli",
+            "cursor-cli-ask",
+            "cursor-cli-plan",
+            "cursor-cli:auto",
+            "cursor-cli-ask:gpt-5.5",
+            "cursor-cli-plan:composer-2.5",
+        ] {
+            let error = resolve_cursor_model(id).unwrap_err();
+            assert!(
+                error.contains("cannot guarantee the old read-only permissions"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_catalog_variant_is_listed_even_when_variants_share_a_model_name() {
+        let variant = |slug: &str, max_mode| CursorVariant {
+            slug: slug.into(),
+            name: "gpt-5.5".into(),
+            parameters: Vec::new(),
+            max_mode,
+            default: false,
+        };
+        let catalog = [
+            variant("default", false),
+            variant("gpt-5.5-low", false),
+            variant("gpt-5.5-high", false),
+            variant("gpt-5.5-high-fast", false),
+            variant("gpt-5.5-high", true),
+            variant("gpt-5.5-max", true),
+        ];
+        assert_eq!(
+            listed_ids(&catalog),
+            [
+                "cursor:gpt-5.5-low",
+                "cursor:gpt-5.5-high",
+                "cursor:gpt-5.5-high-fast",
+                "cursor:gpt-5.5-max"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_saved_cursor_cli_agent_pick_still_needs_the_write_opt_in() {
+        let resolved = resolve_cursor_model("cursor-cli-agent:gpt-5.5");
+        if crate::config::cursor_cli_allow_write() {
+            assert_eq!(resolved.unwrap().mode, CursorAgentMode::Agent);
+        } else {
+            let error = resolved.unwrap_err();
+            assert!(error.contains("CCP_CURSOR_CLI_ALLOW_WRITE=1"), "{error}");
+            assert!(error.contains("cursor:gpt-5.5"), "{error}");
+        }
+    }
 
     #[test]
     fn resolve_legacy_cursor() {

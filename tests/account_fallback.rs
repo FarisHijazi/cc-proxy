@@ -2122,3 +2122,33 @@ async fn a_refused_thread_delta_is_never_sent_to_a_refusal_model() {
     );
     assert!(glm.seen.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn retired_read_only_fallback_requires_config_migration_before_switch() {
+    let upstream = anthropic_upstream().await;
+    let cursor = stub("cursor", "cursor-cli", StatusCode::BAD_REQUEST);
+    let codex = stub("codex", "gpt-6.1-sol", StatusCode::OK);
+    let router = gateway(&upstream.base, vec![cursor.clone(), codex.clone()]);
+    let accounts = pool(&[("spent", "dead-spent")]);
+    let (status, _) = send_with(
+        router.clone(),
+        "claude-opus-5-5",
+        Some(accounts.clone()),
+        false,
+        Some(json!({"chains":{"claude-opus-5-5":["accounts","cursor-cli","gpt-6.1-sol"]}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(*cursor.seen.lock().unwrap(), ["cursor-cli"]);
+    assert!(codex.seen.lock().unwrap().is_empty());
+    let (status, reply) = send_with(
+        router,
+        "claude-opus-5-5",
+        Some(accounts),
+        false,
+        Some(json!({"chains":{"claude-opus-5-5":["accounts","gpt-6.1-sol"]}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["model"], "gpt-6.1-sol");
+}

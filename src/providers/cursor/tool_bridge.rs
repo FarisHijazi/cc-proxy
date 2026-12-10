@@ -586,9 +586,8 @@ pub fn start_cursor_tool_bridge(
                 state.input_tokens = *input_tokens;
                 state.output_tokens = *output_tokens;
             }
-            CursorStreamEvent::Session { .. } => {
-                // Session info is not mapped to SSE events
-            }
+            // `RequestTools::resolve` has already turned a NativeEdit into a tool or text.
+            CursorStreamEvent::Session { .. } | CursorStreamEvent::NativeEdit { .. } => {}
             CursorStreamEvent::End => {
                 // If we haven't paused, finalize normally
                 if !paused {
@@ -755,7 +754,7 @@ pub fn resume_cursor_tool_bridge(
                         framer.record_usage(*input_tokens, *output_tokens, 0, 0);
                     }
                 }
-                CursorStreamEvent::Session { .. } => {}
+                CursorStreamEvent::Session { .. } | CursorStreamEvent::NativeEdit { .. } => {}
                 CursorStreamEvent::End => {
                     if !paused_again {
                         // Flush before finalizing

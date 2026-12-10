@@ -72,12 +72,6 @@ impl Registry {
             "gemini".into(),
             GEMINI_MODELS.iter().map(|m| (*m).to_string()).collect(),
         );
-        // Bare selectors only; `all_supported_models` adds the per-model ids
-        // from `cursor-agent --list-models` for `/v1/models`, never at startup.
-        models.insert(
-            "cursor-cli".into(),
-            crate::providers::cursor_cli::models::supported_models(),
-        );
         models.insert(
             "agy".into(),
             crate::providers::agy::models::supported_models(),
@@ -114,7 +108,6 @@ impl Registry {
                 "codex" => Arc::new(crate::providers::codex::CodexProvider::new()),
                 "kimi" => Arc::new(crate::providers::kimi::KimiProvider::new()),
                 "cursor" => Arc::new(crate::providers::cursor::CursorProvider::new()),
-                "cursor-cli" => Arc::new(crate::providers::cursor_cli::CursorCliProvider::new()),
                 "agy" => Arc::new(crate::providers::agy::AgyProvider::new()),
                 "agy-api" => Arc::new(crate::providers::agy_api::AgyApiProvider::new()),
                 "gemini" => Arc::new(crate::providers::gemini::GeminiProvider::new()),
@@ -230,16 +223,12 @@ impl Registry {
             .collect()
     }
 
-    /// The full `/v1/models` listing, including every `cursor-cli:<id>` the
-    /// signed-in CLI offers. That can spawn `cursor-agent`, so async callers
-    /// run it on a blocking thread. The grouped summaries stay static.
+    /// The full `/v1/models` listing, including every discovered catalog id.
+    /// Async callers run it on a blocking thread. The grouped summaries stay static.
     pub fn all_supported_models(&self) -> Vec<(String, String)> {
         let mut out = Vec::new();
         for provider in self.listable_providers() {
             let mut models = self.supported_models_for(&provider);
-            if provider == "cursor-cli" {
-                models.extend(crate::providers::cursor_cli::models::discovered_model_ids());
-            }
             if provider == "cursor" {
                 models.extend(crate::providers::cursor::model::discovered_model_ids());
             }
@@ -281,7 +270,6 @@ impl Registry {
             ("codex", "Codex"),
             ("kimi", "Kimi"),
             ("cursor", "Cursor API"),
-            ("cursor-cli", "cursor-agent CLI"),
             ("agy", "Antigravity agy CLI"),
             ("agy-api", "Antigravity direct"),
             ("gemini", "Gemini"),
@@ -352,10 +340,10 @@ impl Registry {
         if is_anthropic_alias(&normalized) || normalized.starts_with("claude-") {
             return self.handlers.get(self.alias_provider.as_str()).cloned();
         }
-        // Checked before the API-backed cursor backend so a `cursor-cli*` id
-        // can never be swallowed by a `cursor*` prefix match.
+        // Saved `cursor-cli*` picks run on the `cursor` API backend, never a spawned
+        // `cursor-agent` (`cursor::model::resolve_cursor_model` maps the mode).
         if crate::providers::cursor_cli::models::is_cursor_cli_model(&normalized) {
-            return self.handlers.get("cursor-cli").cloned();
+            return self.handlers.get("cursor").cloned();
         }
         if crate::providers::agy_api::models::parse_model(&normalized).is_some() {
             return self.handlers.get("agy-api").cloned();
