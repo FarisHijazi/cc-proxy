@@ -71,34 +71,22 @@ async fn gemini_models_are_advertised_when_available() {
     );
 }
 
+/// No `cursor-cli*` id is listed, so neither `/v1/models` nor the `/model` menu
+/// regenerated from it can offer a pick that spawns `cursor-agent`.
 #[tokio::test]
-async fn cursor_cli_models_are_advertised_when_available() {
-    let ids = model_ids(&models_payload().await);
-    let visible = claude_codex::config::show_all_models()
-        || registry()
-            .provider("cursor-cli")
-            .unwrap()
-            .availability()
-            .is_ready();
-    assert_eq!(ids.contains(&"cursor-cli".to_string()), visible, "{ids:?}");
-}
-
-/// Write-capable ids must not appear in `/model` unless write access is on,
-/// so an agent cannot be given file access by picking it from a menu.
-#[tokio::test]
-async fn write_capable_cursor_cli_ids_are_hidden_by_default() {
-    if claude_codex::config::cursor_cli_allow_write() {
-        return;
-    }
-    let ids = model_ids(&models_payload().await);
+async fn cursor_cli_ids_are_never_listed() {
+    let payload = models_payload().await;
+    let ids = model_ids(&payload);
     assert!(
-        !ids.iter().any(|id| id.starts_with("cursor-cli-agent:")),
-        "write ids leaked into the model list: {ids:?}"
+        !ids.iter().any(|id| id.starts_with("cursor-cli")),
+        "{ids:?}"
     );
+    assert!(payload["provider_catalog"].get("cursor-cli").is_none());
+    assert!(registry().provider("cursor-cli").is_none());
 }
 
 #[test]
-fn gemini_and_cursor_cli_resolve_to_their_own_providers() {
+fn gemini_and_saved_cursor_cli_picks_resolve_to_api_backends() {
     let registry = registry();
     for model in [
         "gemini-3-pro",
@@ -120,13 +108,13 @@ fn gemini_and_cursor_cli_resolve_to_their_own_providers() {
         let provider = registry
             .provider_for_model(model, None)
             .unwrap_or_else(|| panic!("{model} should route"));
-        assert_eq!(provider.name(), "cursor-cli", "{model}");
+        assert_eq!(provider.name(), "cursor", "{model}");
     }
 }
 
-/// `cursor-cli*` must not be captured by the API-backed `cursor` backend.
+/// A saved `cursor-cli:` pick runs on the API-backed `cursor` backend.
 #[test]
-fn cursor_cli_does_not_collide_with_the_cursor_backend() {
+fn cursor_cli_ids_run_on_the_cursor_backend() {
     let registry = registry();
     assert_eq!(
         registry
@@ -140,7 +128,7 @@ fn cursor_cli_does_not_collide_with_the_cursor_backend() {
             .provider_for_model("cursor-cli:gpt-5.5", None)
             .expect("cursor-cli routes")
             .name(),
-        "cursor-cli"
+        "cursor"
     );
 }
 
@@ -219,8 +207,8 @@ fn models_banner_lists_new_backends_after_the_upstream_order() {
     assert!(position("kimi:") < position("grok:"));
     assert!(position("grok:") < position("cursor:"));
     // This fork's backends, appended rather than interleaved.
-    assert!(position("cursor:") < position("cursor-cli:"));
-    assert!(position("cursor-cli:") < position("gemini:"));
+    assert!(position("cursor:") < position("gemini:"));
+    assert!(!stdout.contains("cursor-cli:"), "{stdout}");
     // The anthropic passthrough is deliberately not a banner line.
     assert!(!stdout.contains("anthropic:"), "{stdout}");
 }

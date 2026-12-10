@@ -427,9 +427,10 @@ RC owner rather than rewriting usage percentages. Live TUI and regression eviden
 Model access differs across Claude accounts: `fallback.on.model_unavailable` defaults to true and
 tries the same requested model on the next account after a 404. A model rejection never disables
 that account or creates a cooldown; quota/auth errors take precedence over model-not-found errors.
-Cursor CLI discovery advertises signed-in CLI models as `cursor-cli:<id>`, one row per model (`listed_models` in
-`src/providers/cursor_cli/models.rs`: no `-fast`, highest effort, thinking variant); the legacy `cursor-agent`
-id remains a Cursor API alias. See `docs/devlog/claude_20261028-model-access-and-cursor-cli.md` (plain path).
+`cursor-cli` is not registered: nothing lists it, and `/v1/models` lists every `AvailableModels` variant as
+`cursor:<legacySlug>`. A saved `cursor-cli[-ask|-plan|-agent][:<id>]` pick routes to the `cursor` backend. Ask/plan return 400 because read-only tool enforcement cannot be preserved;
+`-agent` needs `CCP_CURSOR_CLI_ALLOW_WRITE`, and bare/auto resolves to `default` without a warm catalogue. The legacy `cursor-agent`
+id remains a Cursor API alias. History: `docs/devlog/claude_20261028-model-access-and-cursor-cli.md` (plain path).
 
 Quota fallback: `account_inject` (the credential owner) attaches every usable login,
 session alias first, as `x-claude-codex-account-pool` on `POST /v1/messages` and `/v1/messages/count_tokens`;

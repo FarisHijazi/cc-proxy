@@ -71,7 +71,7 @@ enum Commands {
         #[command(subcommand)]
         command: ProviderGroup,
     },
-    /// Check the cursor-agent CLI backend
+    /// Retired: Cursor models run on the `cursor` backend
     #[command(name = "cursor-cli")]
     CursorCli {
         #[command(subcommand)]
@@ -188,7 +188,9 @@ fn main() -> Result<()> {
         Commands::Cursor { command } => run_provider_cli("cursor", command),
         Commands::Grok { command } => run_provider_cli("grok", command),
         Commands::Gemini { command } => run_provider_cli("gemini", command),
-        Commands::CursorCli { command } => run_provider_cli("cursor-cli", command),
+        Commands::CursorCli { .. } => Err(anyhow::anyhow!(
+            "cursor-cli is retired: Cursor models run on the `cursor` backend with cursor-agent's login. Run `claude-codex cursor auth status`."
+        )),
         Commands::Agy { command } => run_provider_cli("agy", command),
         Commands::AgyApi { command } => run_provider_cli("agy-api", command),
     }

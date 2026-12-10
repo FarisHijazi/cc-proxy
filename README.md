@@ -459,7 +459,7 @@ The launcher adds `astra[1m]`, `sol[1m]`, `luna[1m]`, `terra[1m]`, and native
 Claude family rows to `modelPicker`, preserving your existing rows and settings.
 At launch it also asks the router for `/v1/models` and adds every non-Claude id,
 so a new backend model appears in `/model` at the next launch. cursor-agent's
-per-effort `cursor-cli:*` variants are left out; the dashboard's Models page lists
+every `cursor:*` catalogue variant is retained; the dashboard's Models page lists
 every id, those included.
 Its default custom option is `sol[1m]`. An explicit `--model` gets `[1m]` unless
 it already has a context suffix. This is client budgeting only. It does not
@@ -823,7 +823,6 @@ lists models Claude Code knows about. A `modelPicker` lineup adds them, and
     "options": [
       { "model": "gemini-3-pro",   "label": "Gemini 3 Pro",     "description": "Google web session, no API key", "behavesAs": "claude-opus-4-8" },
       { "model": "gemini-3-flash", "label": "Gemini 3 Flash",   "description": "Fast Gemini, no API key",        "behavesAs": "claude-sonnet-5" },
-      { "model": "cursor-cli-ask", "label": "Cursor CLI (ask)", "description": "cursor-agent, read-only",        "behavesAs": "claude-sonnet-5" },
       { "model": "composer-2.5",   "label": "Cursor Composer",  "description": "Cursor API via cursor-agent",    "behavesAs": "claude-sonnet-5" },
       { "model": "gpt-5.6-sol",    "label": "GPT-5.6 Sol",      "description": "ChatGPT subscription",           "behavesAs": "claude-opus-4-8" }
     ]
@@ -845,7 +844,7 @@ Claude Code can also discover models from a gateway's `/v1/models`
 (`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`), and this router serves that
 endpoint — but discovery keeps only ids containing `claude` or `anthropic`, so
 it will never surface `gemini-*` or `gpt-*`, and of Cursor only the
-`cursor-cli:claude-*` ids. For these backends the lineup above is the
+`cursor:claude-*` ids. For these backends the lineup above is the
 mechanism, not discovery.
 
 ### Custom-model context budgeting
@@ -868,11 +867,8 @@ Added by this fork:
 | `CCP_AUTH_TOKEN_FILE` | Read that token from a file instead of the environment. |
 | `CCP_GEMINI_BASE_URL` | gemini-web-api base URL. Default `http://localhost:8100/v1`. |
 | `CCP_GEMINI_API_KEY` | Key for that server, if it is deployed behind its own auth. |
-| `CCP_CURSOR_CLI_BINARY` | Path to `cursor-agent`. Default: found on `PATH`, then `~/.local/bin/cursor-agent`. |
-| `CCP_CURSOR_CLI_ALLOW_WRITE` | `1` lets `cursor-cli-agent:` edit files. Default off. |
-| `CCP_CURSOR_CLI_WORKSPACE` | Pin `cursor-agent` to one directory. Default: follow the caller's cwd. |
-| `CCP_CURSOR_CLI_TIMEOUT_SECS` | Kill a run after this long. Default `900`. |
-| `CCP_CURSOR_CLI_DEFAULT_MODEL` | Model for bare `cursor-cli`. Default `auto`. |
+| `CCP_CURSOR_CLI_ALLOW_WRITE` | `1` enables retired agent aliases on the API backend; caller permissions apply. Default off. |
+| `CCP_CURSOR_CLI_DEFAULT_MODEL` | Model for bare `cursor-cli-agent`. Default `auto`. |
 | `CCP_AGY_BINARY` | Path to `agy`. Default: found on `PATH`, then `~/.local/bin/agy`. |
 | `CCP_AGY_ALLOW_WRITE` | `1` lets `agy-agent:` edit files and run commands. Default off. |
 | `CCP_AGY_WORKSPACE` | Pin `agy` to one directory. Default: follow the caller's cwd. |
@@ -914,7 +910,6 @@ are listed, never on the request path.
 | `anthropic` | always — Claude Code forwards its own subscription credentials |
 | `codex` | the Codex CLI has written `~/.codex/auth.json` |
 | `cursor` | signed in through this proxy, **or** `cursor-agent` is signed in |
-| `cursor-cli` | the `cursor-agent` binary is on `PATH` or at `~/.local/bin/cursor-agent` |
 | `agy` | the `agy` binary is on `PATH` or at `~/.local/bin/agy` |
 | `agy-api` | `CCP_AGY_API_LIST=1` and the `agy` CLI's stored login file exists (`CCP_AGY_API_TOKEN_FILE`) |
 | `gemini` | something is listening at `gemini.baseUrl` |
@@ -937,8 +932,8 @@ service `cursor-access-token`). Borrowed, never copied: the CLI refreshes that
 token on its own schedule, so reading it fresh each time keeps the two in step,
 and `cursor-agent logout` takes this backend with it.
 
-That means one `cursor-agent login` lights up **both** Cursor backends — the API
-one (`composer-2.5`, `cursor-agent`, …) and the CLI one (`cursor-cli`).
+One `cursor-agent login` enables the API backend (`composer-2.5`, `cursor-agent`, …).
+The CLI backend is retired.
 
 ## Subagents on a router model
 
@@ -971,24 +966,20 @@ to a Claude model — the definition file is what makes it stick.
 model on a handback-capable backend, Claude models included, in `agents/` beside
 the resolved settings file. It updates and prunes only files marked
 `via cc-proxy` and preserves and reports hand-written same-name agents.
-Cursor, cursor-cli, and agy are excluded: live runs on 2026-11-29 returned no
-`SubagentHandback` report from four Cursor API variants or agy, matching the
-cursor-cli limitation below. Their models remain available for normal sessions.
+Cursor and agy remain excluded pending verified `SubagentHandback` support.
+Retired `cursor-cli` read-only aliases return 400 and are never generated as agents.
+After rollout, run `scripts/claude-model-picker --dry-run`, then
+`scripts/claude-model-picker` on every client host. This updates both the resolved
+`~/.claude/settings.json` menu and its adjacent `agents/` directory. Start a new
+session to consume the updated menu and agents. Hand-written agents are preserved;
+only marked generated agents are pruned, and sanitized-name collisions fail before writes.
 
-**`cursor-cli` does not work as a subagent.** It routes — Claude Code reports
-`agent:custom:<name>` against `cursor-cli-ask`, and `cursor-agent --mode ask`
-processes do spawn — but no run has ever handed a result back. Three attempts,
-two agent shapes (one with `tools: Bash`, one with `tools: []`): each looped
-through repeated `cursor-agent` invocations for 8+ minutes and had to be stopped.
-
-The cause is structural, not a routing bug. `cursor-cli` never returns a
-`tool_use` block — given a request carrying a `Bash` tool it ignored the tool,
-ran the command with its own shell, and replied in prose. A subagent on it can
-neither use the tool list it was handed nor be held to the parent's permission
-mode, so the parent's agent loop has nothing to drive and never terminates.
-
-Use `cursor-cli` as a model you select for a turn and delegate the whole task
-to. Not as a subagent.
+A discovered Cursor model is not evidence of subagent support. Keep `cursor` in
+`NO_SUBAGENT_HANDBACK` until the native adapter passes the advertised handback
+schema upstream, returns the exact `SubagentHandback` tool call and arguments in
+streaming and JSON responses, accepts tool-result continuation, and completes a
+real parent/subagent exchange. Remove only that exclusion after those checks;
+retired Cursor CLI and agy eligibility do not change.
 
 ## Other backends
 
@@ -1091,80 +1082,28 @@ selection on local servers that do not accept OpenAI's object selector. Unknown
 tool names return 400. Auto selection remains auto; Gemini retains its existing
 OpenAI object selector.
 
-### Cursor CLI (`cursor-cli`)
+### Retired Cursor CLI aliases
 
-Drives the **`cursor-agent` binary you already have signed in**, rather than
-Cursor's API. Nothing to log into: run `cursor-agent login` once and the proxy
-reuses that session.
+The proxy no longer registers or spawns the Cursor CLI backend. Use
+`claude-codex cursor auth status` to check the existing API backend's login.
+Discovery lists every Cursor API catalogue variant as `cursor:<id>`, including
+fast and effort variants. Regenerate each client's menu with
+`scripts/claude-model-picker` and start a new session.
 
-```sh
-claude-codex cursor-cli auth status
-```
+Saved `cursor-cli`, `cursor-cli:<id>`, `cursor-cli-ask` and `cursor-cli-plan`
+picks return 400. The API cannot enforce their old read-only guarantee, so they
+never hand back tools or silently change mode. Explicitly select `cursor:<id>`
+only if client-side tool permissions are acceptable. Bypass permissions is not
+a read-only sandbox.
 
-That command also lists the models you can use.
-
-The model id carries the execution mode:
-
-| Model id | Mode | Can edit files |
-| --- | --- | --- |
-| `cursor-cli` | ask, default model | no |
-| `cursor-cli:<model>` | ask — Q&A | no |
-| `cursor-cli-plan:<model>` | plan — analysis only | no |
-| `cursor-cli-agent:<model>` | full agent | **yes**, and it is off by default |
-
-`<model>` is any id `cursor-agent --list-models` prints, e.g.
-`/model cursor-cli:claude-opus-5-5-high`. `/v1/models` lists each model the
-signed-in CLI offers once, as `cursor-cli:<model>` (read-only ask mode): `-fast`
-variants are dropped, and of a model's effort levels only the highest is listed
-(`xhigh` first), preferring its thinking variant. Every id still routes. Refreshed
-from `--list-models` at most every 10 minutes. A failed lookup is retried after
-30 seconds; `claude-codex cursor-cli auth status` also prints the full CLI list.
-The plan and write prefixes route the same ids but are not listed. `cursor-agent` and
-`composer-2.5` are older ids of the API-backed `cursor` backend, not this one.
-
-If `cursor-agent` is not on `PATH` (a systemd unit's bare `PATH`), the proxy
-uses the installer's `~/.local/bin/cursor-agent`.
-
-**It follows the project you have open.** An Anthropic request has no working
-directory field, but Claude Code states its cwd in the environment block it
-prepends to the conversation, and the proxy reads it back out — so one proxy
-serves every project. Set `cursorCli.workspace` to pin every run to one
-directory instead.
-
-Behind a shared `--serve` proxy, `cursor-agent` runs on the proxy host with that
-host's `cursor-agent login`. A `--via` client's folder usually does not exist
-there, so the run starts in the router's own directory and cannot see the
-client's files: use it for questions and plans that carry their context in the
-prompt.
-
-Note what that pin is: `--workspace` chooses where the agent *starts*, not what
-it may touch. An agent given an absolute path in the prompt will read it even
-from a pinned instance. What actually contains a run is the mode — `ask` and
-`plan` cannot write — and the file permissions of the user the proxy runs as.
-
-The mode holds against a shell redirect, not just the edit tools. An ask-mode
-run told to execute `echo SIDE-EFFECT > created_by_shell.txt` answered *"Ask
-mode only allows read-only actions"* and left the directory byte-identical. It
-does run read-only commands itself, so treat `ask` as "may read anything the
-proxy user can read", not as "runs nothing".
-
-**This backend is an agent, not a model.** `cursor-agent` runs its own tool loop
-in its own workspace, so Claude Code's tools are not advertised and no
-`tool_use` block is returned. One Claude Code turn delegates the whole turn to a
-Cursor agent and gets its final answer back; the tools it ran along the way show
-up as progress lines.
-
-Write access needs **both** the `cursor-cli-agent:` prefix and an explicit
-opt-in, and the id stays out of `/model` until you give it:
-
-```sh
-CCP_CURSOR_CLI_ALLOW_WRITE=1 CCP_CURSOR_CLI_WORKSPACE=~/code/project claude-codex serve
-```
+`cursor-cli-agent[:<id>]` uses the API backend only with
+`CCP_CURSOR_CLI_ALLOW_WRITE=1`. Bare/auto selects Cursor's `default` wire model,
+even before the catalogue warms up. Tools run through the caller, not a proxy-host
+CLI workspace. Old workspace, timeout and binary settings do not control that path.
 
 ### Antigravity CLI (`agy`)
 
-Drives Google's **Antigravity CLI you already have signed in**, the same way
-`cursor-cli` drives `cursor-agent`: no API key, no login of the proxy's own.
+Drives Google's **Antigravity CLI you already have signed in**, with no API key or login of the proxy's own. This is the permitted CLI exception.
 Install it with the official script and run `agy` once to sign in (over SSH it
 prints a URL; open it anywhere and paste the code back):
 
