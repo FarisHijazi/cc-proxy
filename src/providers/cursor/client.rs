@@ -235,10 +235,22 @@ impl CursorHttpClient {
             let detail = parse_error_body(&body_bytes, &headers);
             return Err(CursorError::new(status, "Cursor upstream error", detail));
         }
-        if model_output_count(&body_bytes) == 0 && !contains_end_frame(&body_bytes) {
+        if model_output_count(&body_bytes) == Some(0) {
+            let size = prompt.len() / 1024;
+            if contains_end_frame(&body_bytes) {
+                // Cursor ends a turn itself, with usage and no error, when it will not serve the model
+                // (2026-12-10: every non-Composer model, in 0.6 s). Nothing in the stream says why, so
+                // it is treated as a rate limit: the fallback chain walks on and the target cools down.
+                let mut ended = CursorError::new(
+                    429,
+                    format!("Cursor ended the turn without a reply to this {size} KB prompt"),
+                    None,
+                );
+                ended.retry_after = Some(EMPTY_TURN_RETRY_AFTER.to_string());
+                return Err(ended);
+            }
             return Err(CursorError::internal(format!(
-                "Cursor sent no reply to this {} KB prompt: the stream ended or stayed silent for {} s",
-                prompt.len() / 1024,
+                "Cursor sent no reply to this {size} KB prompt: the stream ended or stayed silent for {} s",
                 FIRST_REPLY_TIMEOUT.as_secs()
             )));
         }
@@ -454,19 +466,28 @@ async fn send_within(
 /// After an exec the caller must run, how long to keep collecting parallel tool calls.
 const CALLER_EXEC_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
-fn model_output_count(body: &[u8]) -> usize {
-    super::response::decode_upstream_response(body).map_or(0, |events| {
+/// How long a fallback chain skips a Cursor model that ended a turn with no reply.
+const EMPTY_TURN_RETRY_AFTER: &str = "60";
+
+/// What the model produced for the caller. Usage, session and end frames do not count: a turn
+/// Cursor will not serve ends with usage and nothing else. `None` when the stream is a Connect
+/// error (an END frame holding JSON), which the decoder maps itself.
+fn model_output_count(body: &[u8]) -> Option<usize> {
+    let events = super::response::decode_upstream_response(body).ok()?;
+    Some(
         events
             .iter()
             .filter(|event| {
-                !matches!(
+                matches!(
                     event,
-                    super::response::CursorStreamEvent::Session { .. }
-                        | super::response::CursorStreamEvent::End
+                    super::response::CursorStreamEvent::TextDelta { .. }
+                        | super::response::CursorStreamEvent::ThinkingDelta { .. }
+                        | super::response::CursorStreamEvent::ToolUse { .. }
+                        | super::response::CursorStreamEvent::NativeEdit { .. }
                 )
             })
-            .count()
-    })
+            .count(),
+    )
 }
 
 /// Lines `offset..offset + limit` (1-based; 0 means from the start / to the end).
