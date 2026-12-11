@@ -520,7 +520,9 @@ repo or a client; a leftover `monthly_budget_usd` is refused: it moved to `max_b
 every unpinned pool and owns the thread (`primary`); `balance` still orders the subscriptions after it; other keys
 go after them. `account_inject` never puts a key on the request itself, only in the pool; `PoolAccount::sign` sends
 it as `x-api-key` without `Authorization`, with `accept-encoding: identity` (Claude Code's OAuth betas and body
-fields were measured to work with a key). **Budget:** `scripts/account_key_spend.py` prices each answered reply
+fields were measured to work with a key). A key refuses interactive Claude Code as "credit balance is too low"
+yet serves the same request marked as the SDK (measured 2026-12-11), so `fallback::as_sdk_entrypoint` rewrites the
+system billing line's `cc_entrypoint` to `sdk-cli` on key attempts only. **Budget:** `scripts/account_key_spend.py` prices each answered reply
 (traffic DB `*_tokens` columns, incl. `cache_write_tokens`/`cache_write_1h_tokens`) with `scripts/anthropic_prices.json`,
 the only price table (the router `include_str!`s it). `account_inject` re-reads every budgeted alias's month spend
 every 10 s off the event loop (one thread, started when the file first has a budget); older than a minute is unknown.
