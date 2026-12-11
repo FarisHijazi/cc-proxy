@@ -59,6 +59,7 @@ zai_quota, minimax_quota = _keyed["zai_quota"], _keyed["minimax_quota"]
 kimi_quota = runpy.run_path(str(HERE / "account_kimi_quota.py"), run_name="account_kimi_quota")["kimi_quota"]
 codex_quota = runpy.run_path(str(HERE / "account_codex_quota.py"), run_name="account_codex_quota")["codex_quota"]
 agy_quota = runpy.run_path(str(HERE / "account_agy_quota.py"), run_name="account_agy_quota")["agy_quota"]
+grok_quota = runpy.run_path(str(HERE / "account_grok_quota.py"), run_name="account_grok_quota")["grok_quota"]
 RemoteLinks = runpy.run_path(str(HERE / "account_remote_links.py"), run_name="account_remote_links")["RemoteLinks"]
 _insights = runpy.run_path(str(HERE / "account_insights.py"), run_name="account_insights")
 insights, speeds, speed_options = _insights["insights"], _insights["speeds"], _insights["speed_options"]
@@ -397,7 +398,7 @@ class Dashboard:
             cursor_login = cursor_backend_token()
             readers = {"codex": codex_quota, "cursor-cli": lambda: cursor_card_quota(cursor_quota()),
                        "kimi": lambda: kimi_quota(base_url=base), "agy": agy_quota, "agy-api": agy_quota,
-                       "zai": zai_quota, "minimax": minimax_quota}
+                       "zai": zai_quota, "minimax": minimax_quota, "grok": grok_quota}
             if cursor_login and cursor_login[1] != "cursor-agent":
                 readers["cursor"] = lambda: cursor_card_quota(cursor_quota(token=cursor_login[0]))
             with ThreadPoolExecutor(len(readers)) as pool:
