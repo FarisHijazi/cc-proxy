@@ -120,17 +120,20 @@ pub fn parse_connect_error(payload: &[u8]) -> Option<ConnectEndError> {
     let error = parsed.get("error")?;
     let code = error.get("code")?.as_str()?;
     let message = error.get("message")?.as_str().unwrap_or("Connect error");
-    let status = match code {
-        "resource_exhausted" => 429,
-        "not_found" => 404,
+    Some(ConnectEndError::new(code, message, parsed.to_string()))
+}
+
+/// The HTTP status a Connect code stands for, by name or by number (an in-band error's code is
+/// an enum). `not_found` stays 404: `mod.rs` names the model.
+/// shortcut: the numbers assume Connect's own (gRPC) numbering, not yet seen live; check against a
+/// captured in-band error.
+pub fn connect_status(code: &str) -> u16 {
+    match code {
+        "resource_exhausted" | "8" => 429,
+        "not_found" | "5" => 404,
+        "invalid_argument" | "3" => 400,
         _ => 502,
-    };
-    Some(ConnectEndError {
-        code: code.to_string(),
-        message: message.to_string(),
-        detail: parsed.to_string(),
-        status,
-    })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -139,6 +142,17 @@ pub struct ConnectEndError {
     pub message: String,
     pub detail: String,
     pub status: u16,
+}
+
+impl ConnectEndError {
+    pub fn new(code: &str, message: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            code: code.to_string(),
+            message: message.into(),
+            detail: detail.into(),
+            status: connect_status(code),
+        }
+    }
 }
 
 impl std::fmt::Display for ConnectEndError {

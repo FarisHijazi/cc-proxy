@@ -1,15 +1,19 @@
 use futures_util::StreamExt;
 
 use crate::config;
-use crate::providers::cursor::connect::encode_connect_frame;
+use crate::providers::cursor::connect::{ConnectFrameDecoder, FLAG_END, encode_connect_frame};
 use crate::providers::cursor::model::CursorModelResolution;
 use crate::providers::cursor::proto::{bytes_field, string_field, varint_field};
 use crate::providers::cursor::request::InferenceRequest;
-use crate::providers::cursor::response::has_end_frame;
+use crate::providers::cursor::response::{CursorDecodeError, decode_upstream_response};
 
 /// Longest silence between two chunks of a reply. Cursor streams thinking as it goes, so a
 /// longer gap means the stream is stuck, not that the model is thinking.
 const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// Connecting, the TLS handshake and the response headers. The reply itself is bounded by
+/// `IDLE_TIMEOUT` only, since a long generation is silent between chunks.
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const HEADERS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// HTTP/2 client for `aiserver.v1.InferenceService/RunInference`.
 pub struct CursorHttpClient {
@@ -27,7 +31,7 @@ impl CursorHttpClient {
     pub fn new() -> Self {
         // HTTP/2 prior knowledge for cleartext URLs (mock testing), TLS ALPN for https.
         let base_url = config::cursor_base_url();
-        let mut builder = reqwest::Client::builder();
+        let mut builder = reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT);
         if base_url.starts_with("http://") {
             builder = builder.http2_prior_knowledge();
         }
@@ -43,7 +47,8 @@ impl CursorHttpClient {
     }
 
     /// One model invocation: run request, invoke, finish, then the whole reply up to its END
-    /// frame. The client runs every tool, so Cursor asks nothing back on the stream.
+    /// frame. The client runs every tool, so Cursor asks nothing back on the stream. The body is
+    /// the Connect frames, for [`decode_upstream_response`].
     pub async fn run_inference(
         &self,
         token: &str,
@@ -71,8 +76,15 @@ impl CursorHttpClient {
             .header("x-request-id", &request_id)
             .header("x-original-request-id", &request_id)
             .body(run_frames(&resolved, &request.encode()))
-            .send()
+            .send();
+        let response = tokio::time::timeout(HEADERS_TIMEOUT, response)
             .await
+            .map_err(|_| {
+                CursorError::internal(format!(
+                    "Cursor sent no response headers for {} s",
+                    HEADERS_TIMEOUT.as_secs()
+                ))
+            })?
             .map_err(CursorError::from_reqwest)?;
 
         let status = response.status().as_u16();
@@ -83,25 +95,25 @@ impl CursorHttpClient {
             .map(str::to_string);
         let mut stream = response.bytes_stream();
         let mut body = Vec::new();
+        let mut frames = ConnectFrameDecoder::new();
         loop {
             match tokio::time::timeout(IDLE_TIMEOUT, stream.next()).await {
                 Ok(Some(Ok(chunk))) => {
                     body.extend_from_slice(&chunk);
-                    if status < 400 && has_end_frame(&body) {
+                    let ended = frames
+                        .push(&chunk)
+                        .is_ok_and(|frames| frames.iter().any(|frame| frame.flags & FLAG_END != 0));
+                    if status < 400 && ended {
                         break;
                     }
                 }
                 Ok(Some(Err(error))) => {
-                    return Err(CursorError::internal(format!(
-                        "Cursor stream broke: {error}"
-                    )));
+                    return cut(body, format!("Cursor stream broke: {error}"));
                 }
                 Ok(None) => break,
                 Err(_) => {
-                    return Err(CursorError::internal(format!(
-                        "Cursor sent nothing for {} s",
-                        IDLE_TIMEOUT.as_secs()
-                    )));
+                    let silent = IDLE_TIMEOUT.as_secs();
+                    return cut(body, format!("Cursor sent nothing for {silent} s"));
                 }
             }
         }
@@ -115,6 +127,15 @@ impl CursorHttpClient {
             return Err(error);
         }
         Ok(body)
+    }
+}
+
+/// A stream that broke or went silent. If what arrived is already a refusal (usage and no
+/// reply) it goes on to be decoded as one; anything else is a broken transport.
+fn cut(body: Vec<u8>, why: String) -> Result<Vec<u8>, CursorError> {
+    match decode_upstream_response(&body) {
+        Err(CursorDecodeError::Refused) => Ok(body),
+        _ => Err(CursorError::internal(why)),
     }
 }
 

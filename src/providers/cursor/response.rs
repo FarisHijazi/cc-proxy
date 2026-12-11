@@ -33,45 +33,41 @@ pub enum CursorStreamEvent {
 #[derive(Debug, Clone)]
 pub enum CursorDecodeError {
     ConnectEnd(ConnectEndError),
+    /// An error inside the stream: a `stream_error` part, or `invocation_end` carrying an error.
+    InBand(ConnectEndError),
+    /// The turn closed with usage and nothing else: how Cursor answers a model it will not serve.
+    Refused,
     Decode(String),
 }
 
 impl CursorDecodeError {
     pub fn status(&self) -> u16 {
         match self {
-            CursorDecodeError::ConnectEnd(err) => err.status,
+            CursorDecodeError::ConnectEnd(error) | CursorDecodeError::InBand(error) => error.status,
+            CursorDecodeError::Refused => 429,
             CursorDecodeError::Decode(_) => 502,
         }
-    }
-
-    fn upstream(code: impl Into<String>, message: impl Into<String>) -> Self {
-        let message = message.into();
-        Self::ConnectEnd(ConnectEndError {
-            code: code.into(),
-            detail: message.clone(),
-            message,
-            status: 502,
-        })
     }
 }
 
 impl std::fmt::Display for CursorDecodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            CursorDecodeError::ConnectEnd(err) => write!(f, "{err}"),
+            CursorDecodeError::ConnectEnd(err) | CursorDecodeError::InBand(err) => {
+                write!(f, "{err}")
+            }
+            CursorDecodeError::Refused => {
+                write!(
+                    f,
+                    "Cursor ended the turn with usage and no text, thinking or tool call"
+                )
+            }
             CursorDecodeError::Decode(message) => write!(f, "{message}"),
         }
     }
 }
 
 impl std::error::Error for CursorDecodeError {}
-
-/// Whether `body` already holds the END frame that closes the stream.
-pub fn has_end_frame(body: &[u8]) -> bool {
-    ConnectFrameDecoder::new()
-        .push(body)
-        .is_ok_and(|frames| frames.iter().any(|frame| frame.flags & FLAG_END != 0))
-}
 
 /// The model's reply. A stream without an END frame, an upstream error, or a reply with no
 /// text, thinking or tool call is an error, never an empty turn.
@@ -98,30 +94,44 @@ pub fn decode_upstream_response(body: &[u8]) -> Result<Vec<CursorStreamEvent>, C
         if let Some(end) = message(&payload, 4)
             && let Some(error) = message(end, 2)
         {
-            return Err(CursorDecodeError::upstream(
-                number(error, 1).unwrap_or_default().to_string(),
+            return Err(CursorDecodeError::InBand(ConnectEndError::new(
+                &text(error, 1)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| number(error, 1).unwrap_or_default().to_string()),
                 text(error, 2).unwrap_or("Cursor ended the invocation with an error"),
-            ));
+                "Cursor ended the invocation with an error",
+            )));
         }
         if let Some(response) = message(&payload, 3).and_then(|invocation| message(invocation, 2)) {
             push_response(response, &mut events)?;
         }
     }
-    if !ended {
-        return Err(CursorDecodeError::Decode(
-            "Cursor's stream ended without its END frame".into(),
-        ));
-    }
     drop_follow_ups(&mut events);
-    if !events
+    if events
         .iter()
         .any(|event| !matches!(event, CursorStreamEvent::Usage { .. }))
     {
-        return Err(CursorDecodeError::Decode(
-            "Cursor ended the turn with no text, thinking or tool call".into(),
-        ));
+        if !ended {
+            return Err(CursorDecodeError::Decode(
+                "Cursor's stream ended without its END frame".into(),
+            ));
+        }
+        return Ok(events);
     }
-    Ok(events)
+    // Usage and no reply is a 429, so the chain walks on with a retry-after. Counted by the usage
+    // frame, not the END frame: a refusal cut before its END frame would otherwise fail closed, and
+    // a transport cut right after the usage frame loses nothing by walking on.
+    if events
+        .iter()
+        .any(|event| matches!(event, CursorStreamEvent::Usage { .. }))
+    {
+        return Err(CursorDecodeError::Refused);
+    }
+    Err(CursorDecodeError::Decode(if !ended {
+        "Cursor's stream ended without its END frame".into()
+    } else {
+        "Cursor ended the turn with no text, thinking or tool call".into()
+    }))
 }
 
 fn push_response(
@@ -166,10 +176,11 @@ fn push_response(
                 output_tokens: number(part, 2).unwrap_or_default(),
             }),
             8 => {
-                return Err(CursorDecodeError::upstream(
+                return Err(CursorDecodeError::InBand(ConnectEndError::new(
                     text(part, 2).unwrap_or("stream_error"),
                     text(part, 1).unwrap_or("Cursor reported a stream error"),
-                ));
+                    "Cursor reported a stream error",
+                )));
             }
             _ => {}
         }
@@ -274,9 +285,16 @@ mod tests {
     }
 
     #[test]
-    fn usage_only_is_an_error_not_an_empty_turn() {
-        let body = [usage_frame(10, 0), end_frame()].concat();
-        assert!(decode_upstream_response(&body).is_err());
+    fn usage_only_is_a_refusal_and_an_empty_or_cut_reply_is_a_broken_stream() {
+        for body in [
+            [usage_frame(10, 0), end_frame()].concat(),
+            usage_frame(10, 0),
+        ] {
+            assert_eq!(decode_upstream_response(&body).unwrap_err().status(), 429);
+        }
+        for body in [end_frame(), text_frame("cut off"), Vec::new()] {
+            assert_eq!(decode_upstream_response(&body).unwrap_err().status(), 502);
+        }
     }
 
     #[test]
@@ -290,13 +308,25 @@ mod tests {
     }
 
     #[test]
-    fn invocation_and_stream_errors_are_errors() {
-        assert!(
-            decode_upstream_response(&[invocation_error_frame(3, "boom"), end_frame()].concat())
-                .unwrap_err()
-                .to_string()
-                .contains("boom")
-        );
+    fn in_band_errors_keep_their_connect_status() {
+        let error =
+            decode_upstream_response(&[invocation_error_frame(8, "boom"), end_frame()].concat())
+                .unwrap_err();
+        assert!(error.to_string().contains("boom"), "{error}");
+        assert_eq!(error.status(), 429);
+        for (code, status) in [
+            ("resource_exhausted", 429),
+            ("not_found", 404),
+            ("invalid_argument", 400),
+            ("internal", 502),
+        ] {
+            let body = [stream_error_frame(code, "boom"), end_frame()].concat();
+            assert_eq!(
+                decode_upstream_response(&body).unwrap_err().status(),
+                status,
+                "{code}"
+            );
+        }
     }
 
     #[test]

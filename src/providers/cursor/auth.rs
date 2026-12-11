@@ -128,6 +128,34 @@ pub fn file_store() -> CursorTokenStore<DefaultCursorAuthStore> {
 }
 
 pub fn load_cursor_auth() -> anyhow::Result<Option<CursorAuth>> {
+    // An explicit sign-in (the environment, or `claude-codex cursor login`) is a deliberate
+    // choice and wins.
+    if let Some(auth) = explicit_auth()? {
+        return Ok(Some(auth));
+    }
+    // Otherwise borrow whatever `cursor-agent` or the Grok Build CLI (`grok`, which signs in
+    // with a Cursor session) is already signed in with, so a working CLI is enough and no
+    // second login is needed. An expired borrowed token gives way to the next one; when every
+    // one is expired the first goes back, for the caller to report as expired.
+    let borrowed = borrowed_auths();
+    let fresh = borrowed.iter().position(|auth| !expired(auth));
+    Ok(borrowed.into_iter().nth(fresh.unwrap_or_default()))
+}
+
+/// The sign-in after `source` in `load_cursor_auth`'s order: environment or own login, then
+/// `cursor-agent`, then the Grok Build CLI. What to try when Cursor rejected that one.
+pub fn load_cursor_auth_after(source: &str) -> anyhow::Result<Option<CursorAuth>> {
+    let mut rest = Vec::new();
+    rest.extend(explicit_auth()?);
+    rest.extend(borrowed_auths());
+    let rejected = rest.iter().position(|auth| auth.source == source);
+    Ok(rest
+        .into_iter()
+        .skip(rejected.map_or(usize::MAX, |index| index + 1))
+        .find(|auth| !expired(auth)))
+}
+
+fn explicit_auth() -> anyhow::Result<Option<CursorAuth>> {
     if let Some(token) = env_cursor_token() {
         return Ok(Some(enrich(
             StoredCursorAuth {
@@ -138,14 +166,11 @@ pub fn load_cursor_auth() -> anyhow::Result<Option<CursorAuth>> {
             "environment".to_string(),
         )));
     }
-    // An explicit `claude-codex cursor login` is a deliberate choice and wins.
-    if let Some(auth) = file_store().load_auth()? {
-        return Ok(Some(auth));
-    }
-    // Otherwise borrow whatever `cursor-agent` or the Grok Build CLI (`grok`, which signs
-    // in with a Cursor session) is already signed in with, so a working CLI is enough and
-    // no second login is needed. An expired borrowed token gives way to the next one.
-    let borrowed: Vec<CursorAuth> = [
+    file_store().load_auth()
+}
+
+fn borrowed_auths() -> Vec<CursorAuth> {
+    [
         (cursor_agent_token(), "cursor-agent"),
         (grok_session_token(), "grok"),
     ]
@@ -160,11 +185,11 @@ pub fn load_cursor_auth() -> anyhow::Result<Option<CursorAuth>> {
             source.to_string(),
         ))
     })
-    .collect();
-    let fresh = borrowed
-        .iter()
-        .position(|auth| !matches!(auth.expires, Some(expires) if expires <= now_ms() + 60_000));
-    Ok(borrowed.into_iter().nth(fresh.unwrap_or_default()))
+    .collect()
+}
+
+fn expired(auth: &CursorAuth) -> bool {
+    matches!(auth.expires, Some(expires) if expires <= now_ms() + 60_000)
 }
 
 /// The Cursor session the Grok Build CLI keeps in `$GROK_HOME/auth.json` (default

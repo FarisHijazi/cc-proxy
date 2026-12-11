@@ -2,6 +2,8 @@
 //! Connect framing, auth, model resolution and routing, and the provider end to end against
 //! a mock upstream that replays frames shaped like the live captures in `tests/fixtures/cursor/`.
 
+use axum::response::IntoResponse;
+use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use once_cell::sync::Lazy;
 use std::sync::{Arc, Mutex};
@@ -107,11 +109,39 @@ struct Exchange {
     body: String,
     /// The client frames the mock received: run_request, invoke_model, finish_run.
     request: Vec<Vec<u8>>,
+    /// The bearer token of each `RunInference` call, in order.
+    tokens: Vec<String>,
+}
+
+/// How the mock answers `RunInference`.
+struct Upstream {
+    status: u16,
+    /// Sent as separate body chunks.
+    chunks: Vec<Vec<u8>>,
+    /// Keep the stream open after the last chunk, as a live HTTP/2 stream may.
+    hang: bool,
+    /// Answer any other bearer token with 401, or with its entry in `refused`.
+    accept: Option<&'static str>,
+    refused: Vec<(&'static str, Vec<u8>)>,
 }
 
 /// One request through `CursorProvider` against a mock that serves `AvailableModels`
 /// (a trimmed copy of Cursor's 2026-12-10 catalog) and answers `RunInference` with `reply`.
 async fn exchange(body: serde_json::Value, reply: Vec<u8>) -> Exchange {
+    exchange_with(
+        body,
+        Upstream {
+            status: 200,
+            chunks: vec![reply],
+            hang: false,
+            accept: None,
+            refused: Vec::new(),
+        },
+    )
+    .await
+}
+
+async fn exchange_with(body: serde_json::Value, upstream: Upstream) -> Exchange {
     use axum::{Router, routing::post};
     use claude_codex::provider::{Provider, RequestContext};
     use claude_codex::providers::cursor::CursorProvider;
@@ -128,6 +158,9 @@ async fn exchange(body: serde_json::Value, reply: Vec<u8>) -> Exchange {
     ]});
     let captured: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
     let sink = Arc::clone(&captured);
+    let tokens: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen = Arc::clone(&tokens);
+    let upstream = Arc::new(upstream);
     let app = Router::new()
         .route(
             "/aiserver.v1.AiService/AvailableModels",
@@ -135,22 +168,52 @@ async fn exchange(body: serde_json::Value, reply: Vec<u8>) -> Exchange {
         )
         .route(
             "/aiserver.v1.InferenceService/RunInference",
-            post(move |body: axum::body::Body| async move {
-                let bytes = body.collect().await.unwrap().to_bytes();
-                *sink.lock().unwrap() = ConnectFrameDecoder::new()
-                    .push(&bytes)
-                    .unwrap()
-                    .into_iter()
-                    .map(|frame| frame.payload.to_vec())
-                    .collect();
-                (
-                    [(
-                        axum::http::header::CONTENT_TYPE,
-                        "application/connect+proto",
-                    )],
-                    reply,
-                )
-            }),
+            post(
+                move |headers: axum::http::HeaderMap, body: axum::body::Body| async move {
+                    let token = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .trim_start_matches("Bearer ")
+                        .to_string();
+                    seen.lock().unwrap().push(token.clone());
+                    let bytes = body.collect().await.unwrap().to_bytes();
+                    *sink.lock().unwrap() = ConnectFrameDecoder::new()
+                        .push(&bytes)
+                        .unwrap()
+                        .into_iter()
+                        .map(|frame| frame.payload.to_vec())
+                        .collect();
+                    let refusal = upstream
+                        .refused
+                        .iter()
+                        .find(|(refused, _)| *refused == token)
+                        .map(|(_, reply)| vec![reply.clone()]);
+                    if refusal.is_none() && upstream.accept.is_some_and(|accept| accept != token) {
+                        return (axum::http::StatusCode::UNAUTHORIZED, "unauthenticated")
+                            .into_response();
+                    }
+                    let chunks = refusal
+                        .unwrap_or_else(|| upstream.chunks.clone())
+                        .into_iter()
+                        .map(|chunk| Ok::<_, std::io::Error>(axum::body::Bytes::from(chunk)));
+                    let open = futures_util::stream::iter(chunks);
+                    let body = if upstream.hang {
+                        axum::body::Body::from_stream(open.chain(futures_util::stream::pending()))
+                    } else {
+                        axum::body::Body::from_stream(open)
+                    };
+                    (
+                        axum::http::StatusCode::from_u16(upstream.status).unwrap(),
+                        [(
+                            axum::http::header::CONTENT_TYPE,
+                            "application/connect+proto",
+                        )],
+                        body,
+                    )
+                        .into_response()
+                },
+            ),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mock_url = format!("http://{}", listener.local_addr().unwrap());
@@ -158,6 +221,14 @@ async fn exchange(body: serde_json::Value, reply: Vec<u8>) -> Exchange {
         std::env::set_var("CCP_CURSOR_BASE_URL", &mock_url);
         std::env::set_var("CCP_CURSOR_AUTH_TOKEN", "mock-token");
         std::env::set_var("CCP_CURSOR_CLIENT_VERSION", "0.0.0");
+    }
+    // Never this machine's real cursor-agent or grok sign-ins: a refusal walks on to them.
+    let isolated = std::env::var_os("GROK_HOME").is_none();
+    if isolated {
+        unsafe {
+            std::env::set_var("XDG_CONFIG_HOME", "/nonexistent/cursor-test");
+            std::env::set_var("GROK_HOME", "/nonexistent/cursor-test");
+        }
     }
     let _handle = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let ctx = RequestContext {
@@ -183,13 +254,19 @@ async fn exchange(body: serde_json::Value, reply: Vec<u8>) -> Exchange {
         std::env::remove_var("CCP_CURSOR_BASE_URL");
         std::env::remove_var("CCP_CURSOR_AUTH_TOKEN");
         std::env::remove_var("CCP_CURSOR_CLIENT_VERSION");
+        if isolated {
+            std::env::remove_var("XDG_CONFIG_HOME");
+            std::env::remove_var("GROK_HOME");
+        }
     }
     let request = captured.lock().unwrap().clone();
+    let tokens = tokens.lock().unwrap().clone();
     Exchange {
         status,
         retry_after,
         body: String::from_utf8_lossy(&bytes).into_owned(),
         request,
+        tokens,
     }
 }
 
@@ -341,7 +418,8 @@ async fn failures_are_errors_never_empty_turns() {
     for (reply, status) in [
         (limited, 429),
         (unknown, 400),
-        ([usage_frame(10, 0), end_frame()].concat(), 502),
+        // How Cursor answers a model it will not serve (2026-12-10): usage and nothing else.
+        ([usage_frame(10, 0), end_frame()].concat(), 429),
         (text_frame("cut off"), 502),
     ] {
         for stream in [false, true] {
@@ -353,4 +431,115 @@ async fn failures_are_errors_never_empty_turns() {
             }
         }
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[allow(clippy::await_holding_lock)]
+async fn an_http_404_is_an_unknown_model_not_a_gateway_error() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let result = exchange_with(
+        hello("cursor:composer-2.5", false),
+        Upstream {
+            status: 404,
+            chunks: vec![b"404 page not found".to_vec()],
+            hang: false,
+            accept: None,
+            refused: Vec::new(),
+        },
+    )
+    .await;
+    assert_eq!(result.status, 400, "{}", result.body);
+    assert!(result.body.contains("is not supported"), "{}", result.body);
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[allow(clippy::await_holding_lock)]
+async fn a_rejected_token_gives_way_to_the_next_sign_in() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let result = with_borrowed_sign_ins(Vec::new()).await;
+    assert_eq!(result.status, 200, "{}", result.body);
+    assert_eq!(result.tokens, ["mock-token", "agent-token", "grok-token"]);
+}
+
+/// A spent account (usage limit at the END frame, or a usage-only turn) is another account's
+/// turn: the sign-ins can belong to different Cursor accounts.
+#[tokio::test(flavor = "current_thread")]
+#[allow(clippy::await_holding_lock)]
+async fn a_spent_account_gives_way_to_the_next_sign_in() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let limited = encode_connect_frame(
+        br#"{"error":{"code":"resource_exhausted","message":"ERROR_RATE_LIMITED_CHANGEABLE"}}"#,
+        2,
+    )
+    .to_vec();
+    let result = with_borrowed_sign_ins(vec![
+        ("mock-token", limited),
+        ("agent-token", [usage_frame(10, 0), end_frame()].concat()),
+    ])
+    .await;
+    assert_eq!(result.status, 200, "{}", result.body);
+    assert_eq!(result.tokens, ["mock-token", "agent-token", "grok-token"]);
+}
+
+/// The environment token, then cursor-agent's and the Grok Build CLI's; only grok's serves.
+async fn with_borrowed_sign_ins(refused: Vec<(&'static str, Vec<u8>)>) -> Exchange {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("config");
+    std::fs::create_dir_all(config.join("cursor")).unwrap();
+    std::fs::write(
+        config.join("cursor/auth.json"),
+        r#"{"accessToken": "agent-token"}"#,
+    )
+    .unwrap();
+    let grok = home.path().join("grok");
+    std::fs::create_dir_all(&grok).unwrap();
+    std::fs::write(
+        grok.join("auth.json"),
+        r#"{"cursor::session": {"key": "grok-token"}}"#,
+    )
+    .unwrap();
+    unsafe {
+        std::env::set_var("XDG_CONFIG_HOME", &config);
+        std::env::set_var("GROK_HOME", &grok);
+    }
+    let result = exchange_with(
+        hello("cursor:composer-2.5", false),
+        Upstream {
+            status: 200,
+            chunks: vec![[text_frame("hi"), end_frame()].concat()],
+            hang: false,
+            accept: Some("grok-token"),
+            refused,
+        },
+    )
+    .await;
+    unsafe {
+        std::env::remove_var("XDG_CONFIG_HOME");
+        std::env::remove_var("GROK_HOME");
+    }
+    result
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[allow(clippy::await_holding_lock)]
+async fn the_reply_ends_at_its_end_frame_even_split_across_chunks_on_an_open_stream() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let reply = [text_frame("hi"), end_frame()].concat();
+    let (head, tail) = reply.split_at(reply.len() - 3);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        exchange_with(
+            hello("cursor:composer-2.5", false),
+            Upstream {
+                status: 200,
+                chunks: vec![head.to_vec(), tail.to_vec()],
+                hang: true,
+                accept: None,
+                refused: Vec::new(),
+            },
+        ),
+    )
+    .await
+    .expect("the END frame was not noticed");
+    assert_eq!(result.status, 200, "{}", result.body);
 }

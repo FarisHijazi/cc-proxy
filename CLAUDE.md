@@ -277,10 +277,16 @@ any of the three.
    passthrough drops it. Images go as base64 content parts; a tool result's images ride in the next user message,
    since inside the result they never reached the model (input tokens unchanged, 2026-12-11).
 17. **A RunInference turn ends with an END frame.** The reply is read whole (no live streaming yet) until END; a
-   stream that closes without it, or stays silent for 120 s, is a 502. Only complete tool-call parts (`is_complete`)
-   count: partial parts repeat the call. A reply with no text, thinking or call is a 502, never an empty turn; a
-   Connect `resource_exhausted` (usage limit, `ERROR_RATE_LIMITED_CHANGEABLE`) is a 429 with `retry-after: 60`, so
-   the chain walks on; `not_found` (unknown model) is a 400. The server adds no prompt for composer (190 input
+   stream that closes without it, or stays silent for 120 s, is a 502 (a broken transport). Only complete tool-call
+   parts (`is_complete`) count: partial parts repeat the call. A turn with usage and no text, thinking or call is how
+   Cursor refuses a model it will not serve (2026-12-10): a 429 with `retry-after: 60`, so the chain walks on, END or
+   not; with no usage either it is a 502, never an empty turn. Errors keep their Connect code wherever they arrive
+   (END frame, HTTP body, in-band `stream_error` / `invocation_end`): `resource_exhausted` (usage limit,
+   `ERROR_RATE_LIMITED_CHANGEABLE`) is a 429 with `retry-after: 60`; `not_found` (unknown model, also a bare HTTP 404)
+   and `invalid_argument` are a 400; the rest a 502. A 401/403, or a 429 of either kind, tries the next sign-in
+   (cursor-agent's, then the Grok Build CLI's; they can be different Cursor accounts) before the client hears it. A streaming request holds its status for 20 s (`COMMIT_AFTER`), so an
+   early refusal stays a 429; after that it answers 200 with SSE `: keep-alive` comments every 5 s until the whole
+   message, or an `error` event, is ready. The server adds no prompt for composer (190 input
    tokens for a two-line request); grok-4.7 bills about 1.2k more. `x-cursor-client-version` must end in `-agent-host`
    (the default since 2026-12-11): a cursor-agent `cli-<date>-<hash>` gets `permission_denied`. Fixtures: `tests/fixtures/cursor/` (the
    `run_ready` frame, which carries the account's user rules, is stripped).
