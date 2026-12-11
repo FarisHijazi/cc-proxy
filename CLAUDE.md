@@ -296,7 +296,11 @@ any of the three.
    only thinking: a 5 s window cut gemini off mid-thought before its edit call. Only while an exec waits on Claude Code
    (Cursor waits forever then) does the turn end, 2 s after the last frame so parallel calls arrive. Otherwise the client
    waits up to 60 s per silent gap, since Cursor thinks for seconds on a large prompt
-   (517 KB answered in 18 s, 2026-12-09); no output at all is a 502, never an empty turn. kv frames are not model output.
+   (517 KB answered in 18 s, 2026-12-09); no output at all is never an empty turn. Model output is text, thinking or a
+   tool call only: usage, session and END frames do not count. A stream that ends without an END frame is a 502. A turn
+   Cursor ends itself with usage and nothing else is a 429 (`retry-after: 60`), so the chain walks on and the target cools
+   down: that is how Cursor answers a model it will not serve (2026-12-10, every non-Composer model for an hour, in 0.6 s,
+   with no error in the stream). kv frames are not model output.
    `docs/devlog/claude_20261209-cursor-large-prompts.md` (plain path).
 
 18. **`agy-api` traps** (all measured live on 2026-12-07 against the endpoint agy 1.5.24 uses;
