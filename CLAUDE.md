@@ -652,7 +652,11 @@ plus the Coding plan windows (`api.kimi.com/coding/v1/usages`) with the Kimi log
 `scripts/account_keyed_quota.py` reads Z.ai (`api.z.ai/api/monitor/usage/quota/limit`) and MiniMax
 (`api.minimax.io/v1/token_plan/remains`) plan windows with the router's vendor key. The `cursor` card reads the login
 its backend uses (`account_cursor_quota.backend_token`); borrowed from cursor-agent, it shares that card's snapshot.
-Every meter shows what is left; a window without a limit shows remaining as unknown. gemini-web-api, grok and local
+`scripts/account_grok_quota.py` reads the Grok Build CLI's plan (`grok usage`): grok 2.0.15 signs in with a Cursor
+session (`$GROK_HOME/auth.json`, `cursor::session.key`) and reads the same DashboardService RPCs, so it reuses
+`account_cursor_quota` and shows `totalPercentUsed` as "Monthly" (mitmproxy-measured 2026-12-11). That is the CLI's
+login, not the proxy's own `grok` login (auth.x.ai), which has no measured usage endpoint.
+Every meter shows what is left; a window without a limit shows remaining as unknown. gemini-web-api and local
 expose no quota: their cards say why. `/v1/models` exposes `provider_catalog`; the dashboard consumes its identities.
 `src/fallback.rs` owns Kimi equivalence policy in both directions. Provider ordering stays in fallback chains.
 `scripts/account_remote_links.py` links each session to HQ (cchq) and its claude.ai mirror (`--hq`/`--hq-public-url`
