@@ -49,7 +49,7 @@ changes made on top of it.
 ## Invariants to preserve
 
 - The Anthropic passthrough stays byte-exact for native traffic. It drops unsigned
-  `thinking` and proxy-signed `thinking` (Codex, Kimi, Gemini/local, Cursor CLI, agy, agy-api, Z.ai),
+  `thinking` and proxy-signed `thinking` (Codex, Kimi, Gemini/local, Cursor and Cursor CLI, agy, agy-api, Z.ai),
   removing an assistant turn left empty. Genuine Anthropic signed and redacted
   thinking stays untouched. Only a changed body is reserialized.
 - Private reasoning is never converted to visible assistant text. Cross-provider
@@ -79,8 +79,8 @@ changes made on top of it.
   targets return 429; synthetic exhaustion names the document capability constraint, not
   global provider exhaustion. Real upstream errors and retry headers remain unchanged.
   Gemini/local
-  move tool-result images into the following user image parts; Cursor API takes
-  base64 selected images, while Cursor CLI and agy take text only. agy-api sends them
+  move tool-result images into the following user image parts, and so does the Cursor API
+  (base64 image parts), while Cursor CLI and agy take text only. agy-api sends them
   as inline data after the function responses. Grok retains its
   explicitly configured image policy. Do not infer model-specific vision or tool
   support from a provider's request format. `tests/history_translation.rs` covers

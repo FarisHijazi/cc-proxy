@@ -9,8 +9,6 @@ pub mod response;
 pub mod sse;
 #[cfg(test)]
 pub(crate) mod test_frames;
-pub mod tool_bridge;
-pub mod tool_use_xml;
 
 use async_trait::async_trait;
 use axum::Json;
@@ -30,16 +28,12 @@ use crate::providers::cursor::auth::{
 };
 use crate::providers::cursor::client::CursorHttpClient;
 use crate::providers::cursor::model::resolve_cursor_model;
-use crate::providers::cursor::request::render_cursor_prompt;
-use crate::providers::cursor::response::{
-    CursorDecodeError, RequestTools, decode_cursor_upstream, decode_upstream_response,
-};
+use crate::providers::cursor::request::translate_request;
+use crate::providers::cursor::response::{CursorDecodeError, decode_upstream_response};
 
-// ---------------------------------------------------------------------------
-// Provider
-// ---------------------------------------------------------------------------
-
-/// With a configured Messages broker every inference path goes through it.
+/// A plain model on Cursor's `RunInference`: Claude Code's tools go upstream verbatim and
+/// structured calls come back as `tool_use`. With a configured Messages broker every
+/// inference path goes through it instead.
 pub struct CursorProvider {
     broker: Option<Result<messages::Broker, String>>,
 }
@@ -56,12 +50,77 @@ impl CursorProvider {
             broker: messages::from_env(),
         }
     }
+
+    /// The whole reply as Anthropic SSE, plus the resolved model id.
+    async fn buffered_sse(
+        &self,
+        body: &MessagesRequest,
+        ctx: &RequestContext,
+        message_id: &str,
+    ) -> Result<(Vec<u8>, String), ProviderError> {
+        let invalid = |message: String| {
+            ProviderError::new(
+                StatusCode::BAD_REQUEST,
+                ProviderErrorKind::InvalidRequest,
+                message,
+            )
+        };
+        let request = translate_request(body).map_err(|error| invalid(error.to_string()))?;
+        let model = body.model.clone().unwrap_or_else(|| "cursor".to_string());
+        let resolved = resolve_cursor_model(&model)
+            .map_err(|error| invalid(format!("Model \"{model}\" is not supported: {error}")))?;
+        // RunInference is a plain model: Cursor no longer enforces a read-only mode, so the
+        // caller's own tool permissions are all there is. The broker refuses them the same way.
+        if resolved.mode != model::CursorAgentMode::Agent {
+            return Err(invalid(
+                "ask and plan modes are not supported by the Cursor model API; use cursor:<id>, \
+                 with client-side tool permissions"
+                    .to_string(),
+            ));
+        }
+        if let Some(monitor) = ctx.monitor.as_ref() {
+            monitor.model_resolved(&ctx.req_id, &resolved.model_id);
+        }
+        let auth = load_cursor_auth()
+            .map_err(|error| unauthorized(format!("Cursor auth failed: {error}")))?
+            .ok_or_else(|| unauthorized(missing_auth_message()))?;
+        if matches!(auth.expires, Some(expires) if expires <= now_ms() + 60_000) {
+            return Err(unauthorized(expired_auth_message(&auth)));
+        }
+        if let Some(traffic) = ctx.traffic.as_ref() {
+            traffic.write_json("020-upstream-request", &serde_json::json!(&request));
+        }
+        if let Some(monitor) = ctx.monitor.as_ref() {
+            monitor.upstream_started(&ctx.req_id);
+        }
+        let upstream = CursorHttpClient::new()
+            .run_inference(&auth.access_token, &request, &model)
+            .await
+            .map_err(cursor_provider_error)?;
+        if let Some(traffic) = ctx.traffic.as_ref() {
+            traffic.write_bytes("032-upstream-response-body.bin", &upstream);
+        }
+        let events =
+            decode_upstream_response(&upstream).map_err(|error| decode_error(error, &model))?;
+        let sse = sse::frame_cursor_stream(&events, message_id, &model);
+        if let Some(monitor) = ctx.monitor.as_ref() {
+            let (input_tokens, output_tokens) = usage_from_anthropic_sse(&sse);
+            monitor.stream_progress(
+                &ctx.req_id,
+                sse.len() as u64,
+                String::from_utf8_lossy(&sse).matches("event:").count() as u64,
+                input_tokens,
+                output_tokens,
+            );
+        }
+        Ok((sse, resolved.model_id))
+    }
 }
 
 #[async_trait]
 impl Provider for CursorProvider {
-    /// Signed in through this proxy, or borrowing the Cursor CLI's session —
-    /// either is enough, so a working `cursor-agent login` needs no second login.
+    /// Signed in through this proxy, or borrowing the Cursor CLI's or Grok Build CLI's
+    /// session: any is enough, so a working CLI login needs no second login.
     fn availability(&self) -> crate::provider::Availability {
         match &self.broker {
             Some(Ok(broker)) => return broker.availability(),
@@ -93,113 +152,36 @@ impl Provider for CursorProvider {
             Some(Err(error)) => return messages::config_error(error),
             None => {}
         }
-        let prompt = match render_cursor_prompt(&body) {
-            Ok(prompt) => prompt,
-            Err(error) => {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    error.to_string(),
-                );
-            }
+        let message_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
+        let model = body.model.clone().unwrap_or_else(|| "cursor".to_string());
+        let sse = match self.buffered_sse(&body, &ctx, &message_id).await {
+            Ok((sse, _)) => sse,
+            Err(error) => return error_response(&error),
         };
-        let message_id = format!("msg_{}", uuid::Uuid::new_v4().to_string().replace('-', ""));
-        let want_stream = body.stream;
-        let model = body.model.as_deref().unwrap_or("cursor");
-
-        let resolved = resolve_cursor_model(model);
-        if let Err(e) = resolved {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                format!("Model \"{model}\" is not supported: {e}"),
-            );
-        }
-
-        let auth = match load_cursor_auth() {
-            Ok(Some(auth)) => auth,
-            Ok(None) => {
-                return json_error(
-                    StatusCode::UNAUTHORIZED,
-                    "authentication_error",
-                    missing_auth_message(),
-                );
-            }
-            Err(err) => {
-                return json_error(
-                    StatusCode::UNAUTHORIZED,
-                    "authentication_error",
-                    format!("Cursor auth failed: {err}"),
-                );
-            }
-        };
-
-        if matches!(auth.expires, Some(expires) if expires <= now_ms() + 60_000) {
-            return json_error(
-                StatusCode::UNAUTHORIZED,
-                "authentication_error",
-                expired_auth_message(&auth),
-            );
-        }
-
-        let token = auth.access_token;
-
-        let images = request::cursor_selected_images(&body);
-        let tools = RequestTools::of(&body);
-
-        let client = CursorHttpClient::new();
-        if let Some(monitor) = ctx.monitor.as_ref() {
-            monitor.upstream_started(&ctx.req_id);
-        }
-        let upstream = match client
-            .run_agent(&token, &prompt, model, &images, &tools)
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                return map_cursor_error_to_response(&e);
-            }
-        };
-        if let Some(traffic) = ctx.traffic.as_ref() {
-            traffic.write_bytes("032-upstream-response-body.bin", &upstream.body);
-        }
-        if let Some(err) = model_not_found(&upstream) {
-            return map_cursor_decode_error_to_response(&err, model);
-        }
-
-        if want_stream {
-            let sse_bytes = sse::frame_cursor_stream(&upstream, &message_id, model, &tools);
-            if let Some(monitor) = ctx.monitor.as_ref() {
-                let (input_tokens, output_tokens) = usage_from_anthropic_sse(&sse_bytes);
-                monitor.stream_progress(
-                    &ctx.req_id,
-                    sse_bytes.len() as u64,
-                    count_sse_events(&sse_bytes),
-                    input_tokens,
-                    output_tokens,
-                );
-            }
+        if body.stream {
             let headers = [
                 (http::header::CONTENT_TYPE, "text/event-stream"),
                 (http::header::CACHE_CONTROL, "no-cache"),
-                (http::header::CONNECTION, "keep-alive"),
             ];
-            (headers, sse_bytes).into_response()
-        } else {
-            match decode_cursor_upstream(&upstream, &message_id, model, &tools) {
-                Ok(json) => {
-                    if let Some(monitor) = ctx.monitor.as_ref() {
-                        monitor.usage_updated(
-                            &ctx.req_id,
-                            json.pointer("/usage/input_tokens").and_then(|v| v.as_u64()),
-                            json.pointer("/usage/output_tokens")
-                                .and_then(|v| v.as_u64()),
-                        );
-                    }
-                    (StatusCode::OK, Json(json)).into_response()
+            return (headers, sse).into_response();
+        }
+        match crate::anthropic::accumulate_response(&sse, &message_id, &model) {
+            Ok(json) => {
+                if let Some(monitor) = ctx.monitor.as_ref() {
+                    monitor.usage_updated(
+                        &ctx.req_id,
+                        json.pointer("/usage/input_tokens").and_then(|v| v.as_u64()),
+                        json.pointer("/usage/output_tokens")
+                            .and_then(|v| v.as_u64()),
+                    );
                 }
-                Err(e) => map_cursor_decode_error_to_response(&e, model),
+                (StatusCode::OK, Json(json)).into_response()
             }
+            Err(error) => json_error(
+                StatusCode::BAD_GATEWAY,
+                "api_error",
+                format!("Accumulation error: {error}"),
+            ),
         }
     }
 
@@ -209,17 +191,14 @@ impl Provider for CursorProvider {
             Some(Err(error)) => return messages::config_error(error),
             None => {}
         }
-        let prompt = match render_cursor_prompt(&body) {
-            Ok(prompt) => prompt,
-            Err(error) => {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    error.to_string(),
-                );
-            }
-        };
-        let tokens = (prompt.len() / 4) as u64; // rough estimate
+        if let Err(error) = translate_request(&body) {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                error.to_string(),
+            );
+        }
+        let tokens = crate::providers::kimi::count_tokens::count_tokens(&body);
         if let Some(monitor) = ctx.monitor.as_ref() {
             monitor.usage_updated(&ctx.req_id, Some(tokens), None);
         }
@@ -234,7 +213,7 @@ impl Provider for CursorProvider {
 
     async fn generate_anthropic_stream(
         &self,
-        mut body: MessagesRequest,
+        body: MessagesRequest,
         ctx: RequestContext,
     ) -> Result<Generation, ProviderError> {
         match &self.broker {
@@ -248,96 +227,16 @@ impl Provider for CursorProvider {
             }
             None => {}
         }
-        let prompt = render_cursor_prompt(&body).map_err(|error| {
-            ProviderError::new(
-                StatusCode::BAD_REQUEST,
-                ProviderErrorKind::InvalidRequest,
-                error.to_string(),
-            )
-        })?;
-        body.stream = true;
-        let requested = body.model.clone().unwrap_or_else(|| "cursor".to_string());
-        let resolved = resolve_cursor_model(&requested).map_err(|error| {
-            ProviderError::new(
-                StatusCode::BAD_REQUEST,
-                ProviderErrorKind::InvalidRequest,
-                format!("Model \"{requested}\" is not supported: {error}"),
-            )
-        })?;
-        if let Some(monitor) = ctx.monitor.as_ref() {
-            monitor.model_resolved(&ctx.req_id, &resolved.model_id);
-        }
         let message_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
-        let auth = load_cursor_auth()
-            .map_err(|error| {
-                ProviderError::new(
-                    StatusCode::UNAUTHORIZED,
-                    ProviderErrorKind::Authentication,
-                    format!("Cursor auth failed: {error}"),
-                )
-            })?
-            .ok_or_else(|| {
-                ProviderError::new(
-                    StatusCode::UNAUTHORIZED,
-                    ProviderErrorKind::Authentication,
-                    missing_auth_message(),
-                )
-            })?;
-        if matches!(auth.expires, Some(expires) if expires <= now_ms() + 60_000) {
-            return Err(ProviderError::new(
-                StatusCode::UNAUTHORIZED,
-                ProviderErrorKind::Authentication,
-                expired_auth_message(&auth),
-            ));
-        }
-        let images = request::cursor_selected_images(&body);
-        let tools = RequestTools::of(&body);
+        let (sse, resolved_model) = self.buffered_sse(&body, &ctx, &message_id).await?;
         if let Some(traffic) = ctx.traffic.as_ref() {
-            traffic.write_json(
-                "020-upstream-request",
-                &serde_json::json!({
-                    "model": requested,
-                    "prompt": prompt,
-                    "image_count": images.len(),
-                }),
-            );
-        }
-        if let Some(monitor) = ctx.monitor.as_ref() {
-            monitor.upstream_started(&ctx.req_id);
-        }
-        let upstream = CursorHttpClient::new()
-            .run_agent(&auth.access_token, &prompt, &requested, &images, &tools)
-            .await
-            .map_err(cursor_provider_error)?;
-        if let Some(traffic) = ctx.traffic.as_ref() {
-            traffic.write_bytes("032-upstream-response-body.bin", &upstream.body);
-        }
-        if let Some(err) = model_not_found(&upstream) {
-            return Err(cursor_decode_provider_error(err, &requested));
-        }
-        let bytes = sse::frame_cursor_stream(&upstream, &message_id, &requested, &tools);
-        if let Some(traffic) = ctx.traffic.as_ref() {
-            traffic.write_bytes("050-anthropic-intermediate.sse", &bytes);
-        }
-        if let Some(monitor) = ctx.monitor.as_ref() {
-            let (input_tokens, output_tokens) = usage_from_anthropic_sse(&bytes);
-            monitor.stream_progress(
-                &ctx.req_id,
-                bytes.len() as u64,
-                count_sse_events(&bytes),
-                input_tokens,
-                output_tokens,
-            );
+            traffic.write_bytes("050-anthropic-intermediate.sse", &sse);
         }
         Ok(Generation {
-            body: GenerationBody::BufferedSse(bytes.into()),
-            resolved_model: resolved.model_id,
+            body: GenerationBody::BufferedSse(sse.into()),
+            resolved_model,
         })
     }
-}
-
-fn count_sse_events(bytes: &[u8]) -> u64 {
-    String::from_utf8_lossy(bytes).matches("event:").count() as u64
 }
 
 fn now_ms() -> u64 {
@@ -351,96 +250,70 @@ fn now_ms() -> u64 {
 // Error mapping
 // ---------------------------------------------------------------------------
 
-fn cursor_provider_error(err: client::CursorError) -> ProviderError {
-    let (status, kind) = match err.status {
+fn unauthorized(message: String) -> ProviderError {
+    ProviderError::new(
+        StatusCode::UNAUTHORIZED,
+        ProviderErrorKind::Authentication,
+        message,
+    )
+}
+
+fn status_error(status: u16, message: String, retry_after: Option<String>) -> ProviderError {
+    let (code, kind) = match status {
         401 | 403 => (StatusCode::UNAUTHORIZED, ProviderErrorKind::Authentication),
         429 => (StatusCode::TOO_MANY_REQUESTS, ProviderErrorKind::RateLimit),
         _ => (StatusCode::BAD_GATEWAY, ProviderErrorKind::Api),
     };
-    let mut error = ProviderError::new(status, kind, err.detail.unwrap_or(err.message));
-    if err.status == 429 {
-        error.retry_after = Some(err.retry_after.unwrap_or_else(|| "5".to_string()));
+    let mut error = ProviderError::new(code, kind, message);
+    if status == 429 {
+        error.retry_after = Some(retry_after.unwrap_or_else(|| "60".to_string()));
     }
     error
 }
 
-fn cursor_decode_provider_error(err: CursorDecodeError, model: &str) -> ProviderError {
-    let (status, kind) = match err.status() {
-        Some(401 | 403) => (StatusCode::UNAUTHORIZED, ProviderErrorKind::Authentication),
-        Some(429) => (StatusCode::TOO_MANY_REQUESTS, ProviderErrorKind::RateLimit),
-        Some(404) => {
-            return ProviderError::new(
-                StatusCode::BAD_REQUEST,
-                ProviderErrorKind::InvalidRequest,
-                unknown_model_message(model, &err),
-            );
-        }
-        _ => (StatusCode::BAD_GATEWAY, ProviderErrorKind::Api),
-    };
-    ProviderError::new(status, kind, format!("Response decoding error: {err}"))
-}
-
-/// A 4xx, so fallback stops and the caller sees the bad id instead of another backend's answer.
-fn unknown_model_message(model: &str, err: &CursorDecodeError) -> String {
-    format!(
-        "Model \"{model}\" is not supported: Cursor answered {err}. `cursor-agent --list-models` lists the ids it serves."
+fn cursor_provider_error(err: client::CursorError) -> ProviderError {
+    // A Connect error can also arrive as an HTTP error body holding the END frame's JSON.
+    if let Some(error) = err
+        .detail
+        .as_deref()
+        .and_then(|detail| connect::parse_connect_error(detail.as_bytes()))
+    {
+        return status_error(error.status, error.to_string(), err.retry_after);
+    }
+    status_error(
+        err.status,
+        err.detail.unwrap_or(err.message),
+        err.retry_after,
     )
 }
 
-fn model_not_found(upstream: &client::CursorUpstreamResponse) -> Option<CursorDecodeError> {
-    decode_upstream_response(&upstream.body)
-        .err()
-        .filter(|err| err.status() == Some(404))
-}
-
-fn map_cursor_error_to_response(err: &client::CursorError) -> Response {
-    match err.status {
-        401 | 403 => json_error(
-            StatusCode::UNAUTHORIZED,
-            "authentication_error",
-            err.detail.as_deref().unwrap_or("Authentication failed"),
-        ),
-        429 => {
-            let retry_after = err.retry_after.as_deref().unwrap_or("5");
-            let resp = json_error(
-                StatusCode::TOO_MANY_REQUESTS,
-                "rate_limit_error",
-                &err.message,
-            );
-            let headers = [(http::header::RETRY_AFTER, retry_after)];
-            (headers, resp).into_response()
-        }
-        _ => json_error(
-            StatusCode::BAD_GATEWAY,
-            "api_error",
-            err.detail.as_deref().unwrap_or(&err.message),
-        ),
-    }
-}
-
-fn map_cursor_decode_error_to_response(err: &CursorDecodeError, model: &str) -> Response {
-    match err.status() {
-        Some(404) => json_error(
+/// An unknown model is a 4xx, so fallback stops and the caller sees the bad id instead of
+/// another backend's answer. A usage limit (`resource_exhausted`) is a 429, so the chain walks on.
+fn decode_error(err: CursorDecodeError, model: &str) -> ProviderError {
+    if err.status() == 404 {
+        return ProviderError::new(
             StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            unknown_model_message(model, err),
-        ),
-        Some(401 | 403) => json_error(
-            StatusCode::UNAUTHORIZED,
-            "authentication_error",
-            err.to_string(),
-        ),
-        Some(429) => json_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limit_error",
-            err.to_string(),
-        ),
-        _ => json_error(
-            StatusCode::BAD_GATEWAY,
-            "api_error",
-            format!("Response decoding error: {err}"),
-        ),
+            ProviderErrorKind::InvalidRequest,
+            format!(
+                "Model \"{model}\" is not supported: Cursor answered {err}. `cursor-agent --list-models` lists the ids it serves."
+            ),
+        );
     }
+    status_error(err.status(), format!("Cursor: {err}"), None)
+}
+
+fn error_response(error: &ProviderError) -> Response {
+    let mut response = json_error(error.status, error.error_type(), error.message.clone());
+    if let Some(retry_after) = error
+        .retry_after
+        .as_deref()
+        .and_then(|value| http::HeaderValue::from_str(value).ok())
+    {
+        response
+            .headers_mut()
+            .insert(http::header::RETRY_AFTER, retry_after);
+    }
+    response
 }
 
 // ---------------------------------------------------------------------------

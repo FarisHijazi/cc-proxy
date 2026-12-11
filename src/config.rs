@@ -970,20 +970,9 @@ pub fn cursor_client_version() -> String {
     {
         return version;
     }
-    detect_cursor_agent_version().unwrap_or_else(|| "cli-2026.07.23-e383d2b".to_string())
-}
-
-/// Reads the version from the install path (`.../cursor-agent/versions/<version>/cursor-agent`)
-/// so a request never spawns `cursor-agent`.
-fn detect_cursor_agent_version() -> Option<String> {
-    let path = std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|dir| dir.join("cursor-agent"))
-        .find(|path| path.is_file())?;
-    let resolved = std::fs::canonicalize(path).ok()?;
-    let version = resolved.parent()?.file_name()?.to_str()?;
-    version
-        .starts_with(|c: char| c.is_ascii_digit())
-        .then(|| format!("cli-{version}"))
+    // RunInference answers `permission_denied` unless the version ends in `-agent-host`, as the
+    // Grok Build CLI's agent host sends it (2026-12-11; a cursor-agent `cli-<date>-<hash>` is refused).
+    "cli-2026.12.11-agent-host".to_string()
 }
 
 pub fn cursor_agent_bundle() -> Option<String> {

@@ -1,186 +1,180 @@
-use prost::Message;
+//! Hand-rolled protobuf wire helpers for the few `aiserver.v1` messages RunInference uses.
+//! Field numbers come from the descriptors in the Grok Build CLI's agent host bundle.
 
-// ---------------------------------------------------------------------------
-// Agent client message (request)
-// ---------------------------------------------------------------------------
+use serde_json::Value;
 
-#[derive(Clone, PartialEq, Message)]
-pub struct AgentClientMessage {
-    #[prost(message, optional, tag = "1")]
-    pub run_request: Option<RunRequest>,
-    #[prost(message, optional, tag = "2")]
-    pub client_heartbeat: Option<ClientHeartbeat>,
+fn varint(mut value: u64, out: &mut Vec<u8>) {
+    while value >= 0x80 {
+        out.push(((value as u8) & 0x7f) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
 }
 
-#[derive(Clone, PartialEq, Message)]
-pub struct RunRequest {
-    #[prost(message, optional, tag = "1")]
-    pub conversation_state: Option<ConversationState>,
-    #[prost(message, optional, tag = "2")]
-    pub action: Option<Action>,
-    #[prost(message, optional, tag = "6")]
-    pub mcp_tools: Option<McpTools>,
-    #[prost(string, tag = "7")]
-    pub conversation_id: String,
-    #[prost(message, optional, tag = "8")]
-    pub requested_model: Option<CursorModel>,
-    #[prost(bool, tag = "9")]
-    pub exclude_workspace_context: bool,
-    #[prost(message, repeated, tag = "10")]
-    pub selected_subagent_models: Vec<CursorModelRequest>,
-    #[prost(string, tag = "11")]
-    pub conversation_group_id: String,
-    #[prost(bool, tag = "12")]
-    pub client_supports_inline_images: bool,
+pub fn bytes_field(field: u64, value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(value.len() + 6);
+    varint((field << 3) | 2, &mut out);
+    varint(value.len() as u64, &mut out);
+    out.extend_from_slice(value);
+    out
 }
 
-#[derive(Clone, PartialEq, Message)]
-pub struct ConversationState {
-    #[prost(message, repeated, tag = "1")]
-    pub messages: Vec<ConversationMessage>,
+pub fn string_field(field: u64, value: &str) -> Vec<u8> {
+    bytes_field(field, value.as_bytes())
 }
 
-#[derive(Clone, PartialEq, Message)]
-pub struct ConversationMessage {
-    #[prost(string, tag = "1")]
-    pub role: String,
-    #[prost(string, tag = "2")]
-    pub text: String,
+pub fn varint_field(field: u64, value: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    varint(field << 3, &mut out);
+    varint(value, &mut out);
+    out
 }
 
-#[derive(Clone, PartialEq, Message)]
-pub struct Action {
-    #[prost(message, optional, tag = "1")]
-    pub user_message_action: Option<UserMessageAction>,
+/// `google.protobuf.Value`.
+pub fn value(json: &Value) -> Vec<u8> {
+    match json {
+        Value::Null => varint_field(1, 0),
+        Value::Number(number) => {
+            let mut out = Vec::new();
+            varint((2 << 3) | 1, &mut out);
+            out.extend_from_slice(&number.as_f64().unwrap_or_default().to_le_bytes());
+            out
+        }
+        Value::String(text) => string_field(3, text),
+        Value::Bool(flag) => varint_field(4, u64::from(*flag)),
+        Value::Object(_) => bytes_field(5, &structure(json)),
+        Value::Array(items) => bytes_field(
+            6,
+            &items
+                .iter()
+                .flat_map(|item| bytes_field(1, &value(item)))
+                .collect::<Vec<_>>(),
+        ),
+    }
 }
 
-#[derive(Clone, PartialEq, Message)]
-pub struct UserMessageAction {
-    #[prost(message, optional, tag = "1")]
-    pub user_message: Option<UserMessage>,
+/// `google.protobuf.Struct`; anything but an object is an empty struct.
+pub fn structure(json: &Value) -> Vec<u8> {
+    json.as_object()
+        .into_iter()
+        .flatten()
+        .flat_map(|(key, item)| {
+            let mut entry = string_field(1, key);
+            entry.extend(bytes_field(2, &value(item)));
+            bytes_field(1, &entry)
+        })
+        .collect()
 }
 
-#[derive(Clone, PartialEq, Message)]
-pub struct UserMessage {
-    #[prost(string, tag = "1")]
-    pub text: String,
-    #[prost(string, tag = "2")]
-    pub message_id: String,
-    #[prost(message, optional, tag = "3")]
-    pub selected_context: Option<SelectedContext>,
-    #[prost(string, tag = "4")]
-    pub mode: String,
+pub struct Field<'a> {
+    pub number: u64,
+    /// The payload of a length-delimited field; empty otherwise.
+    pub data: &'a [u8],
+    /// The value of a varint field; 0 otherwise.
+    pub value: u64,
+    pub delimited: bool,
 }
 
-#[derive(Clone, PartialEq, Message)]
-pub struct SelectedContext {
-    #[prost(message, repeated, tag = "1")]
-    pub selected_images: Vec<SelectedImage>,
+fn read_varint(bytes: &[u8]) -> Option<(u64, &[u8])> {
+    let mut value = 0u64;
+    for (index, byte) in bytes.iter().copied().enumerate().take(10) {
+        value |= u64::from(byte & 0x7f) << (7 * index);
+        if byte & 0x80 == 0 {
+            return Some((value, &bytes[index + 1..]));
+        }
+    }
+    None
 }
 
-#[derive(Clone, PartialEq, Message)]
-pub struct McpTools {
-    #[prost(message, repeated, tag = "1")]
-    pub tools: Vec<McpTool>,
+/// The fields of one message; stops at the first malformed one.
+pub fn fields(mut bytes: &[u8]) -> impl Iterator<Item = Field<'_>> {
+    std::iter::from_fn(move || {
+        let (tag, rest) = read_varint(bytes)?;
+        let number = tag >> 3;
+        let (field, rest) = match tag & 7 {
+            0 => {
+                let (value, rest) = read_varint(rest)?;
+                (
+                    Field {
+                        number,
+                        data: &[],
+                        value,
+                        delimited: false,
+                    },
+                    rest,
+                )
+            }
+            1 => (empty(number), rest.get(8..)?),
+            2 => {
+                let (length, rest) = read_varint(rest)?;
+                let length = usize::try_from(length).ok()?;
+                (
+                    Field {
+                        number,
+                        data: rest.get(..length)?,
+                        value: 0,
+                        delimited: true,
+                    },
+                    &rest[length..],
+                )
+            }
+            5 => (empty(number), rest.get(4..)?),
+            _ => return None,
+        };
+        bytes = rest;
+        Some(field)
+    })
 }
 
-#[derive(Clone, PartialEq, Message)]
-pub struct McpTool {
-    #[prost(string, tag = "1")]
-    pub name: String,
-    #[prost(string, tag = "2")]
-    pub description: String,
-    #[prost(string, tag = "3")]
-    pub input_schema: String,
+fn empty(number: u64) -> Field<'static> {
+    Field {
+        number,
+        data: &[],
+        value: 0,
+        delimited: false,
+    }
 }
 
-#[derive(Clone, PartialEq, Message)]
-pub struct ClientHeartbeat {}
-
-#[derive(Clone, PartialEq, Message)]
-pub struct CursorModel {
-    #[prost(string, tag = "1")]
-    pub model_id: String,
-    #[prost(message, repeated, tag = "2")]
-    pub parameters: Vec<ModelParameter>,
+pub fn message(bytes: &[u8], number: u64) -> Option<&[u8]> {
+    fields(bytes)
+        .find(|field| field.number == number && field.delimited)
+        .map(|field| field.data)
 }
 
-#[derive(Clone, PartialEq, Message)]
-pub struct CursorModelRequest {
-    #[prost(string, tag = "1")]
-    pub model_id: String,
-    #[prost(message, repeated, tag = "2")]
-    pub parameters: Vec<ModelParameter>,
+pub fn text(bytes: &[u8], number: u64) -> Option<&str> {
+    std::str::from_utf8(message(bytes, number)?).ok()
 }
 
-#[derive(Clone, PartialEq, Message)]
-pub struct ModelParameter {
-    #[prost(string, tag = "1")]
-    pub id: String,
-    #[prost(string, tag = "2")]
-    pub value: String,
+pub fn number(bytes: &[u8], number: u64) -> Option<u64> {
+    fields(bytes)
+        .find(|field| field.number == number && !field.delimited)
+        .map(|field| field.value)
 }
 
-#[derive(Clone, PartialEq, Message)]
-pub struct SelectedImage {
-    #[prost(string, tag = "1")]
-    pub data: String,
-    #[prost(string, tag = "2")]
-    pub uuid: String,
-    #[prost(string, tag = "3")]
-    pub path: String,
-    #[prost(string, tag = "4")]
-    pub mime_type: String,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
 
-// ---------------------------------------------------------------------------
-// Agent server message (response)
-// ---------------------------------------------------------------------------
+    #[test]
+    fn struct_encoding_matches_the_reference_client_byte_for_byte() {
+        // replay.py's struct_({"city": "Paris"}) and value("ok").
+        assert_eq!(
+            structure(&json!({"city": "Paris"})),
+            b"\n\x0f\n\x04city\x12\x07\x1a\x05Paris"
+        );
+        assert_eq!(value(&json!("ok")), b"\x1a\x02ok");
+        assert_eq!(value(&json!(true)), b"\x20\x01");
+    }
 
-#[derive(Clone, PartialEq, Message)]
-pub struct AgentServerMessage {
-    #[prost(message, optional, tag = "1")]
-    pub interaction_update: Option<InteractionUpdate>,
-    #[prost(message, optional, tag = "3")]
-    pub exec_server_message: Option<ExecServerMessage>,
-}
-
-#[derive(Clone, PartialEq, Message)]
-pub struct InteractionUpdate {
-    #[prost(message, optional, tag = "4")]
-    pub thinking_delta: Option<ThinkingDelta>,
-    #[prost(message, optional, tag = "1")]
-    pub text_delta: Option<TextDelta>,
-    #[prost(message, optional, tag = "14")]
-    pub turn_ended: Option<TurnEnded>,
-}
-
-#[derive(Clone, PartialEq, Message)]
-pub struct ThinkingDelta {
-    #[prost(string, tag = "1")]
-    pub text: String,
-}
-
-#[derive(Clone, PartialEq, Message)]
-pub struct TextDelta {
-    #[prost(string, tag = "1")]
-    pub text: String,
-}
-
-#[derive(Clone, PartialEq, Message)]
-pub struct TurnEnded {
-    #[prost(uint64, tag = "1")]
-    pub input_tokens: u64,
-    #[prost(uint64, tag = "2")]
-    pub output_tokens: u64,
-    #[prost(uint64, tag = "3")]
-    pub cache_read_tokens: u64,
-    #[prost(uint64, tag = "4")]
-    pub cache_write_tokens: u64,
-}
-
-#[derive(Clone, PartialEq, Message)]
-pub struct ExecServerMessage {
-    #[prost(string, optional, tag = "1")]
-    pub notes_session_id: Option<String>,
+    #[test]
+    fn fields_read_back_what_was_written() {
+        let mut bytes = string_field(1, "id");
+        bytes.extend(varint_field(4, 300));
+        bytes.extend(bytes_field(2, &string_field(1, "inner")));
+        assert_eq!(text(&bytes, 1), Some("id"));
+        assert_eq!(number(&bytes, 4), Some(300));
+        assert_eq!(text(message(&bytes, 2).unwrap(), 1), Some("inner"));
+        assert_eq!(message(&bytes, 9), None);
+    }
 }

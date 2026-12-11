@@ -909,7 +909,7 @@ are listed, never on the request path.
 | --- | --- |
 | `anthropic` | always — Claude Code forwards its own subscription credentials |
 | `codex` | the Codex CLI has written `~/.codex/auth.json` |
-| `cursor` | signed in through this proxy, **or** `cursor-agent` is signed in |
+| `cursor` | signed in through this proxy, **or** `cursor-agent` or `grok` is signed in |
 | `agy` | the `agy` binary is on `PATH` or at `~/.local/bin/agy` |
 | `agy-api` | `CCP_AGY_API_LIST=1` and the `agy` CLI's stored login file exists (`CCP_AGY_API_TOKEN_FILE`) |
 | `gemini` | something is listening at `gemini.baseUrl` |
@@ -928,11 +928,15 @@ exists before signing in.
 
 The `cursor` backend prefers its own `claude-codex cursor login`, and otherwise
 borrows the access token `cursor-agent` is already holding (macOS Keychain,
-service `cursor-access-token`). Borrowed, never copied: the CLI refreshes that
-token on its own schedule, so reading it fresh each time keeps the two in step,
-and `cursor-agent logout` takes this backend with it.
+service `cursor-access-token`; `~/.config/cursor/auth.json` elsewhere), then the
+Cursor session the Grok Build CLI keeps in `$GROK_HOME/auth.json` (default
+`~/.grok`, `cursor::session.key`); an expired borrowed token gives way to the next.
+Borrowed, never copied: each CLI refreshes its token on its own schedule, so reading
+it fresh each time keeps them in step, and logging the CLI out takes this backend with it.
 
-One `cursor-agent login` enables the API backend (`composer-2.5`, `cursor-agent`, …).
+One `cursor-agent login` (or `grok` sign-in) enables the API backend (`composer-2.5`,
+`cursor:grok-4.7`, …). It calls Cursor's model API (`InferenceService/RunInference`)
+as a plain model: Claude Code's own tools go upstream and come back as `tool_use`.
 The CLI backend is retired.
 
 ## Subagents on a router model

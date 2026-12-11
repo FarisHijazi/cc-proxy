@@ -142,18 +142,50 @@ pub fn load_cursor_auth() -> anyhow::Result<Option<CursorAuth>> {
     if let Some(auth) = file_store().load_auth()? {
         return Ok(Some(auth));
     }
-    // Otherwise borrow whatever `cursor-agent` is already signed in with, so a
-    // working Cursor CLI is enough and no second login is needed.
-    Ok(cursor_agent_token().map(|token| {
-        enrich(
+    // Otherwise borrow whatever `cursor-agent` or the Grok Build CLI (`grok`, which signs
+    // in with a Cursor session) is already signed in with, so a working CLI is enough and
+    // no second login is needed. An expired borrowed token gives way to the next one.
+    let borrowed: Vec<CursorAuth> = [
+        (cursor_agent_token(), "cursor-agent"),
+        (grok_session_token(), "grok"),
+    ]
+    .into_iter()
+    .filter_map(|(token, source)| {
+        Some(enrich(
             StoredCursorAuth {
-                access_token: token,
+                access_token: token?,
                 refresh_token: None,
                 api_key: None,
             },
-            "cursor-agent".to_string(),
-        )
-    }))
+            source.to_string(),
+        ))
+    })
+    .collect();
+    let fresh = borrowed
+        .iter()
+        .position(|auth| !matches!(auth.expires, Some(expires) if expires <= now_ms() + 60_000));
+    Ok(borrowed.into_iter().nth(fresh.unwrap_or_default()))
+}
+
+/// The Cursor session the Grok Build CLI keeps in `$GROK_HOME/auth.json` (default
+/// `~/.grok`) under `cursor::session.key`. Read-only: never written or refreshed here.
+pub fn grok_session_token() -> Option<String> {
+    let home = std::env::var_os("GROK_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".grok"))
+        })?;
+    grok_session_token_in(&home)
+}
+
+fn grok_session_token_in(home: &std::path::Path) -> Option<String> {
+    let raw = std::fs::read(home.join("auth.json")).ok()?;
+    let auth: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    auth.get("cursor::session")?
+        .get("key")?
+        .as_str()
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
 }
 
 /// The access token `cursor-agent` is holding, if it is signed in.
@@ -467,6 +499,21 @@ mod tests {
     #[test]
     fn auth_returns_none_when_not_set() {
         assert!(env_cursor_token_from(|_| None).is_none());
+    }
+
+    #[test]
+    fn grok_session_is_read_from_grok_home() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("auth.json"),
+            r#"{"cursor::session": {"key": " token-1 ", "refresh_token": "r"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            grok_session_token_in(dir.path()).as_deref(),
+            Some("token-1")
+        );
+        assert_eq!(grok_session_token_in(&dir.path().join("missing")), None);
     }
 
     #[test]
