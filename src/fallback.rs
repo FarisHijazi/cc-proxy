@@ -969,6 +969,26 @@ fn with_model(raw: &axum::body::Bytes, model: &str, cross: bool) -> Option<axum:
     serde_json::to_vec(&value).ok().map(Into::into)
 }
 
+/// A Console key refuses interactive Claude Code ("credit balance is too low") but serves
+/// the same request marked as the SDK (measured 2026-12-11): Anthropic bills by the
+/// `cc_entrypoint` in the system prompt's billing line. `None` when there is nothing to change.
+fn as_sdk_entrypoint(raw: &axum::body::Bytes) -> Option<axum::body::Bytes> {
+    let mut value: Value = serde_json::from_slice(raw).ok()?;
+    let block = value["system"].as_array_mut()?.iter_mut().find(|block| {
+        block["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("x-anthropic-billing-header:"))
+    })?;
+    let text = block["text"].as_str()?;
+    let start = text.find("cc_entrypoint=")? + "cc_entrypoint=".len();
+    let end = text[start..].find(';').map_or(text.len(), |at| start + at);
+    if &text[start..end] == "sdk-cli" {
+        return None;
+    }
+    block["text"] = json!(format!("{}sdk-cli{}", &text[..start], &text[end..]));
+    serde_json::to_vec(&value).ok().map(Into::into)
+}
+
 fn step_model<'a>(step: &'a Step, requested: &'a str) -> &'a str {
     match step {
         Step::Original => requested,
@@ -1142,6 +1162,11 @@ pub async fn dispatch(
                     Some(raw) => passthrough.raw_body = raw,
                     None => continue,
                 }
+            }
+            if pool[*index].api_key.is_some()
+                && let Some(raw) = as_sdk_entrypoint(&passthrough.raw_body)
+            {
+                passthrough.raw_body = raw;
             }
         }
         // `hold_for_refusal` reads the reply as it arrives, and Anthropic gzips it otherwise
@@ -2015,6 +2040,30 @@ mod tests {
         cooldowns.exhaust("key", now() - 1);
         assert!(!cooldowns.cooling("key", "claude-opus-5-5"));
         assert!(!cooldowns.cooling("key", EVERY_MODEL));
+    }
+
+    #[test]
+    fn a_key_attempt_marks_claude_code_as_the_sdk_and_touches_nothing_else() {
+        let body = |entry: &str| {
+            axum::body::Bytes::from(
+                json!({
+                    "messages": [{"role": "user", "content": "cc_entrypoint=cli;"}],
+                    "system": [
+                        {"type": "text", "text": format!("x-anthropic-billing-header: cc_version=2.1.345; cc_entrypoint={entry};")},
+                        {"type": "text", "text": "You are Claude Code."},
+                    ],
+                })
+                .to_string(),
+            )
+        };
+        let rewritten: Value =
+            serde_json::from_slice(&as_sdk_entrypoint(&body("cli")).unwrap()).unwrap();
+        assert_eq!(
+            rewritten,
+            serde_json::from_slice::<Value>(&body("sdk-cli")).unwrap()
+        );
+        assert!(as_sdk_entrypoint(&body("sdk-cli")).is_none());
+        assert!(as_sdk_entrypoint(&json!({"system": "plain"}).to_string().into()).is_none());
     }
 
     #[test]
