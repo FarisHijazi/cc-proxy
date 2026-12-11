@@ -14,7 +14,7 @@ use crate::anthropic::error::json_error;
 use crate::anthropic::schema::MessagesRequest;
 use crate::logging::create_logger;
 use crate::provider::{Availability, CliHandlers, Provider, RequestContext};
-use crate::providers::translate_shared::ProxyReasoning;
+use crate::providers::translate_shared::{ProxyReasoning, public_history_text};
 
 /// One keyed vendor. Its keys are `<config dir>/<name>/api_key`, one per line, tried in order.
 pub struct Vendor {
@@ -241,11 +241,24 @@ impl KeyedProvider {
 }
 
 /// The vendor's own reasoning signatures go back to it unwrapped; `max_tokens` is omitted when unset.
+/// Vendors parse Anthropic's schema strictly (DeepSeek answers 422 to `advisor_20260301`), and none can run
+/// Anthropic's hosted tools, so only the client's own tools go out and a hosted call already in the history
+/// is replayed as its public text.
 fn prepare_request(request: &mut Value, reasoning: ProxyReasoning) {
-    if let Some(object) = request.as_object_mut()
-        && object.get("max_tokens").is_some_and(Value::is_null)
-    {
-        object.remove("max_tokens");
+    if let Some(object) = request.as_object_mut() {
+        if object.get("max_tokens").is_some_and(Value::is_null) {
+            object.remove("max_tokens");
+        }
+        if let Some(tools) = object.get_mut("tools").and_then(Value::as_array_mut) {
+            tools.retain(|tool| {
+                tool.get("type")
+                    .and_then(Value::as_str)
+                    .is_none_or(|kind| kind == "custom")
+            });
+            if tools.is_empty() {
+                object.remove("tools");
+            }
+        }
     }
     let Some(messages) = request.get_mut("messages").and_then(Value::as_array_mut) else {
         return;
@@ -256,6 +269,9 @@ fn prepare_request(request: &mut Value, reasoning: ProxyReasoning) {
         .filter_map(|message| message.get_mut("content")?.as_array_mut())
         .flatten()
     {
+        if let Some(text) = public_history_text(block) {
+            *block = serde_json::json!({ "type": "text", "text": text });
+        }
         if let Some(Value::String(signature)) = block.get_mut("signature")
             && let Some(own) = signature.strip_prefix(prefix)
         {
@@ -545,6 +561,49 @@ mod tests {
             "aa7681f1ff8c44bc"
         );
         assert!(request.get("max_tokens").is_none());
+    }
+
+    #[test]
+    fn only_the_clients_own_tools_go_out_and_hosted_history_is_text() {
+        let call =
+            json!({"type": "server_tool_use", "id": "srvtoolu_1", "name": "advisor", "input": {}});
+        let mut request = json!({"model": "deepseek-v4-pro", "tools": [
+            {"name": "Bash", "description": "run", "input_schema": {"type": "object"}},
+            {"type": "custom", "name": "Read", "description": "read", "input_schema": {"type": "object"}},
+            {"type": "advisor_20260301", "name": "advisor"},
+            {"type": "web_search_20250305", "name": "web_search", "max_uses": 3}
+        ], "messages": [
+            {"role": "assistant", "content": [call.clone()]},
+            {"role": "user", "content": [
+                {"type": "advisor_tool_result", "tool_use_id": "srvtoolu_1", "content": {"encrypted_content": "opaque"}},
+                {"type": "text", "text": "thanks"}
+            ]}
+        ]});
+        prepare_request(&mut request, ProxyReasoning::Deepseek);
+        assert_eq!(
+            request["tools"],
+            json!([
+                {"name": "Bash", "description": "run", "input_schema": {"type": "object"}},
+                {"type": "custom", "name": "Read", "description": "read", "input_schema": {"type": "object"}}
+            ])
+        );
+        assert_eq!(request["messages"][0]["content"][0]["type"], "text");
+        assert!(
+            request["messages"][0]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("srvtoolu_1")
+        );
+        let result = &request["messages"][1]["content"][0];
+        assert_eq!(result["type"], "text");
+        let public = result["text"].as_str().unwrap();
+        assert!(public.contains("srvtoolu_1") && !public.contains("encrypted_content"));
+        assert_eq!(request["messages"][1]["content"][1]["text"], "thanks");
+
+        let mut hosted_only =
+            json!({"tools": [{"type": "advisor_20260301", "name": "advisor"}], "messages": []});
+        prepare_request(&mut hosted_only, ProxyReasoning::Zai);
+        assert!(hosted_only.get("tools").is_none());
     }
 
     #[test]

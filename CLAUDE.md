@@ -240,7 +240,11 @@ any of the three.
    `retrieveUserQuota` for the Gemini group a Starter summary omits) and never refreshes.
 14. **`zai` routes every `glm-*` id and nothing else** (`src/providers/keyed/`, the `ZAI` spec). Z.ai speaks the Messages API, so
    the request is re-serialized from `MessagesRequest` (a fallback substitute's model wins) and sent with only
-   `x-api-key`, `anthropic-version` and `anthropic-beta`: never the caller's `Authorization`. The key is
+   `x-api-key`, `anthropic-version` and `anthropic-beta`: never the caller's `Authorization`. Every keyed vendor
+   gets only the client's own tools (`type` absent or `custom`), and a hosted tool's call or result already in the
+   history goes out as `public_history_text`: the vendors parse Anthropic's schema strictly (DeepSeek answered 422
+   `unknown variant advisor_20260301` on 2026-12-11, which stopped the chain before MiniMax) and none can run
+   Anthropic's hosted tools. The key is
    `<config dir>/zai/api_key` (plain text, mode 600; on ftower a symlink to `~/.config/claude-codex/zai/api_key`),
    base URL `CCP_ZAI_BASE_URL` (default `https://api.z.ai/api/anthropic`). `ZAI_MODELS` is only what is listed:
    the ids Z.ai's `/v1/models` lists and that answered on 2026-11-24. GLM's own thinking signatures are rewritten
