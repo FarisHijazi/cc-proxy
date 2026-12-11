@@ -34,7 +34,7 @@ STRATEGIES = ["session", "prefer", "round-robin", "least-sessions", "fastest"]
 WINDOWS = ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"]
 CACHE_S = 60
 # Equivalence groups travel in a request header, so keep them small. Defaults come from the router (src/fallback.rs).
-TIER_PROVIDERS = ["anthropic", "codex", "cursor", "kimi"]
+TIER_PROVIDERS = ["anthropic", "codex", "cursor", "kimi", "zai", "minimax", "deepseek"]
 MAX_TIERS, MAX_TIER_KEYS, MAX_TIER_BYTES = 24, 16, 8192
 TRIGGERS = ["rate_limit", "auth", "server_error", "model_unavailable"]
 CHAIN_KEY = re.compile(r"\*|[a-z][a-z0-9._-]{0,63}\*?")
