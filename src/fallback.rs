@@ -1367,6 +1367,7 @@ mod tests {
         "local",
         "zai",
         "minimax",
+        "deepseek",
     ];
 
     fn names() -> Vec<String> {
