@@ -236,6 +236,7 @@ fn default_tiers() -> &'static [Tier] {
                     "k3-256k",
                     "glm-",
                     "minimax-",
+                    "deepseek-",
                 ],
                 [
                     ("anthropic", "claude-sonnet-5-5"),
@@ -309,6 +310,7 @@ pub fn defaults() -> Value {
             "kimi": DEFAULT_KIMI,
             "zai": DEFAULT_ZAI,
             "minimax": DEFAULT_MINIMAX,
+            "deepseek": DEFAULT_DEEPSEEK,
         },
         "tiers": default_tiers(),
     })
@@ -331,6 +333,7 @@ const DEFAULT_CODEX: &[&str] = &["codex", "accounts"];
 const DEFAULT_KIMI: &[&str] = &["kimi", "accounts", "codex"];
 const DEFAULT_ZAI: &[&str] = &["zai", "accounts", "codex"];
 const DEFAULT_MINIMAX: &[&str] = &["minimax", "accounts", "codex"];
+const DEFAULT_DEEPSEEK: &[&str] = &["deepseek", "accounts", "codex"];
 
 /// Built-in tier providers retain their provider-target meaning, as do other backend
 /// names that are not routable model ids. `cursor-cli` remains a literal model.
@@ -370,6 +373,7 @@ fn chain(
         (None, None) if family == "kimi" => DEFAULT_KIMI.to_vec(),
         (None, None) if family == "zai" => DEFAULT_ZAI.to_vec(),
         (None, None) if family == "minimax" => DEFAULT_MINIMAX.to_vec(),
+        (None, None) if family == "deepseek" => DEFAULT_DEEPSEEK.to_vec(),
         (None, None) => Vec::new(),
     };
     let tier = policy.tier(model);
@@ -1363,6 +1367,7 @@ mod tests {
         "local",
         "zai",
         "minimax",
+        "deepseek",
     ];
 
     fn names() -> Vec<String> {

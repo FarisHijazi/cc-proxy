@@ -18,10 +18,11 @@ pub enum ProxyReasoning {
     AgyApi,
     Zai,
     Minimax,
+    Deepseek,
 }
 
 impl ProxyReasoning {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Codex,
         Self::Kimi,
         Self::Gemini,
@@ -30,6 +31,7 @@ impl ProxyReasoning {
         Self::AgyApi,
         Self::Zai,
         Self::Minimax,
+        Self::Deepseek,
     ];
 
     pub const fn prefix(self) -> &'static str {
@@ -42,6 +44,7 @@ impl ProxyReasoning {
             Self::AgyApi => "ccp:agy-api:v1:",
             Self::Zai => "ccp:zai:v1:",
             Self::Minimax => "ccp:minimax:v1:",
+            Self::Deepseek => "ccp:deepseek:v1:",
         }
     }
 

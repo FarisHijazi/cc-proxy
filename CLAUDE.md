@@ -89,7 +89,7 @@ Claude Code subscription, the Codex CLI login, `cursor-agent login`, a
 signed-in Google account. Before adding a backend, check it can work without a
 per-token-billed key — if it cannot, it does not belong here. The owner explicitly authorized
 Moonshot Open Platform API-key use for Kimi on 2026-11-19, a Z.ai API key for GLM (`zai`) on 2026-11-24, and a
-MiniMax Coding Plan key (`minimax`) on 2026-12-08;
+MiniMax Coding Plan key (`minimax`) on 2026-12-08, a DeepSeek API key (`deepseek`) and a second Z.ai key on 2026-12-10;
 these are the only vendor-key exceptions.
 On 2026-11-23 the owner also authorized one Anthropic Console API key as a pool member tried before
 the subscriptions; the proxy's own monthly budget stops it before Anthropic does (quota fallback paragraph).
@@ -119,7 +119,7 @@ that over duplicating per-backend logic.
 | `cursor-cli` | the `cursor-agent` binary | none — reuses the CLI's |
 | `agy` | the Antigravity `agy` binary | none — reuses the CLI's |
 | `agy-api` | Antigravity's Cloud Code endpoint over HTTPS | reads and refreshes the `agy` CLI's stored session; the OAuth client comes from `CCP_AGY_API_CLIENT_ID` / `_SECRET` |
-| `zai`, `minimax` | the vendor's Anthropic-compatible Messages API | API key file `<name>/api_key` |
+| `zai`, `minimax`, `deepseek` | the vendor's Anthropic-compatible Messages API | API key file `<name>/api_key`, one key per line |
 
 ## What this fork adds
 
@@ -256,6 +256,12 @@ any of the three.
    `ccp:minimax:v1:<sig>`. MiniMax puts its error code at the end of `error.message` (`... (1008)`), not in
    `error.code`; the key, balance, plan-window and plan-model codes listed in `MINIMAX.unusable_codes` and any 401-403 become the same generic 429, chain `minimax, accounts, codex`
    in the sonnet-luna tier. A new keyed vendor is one more `Vendor` static plus its `ProxyReasoning` variant.
+   `deepseek` is the third (`DEEPSEEK`): every `deepseek-` id, base URL `CCP_DEEPSEEK_BASE_URL` (default
+   `https://api.deepseek.com/anthropic`), chain `deepseek, accounts, codex`; listed ids answered on 2026-12-11.
+   Any keyed vendor's `api_key` file may hold several keys, one per line: a key whose reply becomes the generic
+   429 (bad key, spent plan or balance, rate limit) hands the same request to the next line, and the last key's
+   429 reaches the chain. Before 2026-12-11 the whole file was one key, so an older router reads two lines as one
+   broken key: deploy the router before adding a line.
 
 16. **The `cursor` backend maps only structured native tool calls.** Free-form assistant XML remains text, never execution.
    History uses plain previous-call/result records rather than XML call syntax. `response.rs` maps each

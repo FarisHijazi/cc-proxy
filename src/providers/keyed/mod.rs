@@ -1,4 +1,4 @@
-//! API-key vendors that serve the Anthropic Messages API themselves (Z.ai GLM, MiniMax):
+//! API-key vendors that serve the Anthropic Messages API themselves (Z.ai GLM, MiniMax, DeepSeek):
 //! the request is relayed as JSON with only the vendor's key attached. The caller's Claude
 //! credentials, cookies and session headers never leave the proxy.
 
@@ -16,7 +16,7 @@ use crate::logging::create_logger;
 use crate::provider::{Availability, CliHandlers, Provider, RequestContext};
 use crate::providers::translate_shared::ProxyReasoning;
 
-/// One keyed vendor. Its key is `<config dir>/<name>/api_key`.
+/// One keyed vendor. Its keys are `<config dir>/<name>/api_key`, one per line, tried in order.
 pub struct Vendor {
     pub name: &'static str,
     /// The company, in key and connection messages.
@@ -81,7 +81,19 @@ pub static MINIMAX: Vendor = Vendor {
     ],
 };
 
-pub const VENDORS: [&Vendor; 2] = [&ZAI, &MINIMAX];
+/// Ids DeepSeek's `/models` listed and that answered on 2026-12-11.
+pub static DEEPSEEK: Vendor = Vendor {
+    name: "deepseek",
+    vendor: "DeepSeek",
+    label: "DeepSeek",
+    default_base_url: "https://api.deepseek.com/anthropic",
+    base_url_env: "CCP_DEEPSEEK_BASE_URL",
+    models: &["deepseek-v4-pro", "deepseek-flash"],
+    reasoning: ProxyReasoning::Deepseek,
+    unusable_codes: &[],
+};
+
+pub const VENDORS: [&Vendor; 3] = [&ZAI, &MINIMAX, &DEEPSEEK];
 
 /// Cooldown for a rejected key, a spent balance or a model outside the plan.
 const UNUSABLE_RETRY_AFTER: &str = "300";
@@ -92,14 +104,19 @@ impl Vendor {
         crate::paths::vendor_api_key_file(&crate::paths::DirResolverEnv::default(), self.name)
     }
 
-    fn api_key(&self) -> Option<String> {
-        read_key(&self.key_path())
+    fn api_keys(&self) -> Vec<String> {
+        read_keys(&self.key_path())
     }
 }
 
-fn read_key(path: &std::path::Path) -> Option<String> {
-    let key = std::fs::read_to_string(path).ok()?.trim().to_string();
-    (!key.is_empty()).then_some(key)
+fn read_keys(path: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 pub struct KeyedProvider {
@@ -125,9 +142,10 @@ impl KeyedProvider {
 
     async fn relay(&self, path: &str, body: MessagesRequest, ctx: RequestContext) -> Response {
         let vendor = self.vendor;
-        let Some(key) = vendor.api_key() else {
+        let keys = vendor.api_keys();
+        if keys.is_empty() {
             return unusable(&format!("no {} API key is configured", vendor.vendor));
-        };
+        }
         let mut request = match serde_json::to_value(&body) {
             Ok(value) => value,
             Err(error) => {
@@ -144,34 +162,47 @@ impl KeyedProvider {
         }
         let headers = ctx.passthrough.as_ref().map(|p| &p.headers);
         let header = |name: &str| headers.and_then(|h| h.get(name)).cloned();
-        let mut outgoing = self
-            .client
-            .post(format!("{}{path}", self.base_url))
-            .header("x-api-key", key)
-            .header(
-                "anthropic-version",
-                header("anthropic-version").unwrap_or(HeaderValue::from_static("2023-06-01")),
-            )
-            .json(&request);
-        if let Some(beta) = header("anthropic-beta") {
-            outgoing = outgoing.header("anthropic-beta", beta);
-        }
-        let upstream = match outgoing.send().await {
-            Ok(response) => response,
-            Err(_) => {
-                return json_error(
-                    StatusCode::BAD_GATEWAY,
-                    "api_error",
-                    format!("{} upstream connection failed", vendor.vendor),
-                );
+        let mut upstream = None;
+        for (index, key) in keys.iter().enumerate() {
+            let mut outgoing = self
+                .client
+                .post(format!("{}{path}", self.base_url))
+                .header("x-api-key", key)
+                .header(
+                    "anthropic-version",
+                    header("anthropic-version").unwrap_or(HeaderValue::from_static("2023-06-01")),
+                )
+                .json(&request);
+            if let Some(beta) = header("anthropic-beta") {
+                outgoing = outgoing.header("anthropic-beta", beta);
             }
+            let reply = match outgoing.send().await {
+                Ok(response) => response,
+                Err(_) => {
+                    return json_error(
+                        StatusCode::BAD_GATEWAY,
+                        "api_error",
+                        format!("{} upstream connection failed", vendor.vendor),
+                    );
+                }
+            };
+            let status = reply.status();
+            if status.is_success() {
+                upstream = Some(reply);
+                break;
+            }
+            let retry_after = reply.headers().get(http::header::RETRY_AFTER).cloned();
+            let text = reply.text().await.unwrap_or_default();
+            let error = upstream_error(vendor, status, &text, retry_after, &ctx.req_id);
+            let next_key = index + 1 < keys.len();
+            if !(next_key && error.status() == StatusCode::TOO_MANY_REQUESTS) {
+                return error;
+            }
+        }
+        let Some(upstream) = upstream else {
+            return unusable(&format!("no {} API key answered", vendor.vendor));
         };
         let status = upstream.status();
-        if !status.is_success() {
-            let retry_after = upstream.headers().get(http::header::RETRY_AFTER).cloned();
-            let text = upstream.text().await.unwrap_or_default();
-            return upstream_error(vendor, status, &text, retry_after, &ctx.req_id);
-        }
         let content_type = upstream
             .headers()
             .get(http::header::CONTENT_TYPE)
@@ -477,7 +508,7 @@ impl CliHandlers for Vendor {
     }
     fn status(&self) -> anyhow::Result<()> {
         println!("Key path: {}", self.key_path().display());
-        println!("Configured: {}", self.api_key().is_some());
+        println!("Keys configured: {}", self.api_keys().len());
         Ok(())
     }
     fn logout(&self) -> anyhow::Result<()> {
@@ -713,10 +744,81 @@ mod tests {
             crate::paths::vendor_api_key_file(&deps, MINIMAX.name),
             dir.join("minimax").join("api_key")
         );
-        std::fs::write(&path, "  secret-value\n").unwrap();
-        assert_eq!(read_key(&path).as_deref(), Some("secret-value"));
+        std::fs::write(&path, "  secret-value\n\n second \n").unwrap();
+        assert_eq!(read_keys(&path), ["secret-value", "second"]);
         std::fs::write(&path, "\n").unwrap();
-        assert_eq!(read_key(&path), None);
+        assert!(read_keys(&path).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    static SPARE: Vendor = Vendor {
+        name: "spare-key-test",
+        vendor: "Spare",
+        label: "Spare",
+        default_base_url: "",
+        base_url_env: "CCP_SPARE_KEY_TEST_BASE_URL",
+        models: &["spare-1"],
+        reasoning: ProxyReasoning::Zai,
+        unusable_codes: &["1113"],
+    };
+
+    /// A spent first key hands the same request to the next key; the last key's refusal is the reply.
+    #[tokio::test]
+    async fn a_spent_key_hands_over_to_the_next_key_in_the_file() {
+        use axum::{Json, Router, http::HeaderMap, routing::post};
+        let app = Router::new().route(
+            "/v1/messages",
+            post(|headers: HeaderMap| async move {
+                match headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
+                    Some("good") => (
+                        StatusCode::OK,
+                        Json(json!({"type": "message", "content": []})),
+                    ),
+                    _ => (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!({"error": {"code": "1113", "message": "balance"}})),
+                    ),
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(SPARE.name)).unwrap();
+        let key_file = dir.path().join(SPARE.name).join("api_key");
+        // SAFETY: tests run single-threaded (CLAUDE.md, Build and test).
+        unsafe {
+            std::env::set_var("CCP_CONFIG_DIR", dir.path());
+            std::env::set_var(SPARE.base_url_env, format!("http://{addr}"));
+        }
+        let provider = KeyedProvider::new(&SPARE);
+        let request: MessagesRequest = serde_json::from_value(json!({
+            "model": "spare-1", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        let context = || RequestContext {
+            req_id: "r".into(),
+            session_id: None,
+            session_seq: None,
+            provider: SPARE.name.into(),
+            traffic: None,
+            monitor: None,
+            passthrough: None,
+        };
+        std::fs::write(&key_file, "spent\ngood\n").unwrap();
+        let reply = provider.handle_messages(request.clone(), context()).await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        std::fs::write(&key_file, "spent\nspent\n").unwrap();
+        let reply = provider.handle_messages(request, context()).await;
+        assert_eq!(reply.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            reply.headers()[http::header::RETRY_AFTER],
+            UNUSABLE_RETRY_AFTER
+        );
+        unsafe {
+            std::env::remove_var("CCP_CONFIG_DIR");
+            std::env::remove_var(SPARE.base_url_env);
+        }
     }
 }

@@ -34,7 +34,7 @@ STRATEGIES = ["session", "prefer", "round-robin", "least-sessions", "fastest"]
 WINDOWS = ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"]
 CACHE_S = 60
 # Equivalence groups travel in a request header, so keep them small. Defaults come from the router (src/fallback.rs).
-TIER_PROVIDERS = ["anthropic", "codex", "cursor", "kimi"]
+TIER_PROVIDERS = ["anthropic", "codex", "cursor", "kimi", "zai", "minimax", "deepseek"]
 MAX_TIERS, MAX_TIER_KEYS, MAX_TIER_BYTES = 24, 16, 8192
 TRIGGERS = ["rate_limit", "auth", "server_error", "model_unavailable"]
 CHAIN_KEY = re.compile(r"\*|[a-z][a-z0-9._-]{0,63}\*?")
@@ -49,7 +49,7 @@ RECENT_SESSION_LIMIT = 50
 # The usage view lists at most this many sessions, largest first, over at most 90 days.
 USAGE_SESSION_LIMIT = 300
 USAGE_MAX_HOURS = 90 * 24
-PROVIDERS = ["anthropic", "codex", "cursor", "cursor-cli", "gemini", "kimi", "grok", "zai", "minimax"]
+PROVIDERS = ["anthropic", "codex", "cursor", "cursor-cli", "gemini", "kimi", "grok", "zai", "minimax", "deepseek"]
 _providers = runpy.run_path(str(HERE / "account_providers.py"), run_name="account_providers")
 provider_usage, cursor_card_quota = _providers["provider_usage"], _providers["cursor_card_quota"]
 _cursor = runpy.run_path(str(HERE / "account_cursor_quota.py"), run_name="account_cursor_quota")

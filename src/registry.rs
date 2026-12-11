@@ -277,6 +277,7 @@ impl Registry {
             ("local", "Local"),
             ("zai", crate::providers::keyed::ZAI.label),
             ("minimax", crate::providers::keyed::MINIMAX.label),
+            ("deepseek", crate::providers::keyed::DEEPSEEK.label),
         ];
         let mut catalog = serde_json::Map::new();
         for (provider, models) in groups {
@@ -382,6 +383,9 @@ impl Registry {
         }
         if normalized.to_ascii_lowercase().starts_with("minimax-") {
             return self.handlers.get("minimax").cloned();
+        }
+        if normalized.to_ascii_lowercase().starts_with("deepseek-") {
+            return self.handlers.get("deepseek").cloned();
         }
 
         None
@@ -621,6 +625,18 @@ mod tests {
         assert_eq!(listed.len(), crate::providers::keyed::MINIMAX.models.len());
         assert!(listed.contains(&serde_json::json!("MiniMax-M4")));
         assert_eq!(catalog["zai"]["label"], "Z.ai GLM");
+    }
+
+    #[test]
+    fn deepseek_ids_route_to_deepseek() {
+        let registry = Registry::with_default_alias();
+        for model in ["deepseek-v4-pro", "deepseek-flash", "DeepSeek-V9[1m]"] {
+            assert_eq!(
+                registry.provider_for_model(model, None).unwrap().name(),
+                "deepseek",
+                "{model}"
+            );
+        }
     }
 
     #[test]
