@@ -97,7 +97,8 @@ the subscriptions; the proxy's own monthly budget stops it before Anthropic does
 **Never spawn a vendor CLI per request (owner's rule, 2026-12-10).** A backend reuses the CLI's
 stored login and calls the vendor's API itself, the way `codex` reads `~/.codex/auth.json`. Cursor
 goes through the `cursor` backend, which borrows `cursor-agent`'s token
-(`~/.config/cursor/auth.json`, or the macOS Keychain) and speaks Cursor's API. It never goes
+(`~/.config/cursor/auth.json`, or the macOS Keychain), else the Grok Build CLI's Cursor session
+(`~/.grok/auth.json`, read-only), and speaks Cursor's API. It never goes
 through `cursor-cli`, which starts a `cursor-agent` process for every request. Do not route,
 list, tier or chain a Cursor model to `cursor-cli`, and do not add a new backend that shells out
 to a CLI. The only exception is `agy`: Google's terms forbid replaying the Antigravity login
@@ -263,51 +264,32 @@ any of the three.
    429 reaches the chain. Before 2026-12-11 the whole file was one key, so an older router reads two lines as one
    broken key: deploy the router before adding a line.
 
-16. **The `cursor` backend maps only structured native tool calls.** Free-form assistant XML remains text, never execution.
-   History uses plain previous-call/result records rather than XML call syntax. `response.rs` maps each
-   `interaction_update.tool_call_started` (field 2) to a Claude Code tool and stores
-   no bridge state, so the turn with the result is a fresh Cursor run. Claude Code's tool schemas stay out of the
-   prompt: with them in view composer sends `file_path` to Cursor's tools, which reject the call before the proxy sees
-   it. `agent.v1.ToolCall` variants (numbers from the cursor-agent bundle's descriptors, args captured through mitmdump
-   on 2026-12-10, cursor-agent 2026.12.10):
-
-   | # | Cursor tool | args (field: name) | Claude Code tool |
-   |---|---|---|---|
-   | 1 | shell | 1 command | Bash |
-   | 3 | delete | 1 path | Bash `rm -- '<path>'` |
-   | 4 | glob | 1 target_directory, 2 glob_pattern | Glob (or advertised Bash `rg --files`), `**/` prefixed |
-   | 5 | grep | 1 pattern, 2 path, 3 glob, 4 output_mode, 5-7 before/after/context, 8 case_insensitive, 9 type, 10 head_limit, 11 multiline, 16 offset | Grep (or advertised Bash `rg`, with quoted arguments) |
-   | 8 | read | 1 path, 2 offset, 3 limit | answered in the stream from the history, else a whole-file Read |
-   | 12 | edit | 1 path, 6 stream_content | Read, then Edit (below) |
-   | 13 | ls | 1 path, 2 ignore | Bash `ls -la -- '<path>'` (descriptor only; never called live) |
-
-   Any other variant (44 get_mcp_tools, 15 mcp, 18 web_search, ...) and any tool the request does not advertise
-   becomes a visible `[cursor: ...]` note, never a `tool_use` the client cannot run. **A turn is a fresh Cursor run, so
-   the model re-reads files every turn**: handing each re-read to Claude Code looped forever (59 Reads, no edit). So
-   `run_agent` answers a native read in the stream (`read_result`, the range sliced) from the latest whole-file Read in
-   the history (`request::known_files`; a newer failed Read of a path forgets it, and any tool but Read, Grep and Glob forgets every file, since a Bash command may have changed any of them). A read it cannot answer
-   becomes a whole-file Read, since a ranged one never makes the file known. **Edit's `stream_content` is a snippet,
-   not the file**: Cursor's server sends `exec_server_message.read_args` (field 7), applies the snippet to the text the
-   client returns, and sends `write_args` (field 3) with the whole new file. `run_agent` answers that read the same
-   way; with no known text it stops and the edit becomes a Read, so the next turn can answer it. The write becomes one
-   `Edit` (changed lines plus enough context to be unique), or a `Write` for a new file. A request that does not
-   advertise Read (Cursor injects the account's user rules, which tell the model to read `~/.claude/CLAUDE.md`) gets
-   every native read answered with a structured `Read unavailable` error in the stream. Never read proxy-host files for
-   a native tool: only text the caller's own tools returned is ever replayed.
-17. **Cursor's turn ends only when every server RPC is answered.** That means the kv blob RPCs too
-   (`kv_server_message`, field 4: `set_blob_args` 3 and `get_blob_args` 2, answered as `kv_client_message`, client field 3,
-   with the same id). `run_agent` keeps the blobs in memory for that one stream (capped at 64 MiB; never disk) and acks or
-   replays them, the way cursor-agent does. Then Cursor sends `turn_ended` (real usage) and an END frame. Without the replies
-   no-tools turns came back empty with usage 0 (2026-12-10). So the proxy never ends a turn on silence while Cursor is
-   only thinking: a 5 s window cut gemini off mid-thought before its edit call. Only while an exec waits on Claude Code
-   (Cursor waits forever then) does the turn end, 2 s after the last frame so parallel calls arrive. Otherwise the client
-   waits up to 60 s per silent gap, since Cursor thinks for seconds on a large prompt
-   (517 KB answered in 18 s, 2026-12-09); no output at all is never an empty turn. Model output is text, thinking or a
-   tool call only: usage, session and END frames do not count. A stream that ends without an END frame is a 502. A turn
-   Cursor ends itself with usage and nothing else is a 429 (`retry-after: 60`), so the chain walks on and the target cools
-   down: that is how Cursor answers a model it will not serve (2026-12-10, every non-Composer model for an hour, in 0.6 s,
-   with no error in the stream). kv frames are not model output.
-   `docs/devlog/claude_20261209-cursor-large-prompts.md` (plain path).
+16. **The `cursor` backend is a plain model on `aiserver.v1.InferenceService/RunInference`** (since 2026-12-11; the
+   agent protocol `agent.v1.AgentService/Run` before it ran Cursor's own tools and needed a native-tool remap, in-stream
+   read answers and kv blob replies). Field numbers come from the `aiserver.v1` descriptors in the Grok Build CLI's
+   agent-host bundle; `tmp/grok-infer/replay.py` (git-excluded) is the reference client. One Connect stream sends
+   `run_request` (conversation id, the catalog model and params as `requested_model`, literal `agent`), `invoke_model`
+   (an `InferenceStreamRequest`: messages, Claude Code's tools verbatim with the schema as a Struct `{jsonSchema}`,
+   `max_tokens`) and `finish_run`. Roles: 4 system, 1 user, 2 assistant (field 4 = calls), 3 tool (field 6 = result).
+   Cursor's call ids hold a newline (`call-…\nfc_…`), which Anthropic refuses, so `request::client_call_id`
+   base64url-wraps them behind `toolu_ccur_` and unwraps them on replay: no state between turns. Thinking is not
+   replayed (measured fine without its signature) and goes to the client signed with the `cursor-cli` marker, so the
+   passthrough drops it. Images go as base64 content parts; a tool result's images ride in the next user message,
+   since inside the result they never reached the model (input tokens unchanged, 2026-12-11).
+17. **A RunInference turn ends with an END frame.** The reply is read whole (no live streaming yet) until END; a
+   stream that closes without it, or stays silent for 120 s, is a 502 (a broken transport). Only complete tool-call
+   parts (`is_complete`) count: partial parts repeat the call. A turn with usage and no text, thinking or call is how
+   Cursor refuses a model it will not serve (2026-12-10): a 429 with `retry-after: 60`, so the chain walks on, END or
+   not; with no usage either it is a 502, never an empty turn. Errors keep their Connect code wherever they arrive
+   (END frame, HTTP body, in-band `stream_error` / `invocation_end`): `resource_exhausted` (usage limit,
+   `ERROR_RATE_LIMITED_CHANGEABLE`) is a 429 with `retry-after: 60`; `not_found` (unknown model, also a bare HTTP 404)
+   and `invalid_argument` are a 400; the rest a 502. A 401/403, or a 429 of either kind, tries the next sign-in
+   (cursor-agent's, then the Grok Build CLI's; they can be different Cursor accounts) before the client hears it. A streaming request holds its status for 20 s (`COMMIT_AFTER`), so an
+   early refusal stays a 429; after that it answers 200 with SSE `: keep-alive` comments every 5 s until the whole
+   message, or an `error` event, is ready. The server adds no prompt for composer (190 input
+   tokens for a two-line request); grok-4.7 bills about 1.2k more. `x-cursor-client-version` must end in `-agent-host`
+   (the default since 2026-12-11): a cursor-agent `cli-<date>-<hash>` gets `permission_denied`. Fixtures: `tests/fixtures/cursor/` (the
+   `run_ready` frame, which carries the account's user rules, is stripped).
 
 18. **`agy-api` traps** (all measured live on 2026-12-07 against the endpoint agy 1.5.24 uses;
    fixtures in `tests/fixtures/agy_api/`, the measurements in

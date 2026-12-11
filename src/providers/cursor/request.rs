@@ -1,11 +1,24 @@
+//! Anthropic Messages -> Cursor's `aiserver.v1.InferenceStreamRequest`.
+//!
+//! Claude Code's tools go upstream verbatim and its own history replays as structured
+//! calls and results, so Cursor is a plain model here: the client runs every tool.
+
 use std::collections::HashMap;
 
+use base64::Engine;
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use super::proto::{bytes_field, string_field, structure, value, varint_field};
 use crate::anthropic::schema::MessagesRequest;
 use crate::providers::translate_shared::{
-    ImageInput, InputSupport, public_history_text, tool_reference_text,
+    ContentBlock, ImageInput, InputSupport, flatten_system_text, is_anthropic_advisor_tool,
+    normalize_content, public_history_text, tool_reference_text,
 };
 
-/// Cursor receives base64 images as selected images; it cannot fetch a URL.
+/// Cursor takes base64 images; it cannot fetch a URL. Tool-result images ride in the
+/// next user message: in the result's own content parts they never reached the model
+/// (2026-12-11, input tokens unchanged).
 const INPUT_SUPPORT: InputSupport = InputSupport {
     backend: "cursor",
     images: ImageInput::Base64,
@@ -13,632 +26,477 @@ const INPUT_SUPPORT: InputSupport = InputSupport {
     tool_result_documents_as_text: false,
 };
 
-/// A selected image extracted from the request content blocks.
-#[derive(Debug, Clone)]
-pub struct CursorSelectedImage {
-    pub data: String,
-    pub uuid: String,
-    pub path: String,
-    pub mime_type: String,
+/// `InferenceMessageRole`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    User = 1,
+    Assistant = 2,
+    Tool = 3,
+    System = 4,
 }
 
-/// Render the full Cursor prompt from an Anthropic MessagesRequest.
-///
-/// Includes:
-/// - System message (with billing-header filtering)
-/// - Conversation messages with content blocks
-///
-/// Claude Code's tool schemas are left out. Composer only calls Cursor's own
-/// tools, and with Claude's schemas in view it passes their argument names
-/// (`file_path`), which Cursor rejects before the call reaches the proxy;
-/// `response.rs` maps Cursor's calls back to Claude Code's tools.
-///
-/// Prior reasoning is not rendered: Cursor does not need it to continue, and as
-/// prompt text the model can echo it into its public answer.
-pub fn render_cursor_prompt(req: &MessagesRequest) -> anyhow::Result<String> {
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Part {
+    Text { text: String },
+    Image { data: String, mime_type: String },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub args: Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolResult {
+    pub id: String,
+    pub name: String,
+    pub result: String,
+    pub is_error: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Message {
+    pub role: Role,
+    pub parts: Vec<Part>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_result: Option<ToolResult>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Tool {
+    pub name: String,
+    pub description: String,
+    pub schema: Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InferenceRequest {
+    pub messages: Vec<Message>,
+    pub tools: Vec<Tool>,
+    pub max_tokens: Option<u64>,
+}
+
+pub fn translate_request(req: &MessagesRequest) -> anyhow::Result<InferenceRequest> {
     INPUT_SUPPORT.ensure(req)?;
-    let mut sections: Vec<String> = Vec::new();
-
-    if let Some(system) = render_system(req) {
-        sections.push(format!("<system>\n{system}\n</system>"));
+    let mut messages = Vec::new();
+    if let Some(system) = flatten_system_text(req.extra.get("system")) {
+        messages.push(text_message(Role::System, system));
     }
-
+    let mut tool_names = HashMap::new();
     for message in &req.messages {
-        let content = render_message_content(message);
-        if let Some(c) = content {
-            sections.push(format!("<{}>\n{}\n</{}>", message.role, c, message.role));
+        let blocks = blocks(&message.content);
+        if message.role == "assistant" {
+            push_assistant(&mut messages, &blocks, &mut tool_names);
+        } else {
+            push_user(&mut messages, &blocks, &tool_names);
         }
     }
-
-    Ok(sections.join("\n\n"))
+    Ok(InferenceRequest {
+        messages,
+        tools: tools(req.extra.get("tools")),
+        max_tokens: req.max_tokens.map(u64::from),
+    })
 }
 
-/// Extract selected images from the request, mimicking `cursorSelectedImages`.
-///
-/// Only base64 source images are included. URL images are skipped.
-/// Images nested inside tool_result blocks are also collected.
-pub fn cursor_selected_images(req: &MessagesRequest) -> Vec<CursorSelectedImage> {
-    let mut images: Vec<CursorSelectedImage> = Vec::new();
-    let mut index: u32 = 0;
-
-    for message in &req.messages {
-        let blocks = message_blocks(message);
-        for block in &blocks {
-            collect_image_blocks(block, &mut index, &mut images);
-        }
+fn text_message(role: Role, text: String) -> Message {
+    Message {
+        role,
+        parts: vec![Part::Text { text }],
+        tool_calls: Vec::new(),
+        tool_result: None,
     }
-
-    images
 }
 
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
-
-fn render_system(req: &MessagesRequest) -> Option<String> {
-    let system_value = req.extra.get("system")?;
-    let text = match system_value {
-        serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Array(blocks) => {
-            let parts: Vec<&str> = blocks
-                .iter()
-                .filter_map(|b| {
-                    if b.get("type").and_then(|t| t.as_str()) == Some("text") {
-                        b.get("text").and_then(|t| t.as_str())
-                    } else {
-                        None
-                    }
-                })
-                .filter(|line| !line.starts_with("x-anthropic-billing-header:"))
-                .collect();
-            if parts.is_empty() {
-                return None;
-            }
-            parts.join("\n\n")
-        }
-        _ => return None,
+/// Hosted search and advisor records become their public text, in place.
+fn blocks(content: &Value) -> Vec<ContentBlock> {
+    let Some(items) = content.as_array() else {
+        return normalize_content(content, json!({}));
     };
-    if text.is_empty() {
-        return None;
-    }
-    Some(text)
-}
-
-fn render_message_content(message: &crate::anthropic::schema::Message) -> Option<String> {
-    let blocks = message_blocks(message);
-    let rendered: Vec<String> = blocks.iter().filter_map(render_block).collect();
-    if rendered.is_empty() {
-        None
-    } else {
-        Some(rendered.join("\n\n"))
-    }
-}
-
-fn render_block(block: &serde_json::Value) -> Option<String> {
-    if let Some(text) = public_history_text(block) {
-        return Some(text);
-    }
-    let block_type = block.get("type").and_then(|t| t.as_str())?;
-    match block_type {
-        "text" => block
-            .get("text")
-            .and_then(|t| t.as_str())
-            .map(|s| s.to_string()),
-        "image" => {
-            let source = block.get("source")?;
-            match source.get("type").and_then(|t| t.as_str()) {
-                Some("url") => {
-                    let url = source.get("url").and_then(|u| u.as_str()).unwrap_or("");
-                    Some(format!("[image: {url}]"))
-                }
-                _ => {
-                    let media_type = source
-                        .get("media_type")
-                        .and_then(|m| m.as_str())
-                        .unwrap_or("unknown");
-                    let data = source.get("data").and_then(|d| d.as_str()).unwrap_or("");
-                    Some(format!(
-                        "[image: {media_type}, {} base64 chars]",
-                        data.len()
-                    ))
-                }
-            }
-        }
-        "tool_use" => {
-            let id = block.get("id").and_then(|i| i.as_str()).unwrap_or("");
-            let name = block.get("name").and_then(|n| n.as_str()).unwrap_or("");
-            let input = block
-                .get("input")
-                .and_then(|i| serde_json::to_string(i).ok())
-                .unwrap_or_else(|| "{}".to_string());
-            Some(format!(
-                "Previously requested tool {name} (id {id}):\n{input}"
-            ))
-        }
-        "tool_result" => {
-            let tool_use_id = block
-                .get("tool_use_id")
-                .and_then(|t| t.as_str())
-                .unwrap_or("");
-            let is_error = block
-                .get("is_error")
-                .and_then(|e| e.as_bool())
-                .unwrap_or(false);
-            let error_attr = if is_error { " (failed)" } else { "" };
-            let content = render_tool_result_content(block);
-            Some(format!(
-                "Caller result for {tool_use_id}{error_attr}:\n{content}"
-            ))
-        }
-        _ => None,
-    }
-}
-
-fn render_tool_result_content(block: &serde_json::Value) -> String {
-    let content = match block.get("content") {
-        Some(serde_json::Value::String(s)) => return s.clone(),
-        Some(serde_json::Value::Array(arr)) => arr.clone(),
-        _ => return String::new(),
-    };
-
-    let parts: Vec<String> = content
+    items
         .iter()
-        .filter_map(render_tool_result_block)
-        .collect();
-    parts.join("\n\n")
+        .flat_map(|item| match public_history_text(item) {
+            Some(text) => vec![ContentBlock::Text { text }],
+            None => normalize_content(&Value::Array(vec![item.clone()]), json!({})),
+        })
+        .collect()
 }
 
-fn render_tool_result_block(block: &serde_json::Value) -> Option<String> {
-    let block_type = block.get("type").and_then(|t| t.as_str())?;
-    match block_type {
-        "tool_reference" => block
-            .get("tool_name")
-            .and_then(|name| name.as_str())
-            .map(tool_reference_text),
-        _ => render_block(block),
-    }
-}
-
-fn message_blocks(message: &crate::anthropic::schema::Message) -> Vec<serde_json::Value> {
-    match &message.content {
-        serde_json::Value::String(s) => {
-            vec![serde_json::json!({"type": "text", "text": s})]
-        }
-        serde_json::Value::Array(arr) => arr.clone(),
-        _ => Vec::new(),
-    }
-}
-
-fn collect_image_blocks(
-    block: &serde_json::Value,
-    index: &mut u32,
-    images: &mut Vec<CursorSelectedImage>,
+/// Thinking is not replayed: Cursor continues without it (measured with grok and composer).
+fn push_assistant(
+    messages: &mut Vec<Message>,
+    blocks: &[ContentBlock],
+    tool_names: &mut HashMap<String, String>,
 ) {
-    if block.get("type").and_then(|t| t.as_str()) == Some("image") {
-        let source = match block.get("source") {
-            Some(s) => s,
-            None => return,
-        };
-        if source.get("type").and_then(|t| t.as_str()) != Some("base64") {
-            return;
+    let mut text = Vec::new();
+    let mut tool_calls = Vec::new();
+    for block in blocks {
+        match block {
+            ContentBlock::Text { text: part } if !part.is_empty() => text.push(part.clone()),
+            ContentBlock::ToolUse { id, name, input } => {
+                tool_names.insert(id.clone(), name.clone());
+                tool_calls.push(ToolCall {
+                    id: upstream_call_id(id),
+                    name: name.clone(),
+                    args: input.clone(),
+                });
+            }
+            _ => {}
         }
-        let data = source.get("data").and_then(|d| d.as_str()).unwrap_or("");
-        let media_type = source
-            .get("media_type")
-            .and_then(|m| m.as_str())
-            .unwrap_or("image/png");
-        let uuid = uuid::Uuid::new_v4().to_string();
-        *index += 1;
-        let extension = image_extension(media_type);
-        images.push(CursorSelectedImage {
-            data: data.to_string(),
-            uuid,
-            path: format!("claude-image-{index}.{extension}"),
-            mime_type: media_type.to_string(),
-        });
+    }
+    if text.is_empty() && tool_calls.is_empty() {
         return;
     }
+    messages.push(Message {
+        role: Role::Assistant,
+        parts: (!text.is_empty())
+            .then(|| Part::Text {
+                text: text.join("\n\n"),
+            })
+            .into_iter()
+            .collect(),
+        tool_calls,
+        tool_result: None,
+    });
+}
 
-    // Recurse into tool_result blocks for nested images
-    if block.get("type").and_then(|t| t.as_str()) == Some("tool_result") {
-        let content = match block.get("content") {
-            Some(serde_json::Value::Array(arr)) => arr.clone(),
-            _ => return,
+/// Tool results first, one message each, then a user message with the images they
+/// returned and the user's own text and images.
+fn push_user(
+    messages: &mut Vec<Message>,
+    blocks: &[ContentBlock],
+    tool_names: &HashMap<String, String>,
+) {
+    let mut parts = Vec::new();
+    for block in blocks {
+        let ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            is_error,
+        } = block
+        else {
+            continue;
         };
-        for child in &content {
-            let child_type = child.get("type").and_then(|t| t.as_str());
-            matches!(
-                child_type,
-                Some("text" | "image" | "tool_use" | "tool_result" | "thinking")
-            );
-            collect_image_blocks(child, index, images);
-        }
-    }
-}
-
-fn image_extension(media_type: &str) -> &'static str {
-    match media_type {
-        "image/jpeg" => "jpg",
-        "image/png" => "png",
-        "image/gif" => "gif",
-        "image/webp" => "webp",
-        _ => "img",
-    }
-}
-
-/// What the history says a file holds, so the proxy can answer the read Cursor sends
-/// before it applies its edit tool's snippet to the whole file.
-#[derive(Debug, Clone, PartialEq)]
-pub enum KnownFile {
-    Content(String),
-    Missing,
-    /// A whole-file Read came back in a shape the proxy cannot turn into file text.
-    Unreadable,
-}
-
-/// The latest whole-file Claude Code `Read` result for each path, its line numbers
-/// stripped. A later failed Read of the path forgets it, and any tool that may write
-/// (everything but Read, Grep and Glob) forgets every file.
-pub fn known_files(req: &MessagesRequest) -> HashMap<String, KnownFile> {
-    let mut reads: HashMap<String, String> = HashMap::new();
-    let mut files = HashMap::new();
-    for message in &req.messages {
-        for block in message_blocks(message) {
-            match block.get("type").and_then(|t| t.as_str()) {
-                Some("tool_use") => {
-                    let input = &block["input"];
-                    match (block["name"].as_str(), input["file_path"].as_str()) {
-                        (Some("Read"), Some(path))
-                            if input.get("offset").is_none() && input.get("limit").is_none() =>
-                        {
-                            let id = block["id"].as_str().unwrap_or_default();
-                            reads.insert(id.to_string(), path.to_string());
-                        }
-                        (Some("Read" | "Grep" | "Glob"), _) => {}
-                        // Bash, Edit, Write or any other tool may change any file: forget them all,
-                        // including Reads whose results may land after it.
-                        _ => {
-                            files.clear();
-                            reads.clear();
-                        }
-                    }
-                }
-                Some("tool_result") => {
-                    let Some(path) = block["tool_use_id"]
+        messages.push(Message {
+            role: Role::Tool,
+            parts: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_result: Some(ToolResult {
+                id: upstream_call_id(tool_use_id),
+                name: tool_names.get(tool_use_id).cloned().unwrap_or_default(),
+                result: tool_result_text(content),
+                is_error: is_error.unwrap_or(false),
+            }),
+        });
+        for image in content.as_array().into_iter().flatten() {
+            if image.get("type").and_then(Value::as_str) == Some("image") {
+                parts.push(Part::Text {
+                    text: format!("Image returned by tool call {tool_use_id}:"),
+                });
+                parts.push(Part::Image {
+                    data: image["source"]["data"].as_str().unwrap_or("").to_string(),
+                    mime_type: image["source"]["media_type"]
                         .as_str()
-                        .and_then(|id| reads.remove(id))
-                    else {
-                        continue;
-                    };
-                    let text = render_tool_result_content(&block);
-                    let known = if block["is_error"].as_bool().unwrap_or(false) {
-                        if !text.contains("does not exist") {
-                            files.remove(&path);
-                            continue;
-                        }
-                        KnownFile::Missing
-                    } else {
-                        strip_read_line_numbers(&text)
-                            .map_or(KnownFile::Unreadable, KnownFile::Content)
-                    };
-                    files.insert(path, known);
-                }
-                _ => {}
+                        .unwrap_or("image/png")
+                        .to_string(),
+                });
             }
         }
     }
-    files
+    for block in blocks {
+        match block {
+            ContentBlock::Text { text } if !text.is_empty() => {
+                parts.push(Part::Text { text: text.clone() })
+            }
+            ContentBlock::Image { source } => parts.push(Part::Image {
+                data: source.data.clone(),
+                mime_type: source.media_type.clone(),
+            }),
+            _ => {}
+        }
+    }
+    if !parts.is_empty() {
+        messages.push(Message {
+            role: Role::User,
+            parts,
+            tool_calls: Vec::new(),
+            tool_result: None,
+        });
+    }
 }
 
-/// Claude Code's Read prints each line as `<number>\t<text>` (older builds pad the
-/// number or use `→`), then may append a blank line and `<system-reminder>` blocks.
-fn strip_read_line_numbers(text: &str) -> Option<String> {
-    let mut lines = Vec::new();
-    for line in text.lines() {
-        if line.is_empty() || line.starts_with("<system-reminder>") {
-            break;
-        }
-        let rest = line.trim_start_matches(' ');
-        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-        let content = rest[digits..]
-            .strip_prefix('\t')
-            .or_else(|| rest[digits..].strip_prefix('→'))
-            .filter(|_| digits > 0)?;
-        lines.push(content);
+fn tool_result_text(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|block| {
+                public_history_text(block).or_else(|| {
+                    match block.get("type").and_then(Value::as_str) {
+                        Some("text") => block.get("text")?.as_str().map(str::to_string),
+                        Some("tool_reference") => {
+                            block.get("tool_name")?.as_str().map(tool_reference_text)
+                        }
+                        _ => None,
+                    }
+                })
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Value::Null => String::new(),
+        other => other.to_string(),
     }
-    Some(lines.join("\n"))
+}
+
+/// Server tools (web search, the advisor) carry no input schema: Anthropic runs them.
+fn tools(tools: Option<&Value>) -> Vec<Tool> {
+    tools
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|tool| !is_anthropic_advisor_tool(tool))
+        .filter_map(|tool| {
+            Some(Tool {
+                name: tool.get("name")?.as_str()?.to_string(),
+                description: tool
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                schema: tool.get("input_schema")?.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Cursor's call ids hold a newline (`call-...\nfc_...`), which Anthropic refuses in a
+/// `tool_use` id. They go to the client base64url-encoded behind this prefix and come
+/// back verbatim, so no state is kept between turns.
+const CALL_ID_PREFIX: &str = "toolu_ccur_";
+
+pub fn client_call_id(upstream: &str) -> String {
+    if upstream
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        && !upstream.starts_with(CALL_ID_PREFIX)
+    {
+        return upstream.to_string();
+    }
+    format!(
+        "{CALL_ID_PREFIX}{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(upstream)
+    )
+}
+
+fn upstream_call_id(client: &str) -> String {
+    client
+        .strip_prefix(CALL_ID_PREFIX)
+        .and_then(|encoded| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(encoded)
+                .ok()
+        })
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .unwrap_or_else(|| client.to_string())
+}
+
+impl InferenceRequest {
+    /// The `InferenceStreamRequest` bytes.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for message in &self.messages {
+            out.extend(bytes_field(1, &message.encode()));
+        }
+        for tool in &self.tools {
+            let mut encoded = string_field(1, &tool.name);
+            encoded.extend(string_field(2, &tool.description));
+            encoded.extend(bytes_field(
+                3,
+                &structure(&json!({ "jsonSchema": tool.schema })),
+            ));
+            out.extend(bytes_field(2, &encoded));
+        }
+        if let Some(max_tokens) = self.max_tokens {
+            out.extend(bytes_field(4, &varint_field(1, max_tokens)));
+        }
+        out
+    }
+}
+
+impl Message {
+    /// `InferenceCoreMessage`: plain text in `text` (2), anything with an image in `parts` (3).
+    fn encode(&self) -> Vec<u8> {
+        let mut out = varint_field(1, self.role as u64);
+        match self.parts.as_slice() {
+            [] => {}
+            [Part::Text { text }] => out.extend(string_field(2, text)),
+            parts => {
+                let encoded: Vec<u8> = parts
+                    .iter()
+                    .flat_map(|part| {
+                        let part = match part {
+                            Part::Text { text } => bytes_field(1, &string_field(1, text)),
+                            Part::Image { data, mime_type } => {
+                                let mut image = string_field(1, data);
+                                image.extend(string_field(2, mime_type));
+                                bytes_field(2, &image)
+                            }
+                        };
+                        bytes_field(1, &part)
+                    })
+                    .collect();
+                out.extend(bytes_field(3, &encoded));
+            }
+        }
+        for call in &self.tool_calls {
+            let mut encoded = string_field(1, &call.id);
+            encoded.extend(string_field(2, &call.name));
+            encoded.extend(bytes_field(3, &structure(&call.args)));
+            out.extend(bytes_field(4, &encoded));
+        }
+        if let Some(result) = &self.tool_result {
+            let mut part = string_field(1, &result.id);
+            part.extend(string_field(2, &result.name));
+            part.extend(bytes_field(
+                3,
+                &value(&Value::String(result.result.clone())),
+            ));
+            part.extend(varint_field(7, u64::from(result.is_error)));
+            out.extend(bytes_field(6, &bytes_field(1, &part)));
+        }
+        out
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn renders_system_message() {
-        let req: MessagesRequest = serde_json::from_value(serde_json::json!({
-            "model": "cursor:gpt-5.5",
-            "system": "be direct",
-            "messages": [{"role": "user", "content": "hello"}]
-        }))
-        .unwrap();
-        let rendered = render_cursor_prompt(&req).unwrap();
-        assert!(rendered.contains("<system>"));
-        assert!(rendered.contains("be direct"));
-        assert!(rendered.contains("</system>"));
-        assert!(rendered.contains("<user>"));
-        assert!(rendered.contains("hello"));
-        assert!(rendered.contains("</user>"));
+    fn request(body: Value) -> MessagesRequest {
+        serde_json::from_value(body).unwrap()
     }
 
     #[test]
-    fn leaves_claude_tool_schemas_out() {
-        let req: MessagesRequest = serde_json::from_value(serde_json::json!({
-            "model": "cursor:gpt-5.5",
-            "messages": [{"role": "user", "content": "hi"}],
-            "tools": [{"name": "Read", "description": "read files", "input_schema": {"type": "object"}}]
-        }))
-        .unwrap();
-        let rendered = render_cursor_prompt(&req).unwrap();
-        assert!(!rendered.contains("<tools>"));
-        assert!(!rendered.contains("read files"));
-    }
-
-    #[test]
-    fn filters_billing_headers_from_system() {
-        let req: MessagesRequest = serde_json::from_value(serde_json::json!({
-            "model": "cursor:gpt-5.5",
-            "system": [
-                {"type": "text", "text": "keep this"},
-                {"type": "text", "text": "x-anthropic-billing-header: skip-me"}
-            ],
-            "messages": [{"role": "user", "content": "hello"}]
-        }))
-        .unwrap();
-        let rendered = render_cursor_prompt(&req).unwrap();
-        assert!(rendered.contains("keep this"));
-        assert!(!rendered.contains("x-anthropic-billing-header"));
-    }
-
-    #[test]
-    fn collects_selected_images() {
-        let req: MessagesRequest = serde_json::from_value(serde_json::json!({
-            "model": "cursor:gpt-5.5",
-            "messages": [{
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "hi"},
-                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
-                ]
-            }]
-        }))
-        .unwrap();
-        let images = cursor_selected_images(&req);
-        assert_eq!(images.len(), 1);
-        assert_eq!(images[0].mime_type, "image/png");
-        assert_eq!(images[0].data, "AAAA");
-    }
-
-    #[test]
-    fn skips_url_images_in_selected() {
-        let req: MessagesRequest = serde_json::from_value(serde_json::json!({
-            "model": "cursor:gpt-5.5",
-            "messages": [{
-                "role": "user",
-                "content": [
-                    {"type": "image", "source": {"type": "url", "url": "https://example.com/img.png"}}
-                ]
-            }]
-        }))
-        .unwrap();
-        let images = cursor_selected_images(&req);
-        assert_eq!(images.len(), 0);
-    }
-
-    #[test]
-    fn refuses_url_images_it_cannot_attach() {
-        let req: MessagesRequest = serde_json::from_value(serde_json::json!({
-            "model": "cursor:gpt-5.5",
-            "messages": [{
-                "role": "user",
-                "content": [
-                    {"type": "image", "source": {"type": "url", "url": "https://example.com/img.png"}}
-                ]
-            }]
-        }))
-        .unwrap();
-        let error = render_cursor_prompt(&req).unwrap_err().to_string();
-        assert_eq!(error, "cursor does not support url image content");
-    }
-
-    #[test]
-    fn prior_thinking_is_not_rendered() {
-        let req: MessagesRequest = serde_json::from_value(serde_json::json!({
-            "model": "cursor:gpt-5.5",
-            "messages": [{"role": "assistant", "content": [
-                {"type": "thinking", "thinking": "let me think..."},
-                {"type": "text", "text": "done"}
-            ]}]
-        }))
-        .unwrap();
-        let rendered = render_cursor_prompt(&req).unwrap();
-        assert_eq!(rendered, "<assistant>\ndone\n</assistant>");
-    }
-
-    #[test]
-    fn renders_tool_use_blocks() {
-        let req: MessagesRequest = serde_json::from_value(serde_json::json!({
-            "model": "cursor:gpt-5.5",
-            "messages": [{"role": "assistant", "content": [
-                {"type": "tool_use", "id": "tu1", "name": "Read", "input": {"path": "/tmp"}}
-            ]}]
-        }))
-        .unwrap();
-        let rendered = render_cursor_prompt(&req).unwrap();
-        assert!(rendered.contains("Previously requested tool Read (id tu1):"));
-    }
-
-    #[test]
-    fn renders_tool_result_with_content_blocks() {
-        let req: MessagesRequest = serde_json::from_value(serde_json::json!({
-            "model": "cursor:gpt-5.5",
-            "messages": [{"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": "tu1", "content": [
-                    {"type": "text", "text": "file contents"}
-                ]}
-            ]}]
-        }))
-        .unwrap();
-        let rendered = render_cursor_prompt(&req).unwrap();
-        assert!(rendered.contains("Caller result for tu1:"));
-        assert!(rendered.contains("file contents"));
-    }
-
-    #[test]
-    fn refuses_unknown_block_types() {
-        let req: MessagesRequest = serde_json::from_value(serde_json::json!({
-            "model": "cursor:gpt-5.5",
-            "messages": [{"role": "user", "content": [
-                {"type": "unknown_block", "text": "some fallback text"}
-            ]}]
-        }))
-        .unwrap();
-        let error = render_cursor_prompt(&req).unwrap_err().to_string();
-        assert_eq!(
-            error,
-            "cursor does not support unknown_block content in user messages"
-        );
-    }
-
-    #[test]
-    fn empty_messages_renders_emptyish() {
-        let req: MessagesRequest = serde_json::from_value(serde_json::json!({
-            "model": "cursor:gpt-5.5",
-            "messages": [{"role": "user", "content": ""}]
-        }))
-        .unwrap();
-        let rendered = render_cursor_prompt(&req).unwrap();
-        assert!(rendered.is_empty() || !rendered.is_empty());
-    }
-
-    #[test]
-    fn tool_result_with_nested_image() {
-        let req: MessagesRequest = serde_json::from_value(serde_json::json!({
-            "model": "cursor:gpt-5.5",
-            "messages": [{"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": "tu1", "content": [
-                    {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "BBBB"}}
-                ]}
-            ]}]
-        }))
-        .unwrap();
-        let images = cursor_selected_images(&req);
-        assert_eq!(images.len(), 1);
-        assert_eq!(images[0].mime_type, "image/jpeg");
-        assert_eq!(images[0].data, "BBBB");
-    }
-
-    #[test]
-    fn renders_server_tool_use() {
-        let req: MessagesRequest = serde_json::from_value(serde_json::json!({
-            "model": "cursor:gpt-5.5",
-            "messages": [{"role": "assistant", "content": [
-                {"type": "server_tool_use", "id": "st1", "name": "web_search", "input": {"query": "rust"}}
-            ]}]
-        }))
-        .unwrap();
-        let rendered = render_cursor_prompt(&req).unwrap();
-        assert!(rendered.contains("\"id\":\"st1\""));
-        assert!(rendered.contains("\"name\":\"web_search\""));
-    }
-
-    #[test]
-    fn renders_web_search_tool_result() {
-        let req: MessagesRequest = serde_json::from_value(serde_json::json!({
-            "model": "cursor:gpt-5.5",
-            "messages": [{"role": "user", "content": [
-                {"type": "web_search_tool_result", "tool_use_id": "ws1", "content": {"results": []}}
-            ]}]
-        }))
-        .unwrap();
-        let rendered = render_cursor_prompt(&req).unwrap();
-        assert!(rendered.contains("\"tool_use_id\":\"ws1\""));
-        assert!(rendered.contains("\"type\":\"web_search_tool_result\""));
-    }
-
-    #[test]
-    fn known_files_keep_each_whole_read() {
-        let req: MessagesRequest = serde_json::from_value(serde_json::json!({
-            "model": "cursor:x",
+    fn tool_round_trip_matches_the_reference_client() {
+        let req = request(json!({
+            "model": "cursor:composer-2.5", "max_tokens": 1024,
+            "system": [{"type": "text", "text": "x-anthropic-billing-header: drop"}, {"type": "text", "text": "Be brief."}],
+            "tools": [{"name": "get_weather", "description": "Weather.", "input_schema": {"type": "object"}}],
             "messages": [
+                {"role": "user", "content": "Paris?"},
                 {"role": "assistant", "content": [
-                    {"type": "tool_use", "id": "r1", "name": "Read", "input": {"file_path": "/a"}},
-                    {"type": "tool_use", "id": "r2", "name": "Read", "input": {"file_path": "/b", "offset": 3}},
-                    {"type": "tool_use", "id": "r3", "name": "Read", "input": {"file_path": "/c"}},
-                    {"type": "tool_use", "id": "r4", "name": "Read", "input": {"file_path": "/d"}},
-                    {"type": "tool_use", "id": "r5", "name": "Read", "input": {"file_path": "/e"}}
+                    {"type": "thinking", "thinking": "PRIVATE", "signature": ""},
+                    {"type": "tool_use", "id": client_call_id("call-1\nfc_1"), "name": "get_weather", "input": {"city": "Paris"}}
                 ]},
-                {"role": "user", "content": [
-                    {"type": "tool_result", "tool_use_id": "r1", "content": "1\tdef a():\n2\t\n     3→    pass\n\n<system-reminder>\nnote\n</system-reminder>"},
-                    {"type": "tool_result", "tool_use_id": "r2", "content": "3\tx"},
-                    {"type": "tool_result", "tool_use_id": "r3", "content": "File does not exist.", "is_error": true},
-                    {"type": "tool_result", "tool_use_id": "r4", "content": "1\tx"},
-                    {"type": "tool_result", "tool_use_id": "r5", "content": [{"type": "text", "text": "no numbers here"}]}
-                ]}
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": client_call_id("call-1\nfc_1"), "content": "Sunny"}]}
             ]
-        }))
-        .unwrap();
-        let files = known_files(&req);
-        assert_eq!(
-            files["/a"],
-            KnownFile::Content("def a():\n\n    pass".into())
-        );
-        assert_eq!(files["/c"], KnownFile::Missing);
-        assert_eq!(files["/e"], KnownFile::Unreadable);
-        assert_eq!(files["/d"], KnownFile::Content("x".into()));
-        assert!(!files.contains_key("/b"));
-    }
-
-    fn files_after(blocks: serde_json::Value) -> HashMap<String, KnownFile> {
-        let req: MessagesRequest =
-            serde_json::from_value(serde_json::json!({"model": "cursor:x", "messages": blocks}))
-                .unwrap();
-        known_files(&req)
-    }
-
-    #[test]
-    fn a_tool_that_may_write_forgets_every_file_and_reads_in_flight() {
-        for (name, input) in [
-            ("Bash", serde_json::json!({"command": "sed -i s/x/y/ /a"})),
-            ("Bash", serde_json::json!({"command": "rm /a"})),
-            (
-                "Edit",
-                serde_json::json!({"file_path": "/c", "old_string": "x", "new_string": "y"}),
-            ),
+        }));
+        let translated = translate_request(&req).unwrap();
+        let text = serde_json::to_string(&translated).unwrap();
+        assert!(!text.contains("PRIVATE") && !text.contains("billing"));
+        let encoded = translated.encode();
+        // replay.py: system, user, assistant call, tool result, then the tool and max_tokens.
+        let mut expected = Vec::new();
+        for message in [
+            [varint_field(1, 4), string_field(2, "Be brief.")].concat(),
+            [varint_field(1, 1), string_field(2, "Paris?")].concat(),
+            [
+                varint_field(1, 2),
+                bytes_field(
+                    4,
+                    &[
+                        string_field(1, "call-1\nfc_1"),
+                        string_field(2, "get_weather"),
+                        bytes_field(3, &structure(&json!({"city": "Paris"}))),
+                    ]
+                    .concat(),
+                ),
+            ]
+            .concat(),
+            [
+                varint_field(1, 3),
+                bytes_field(
+                    6,
+                    &bytes_field(
+                        1,
+                        &[
+                            string_field(1, "call-1\nfc_1"),
+                            string_field(2, "get_weather"),
+                            bytes_field(3, &value(&json!("Sunny"))),
+                            varint_field(7, 0),
+                        ]
+                        .concat(),
+                    ),
+                ),
+            ]
+            .concat(),
         ] {
-            let files = files_after(serde_json::json!([
-                {"role": "assistant", "content": [{"type": "tool_use", "id": "r1", "name": "Read", "input": {"file_path": "/a"}}]},
-                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "r1", "content": "1\tx"}]},
-                {"role": "assistant", "content": [
-                    {"type": "tool_use", "id": "r2", "name": "Read", "input": {"file_path": "/b"}},
-                    {"type": "tool_use", "id": "b1", "name": name, "input": input}
-                ]},
-                {"role": "user", "content": [
-                    {"type": "tool_result", "tool_use_id": "r2", "content": "1\ty"},
-                    {"type": "tool_result", "tool_use_id": "b1", "content": ""}
-                ]}
-            ]));
-            assert!(files.is_empty(), "{name}: {files:?}");
+            expected.extend(bytes_field(1, &message));
         }
+        expected.extend(bytes_field(
+            2,
+            &[
+                string_field(1, "get_weather"),
+                string_field(2, "Weather."),
+                bytes_field(3, &structure(&json!({"jsonSchema": {"type": "object"}}))),
+            ]
+            .concat(),
+        ));
+        expected.extend(bytes_field(4, &varint_field(1, 1024)));
+        assert_eq!(encoded, expected);
     }
 
     #[test]
-    fn a_newer_failed_read_forgets_the_older_text() {
-        let files = files_after(serde_json::json!([
-            {"role": "assistant", "content": [{"type": "tool_use", "id": "r1", "name": "Read", "input": {"file_path": "/a"}}]},
-            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "r1", "content": "1\tx"}]},
-            {"role": "assistant", "content": [{"type": "tool_use", "id": "r2", "name": "Read", "input": {"file_path": "/a"}}]},
-            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "r2", "content": "EACCES: permission denied", "is_error": true}]}
-        ]));
-        assert!(files.is_empty(), "{files:?}");
+    fn call_ids_are_anthropic_safe_and_reversible() {
+        let id = client_call_id("call-1\nfc_2");
+        assert!(
+            id.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        );
+        assert_eq!(upstream_call_id(&id), "call-1\nfc_2");
+        assert_eq!(client_call_id("call_1"), "call_1");
+        assert_eq!(upstream_call_id("toolu_01abc"), "toolu_01abc");
+    }
+
+    #[test]
+    fn images_and_tool_result_images_reach_a_user_message_as_parts() {
+        let png = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}});
+        let req = request(json!({
+            "model": "cursor:composer-2.5", "max_tokens": 64,
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "look"}, png]},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "shot", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": [{"type": "text", "text": "done"}, png]}]}
+            ]
+        }));
+        let messages = translate_request(&req).unwrap().messages;
+        assert!(
+            matches!(&messages[0].parts[1], Part::Image { data, mime_type } if data == "QUJD" && mime_type == "image/png")
+        );
+        assert_eq!(messages[2].role, Role::Tool);
+        assert_eq!(messages[2].tool_result.as_ref().unwrap().result, "done");
+        assert_eq!(messages[3].role, Role::User);
+        assert!(matches!(&messages[3].parts[1], Part::Image { data, .. } if data == "QUJD"));
+    }
+
+    #[test]
+    fn server_and_advisor_tools_are_left_out() {
+        let req = request(json!({
+            "model": "cursor:composer-2.5", "max_tokens": 64,
+            "tools": [
+                {"name": "Read", "input_schema": {"type": "object"}},
+                {"type": "web_search_20250305", "name": "web_search"},
+                {"type": "advisor_20260301", "name": "advisor"}
+            ],
+            "messages": [{"role": "user", "content": "hi"}]
+        }));
+        let tools = translate_request(&req).unwrap().tools;
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "Read");
     }
 }

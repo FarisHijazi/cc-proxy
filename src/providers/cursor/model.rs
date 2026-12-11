@@ -247,7 +247,8 @@ async fn fetch_catalog(base: &str, token: &str) -> Result<Vec<CursorVariant>, St
         .header("connect-protocol-version", "1")
         .header("x-cursor-client-type", "cli")
         .json(&serde_json::json!({ "useModelParameters": true }))
-        .timeout(std::time::Duration::from_secs(10))
+        // The catalog is about 570 KB and takes longer than 10 s on a slow link.
+        .timeout(std::time::Duration::from_secs(60))
         .send()
         .await
         .map_err(|e| e.to_string())?;

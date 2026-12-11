@@ -53,7 +53,7 @@ fn translate(destination: &str, req: &MessagesRequest) -> anyhow::Result<Value> 
             "grok-arbitrary-supported-id".into(),
             GrokToolImageMode::Reject,
         )?)?,
-        "cursor" => json!(cursor::request::render_cursor_prompt(req)?),
+        "cursor" => serde_json::to_value(cursor::request::translate_request(req)?)?,
         "cursor-cli" => json!(cursor_cli::prompt::render_prompt(req)?),
         "agy-api" => agy_api::translate::request::translate_request(
             req,
@@ -232,13 +232,12 @@ fn image_inputs_are_pixels_or_an_explicit_capability_error() {
             let mut req = request(json!({"type":"thinking","thinking":PRIVATE}));
             req.messages[2].content = content;
             match translate(destination, &req) {
-                Ok(payload) if destination == "cursor" => {
-                    assert_eq!(
-                        cursor::request::cursor_selected_images(&req)[0].data,
-                        "QUJD"
-                    );
-                    assert!(payload.to_string().contains("image/png"));
-                }
+                Ok(payload) if destination == "cursor" => assert!(
+                    payload
+                        .to_string()
+                        .contains(r#""data":"QUJD","mime_type":"image/png","type":"image""#),
+                    "{destination}: {payload}"
+                ),
                 Ok(payload) if destination == "agy-api" => assert_eq!(
                     payload
                         .pointer("/request/contents/2/parts")
