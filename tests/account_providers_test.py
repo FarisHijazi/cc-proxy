@@ -122,7 +122,7 @@ def test_untagged_rows_are_classified_by_the_requested_model():
     found = providers["provider_usage"](db, now=NOW)["providers"]
     assert {name: card["requests"] for name, card in found.items()} == {
         "codex": 0, "cursor-cli": 2, "agy": 2, "agy-api": 3, "cursor": 2, "gemini": 2, "kimi": 1, "grok": 1, "zai": 1,
-        "minimax": 2, "local": 0}
+        "minimax": 2, "deepseek": 0, "local": 0}
     assert found["agy"]["last_model"] == "agy:claude-sonnet-4-6", "agy's claude ids are not Claude's"
     assert found["agy-api"]["last_model"] == "agy-api:gemini-4-neon-high", "agy-api rows are never agy's, nor agy's agy-api's"
     assert found["cursor-cli"]["errors"] == 1 and found["cursor-cli"]["last_model"] == "cursor-cli:claude-4.6-opus"
