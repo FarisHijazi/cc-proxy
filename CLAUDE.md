@@ -295,7 +295,11 @@ any of the three.
    "Error"): `ERROR_USAGE_PRICING_REQUIRED`, "Claude Opus 5 is not included in your weekly usage"
    (`unifiedSkuLimitKind: third_party_model`), is Cursor's weekly limit on third-party models, a 429. The dashboard's
    Cursor card does not read that meter (API showed 0% while every Cursor Claude id was refused; composer and grok
-   still answered). A streaming request holds its status for 20 s (`COMMIT_AFTER`), so an
+   still answered). **composer-2.5 is not a safe target for agentic work** (2026-12-12): asked only "Reply with the
+   single word hi." it answered with other people's material in 14 of 30 tries (file dumps, chat logs, log lines dated
+   months earlier, and `Read`/`WebSearch` calls for paths on another machine), each on the invocation id it was
+   given; a 22k-token Claude Code request came back clean 6 of 6, and grok-4.7 on Cursor 24 of 24 and 6 of 6.
+   `tmp/grok-infer/mixup_probe.py` (git-excluded) measures it. A streaming request holds its status for 20 s (`COMMIT_AFTER`), so an
    early refusal stays a 429; after that it answers 200 with SSE `: keep-alive` comments every 5 s until the whole
    message, or an `error` event, is ready. The server adds no prompt for composer (190 input
    tokens for a two-line request); grok-4.7 bills about 1.2k more. `x-cursor-client-version` must end in `-agent-host`
