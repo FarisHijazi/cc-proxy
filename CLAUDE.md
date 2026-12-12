@@ -121,7 +121,7 @@ that over duplicating per-backend logic.
 | `agy` | the Antigravity `agy` binary | none — reuses the CLI's |
 | `agy-api` | Antigravity's Cloud Code endpoint over HTTPS | reads and refreshes the `agy` CLI's stored session; the OAuth client comes from `CCP_AGY_API_CLIENT_ID` / `_SECRET` |
 | `zai`, `minimax`, `deepseek` | the vendor's Anthropic-compatible Messages API | API key file `<name>/api_key`, one key per line |
-| `nvidia`, `token-harbor`, `zro`, `requesty`, `orcarouter`, `kilo`, `ovh` (`src/providers/openai_vendors/`) | the vendor's OpenAI chat-completions API | API key file `<name>/api_key`; `kilo` and `ovh` need none |
+| `nvidia`, `token-harbor`, `zro`, `kilo` (`src/providers/openai_vendors/`) | the vendor's OpenAI chat-completions API | API key file `<name>/api_key`; `kilo` needs none |
 
 ## What this fork adds
 
@@ -366,26 +366,31 @@ any of the three.
    is whole.
 
 19. **OpenAI-compatible free vendors are one table** (`src/providers/openai_vendors/`, served by `GeminiProvider`'s
-    vendor mode, trap 12's translator). The table keeps only the rows a real Claude Code task passed through the
-    built router (owner's rule, 2026-12-12: the most requests and tokens per minute for strong models). A row is a
-    name, a base URL (`CCP_<NAME>_BASE_URL`), the model ids and whether it is keyless. Ids are `<vendor>/<upstream id>`
-    (for example `nvidia/minimaxai/minimax-m3.1-flash`, `token-harbor/deepseek-v4.1-flash:free`): the first segment
-    names the row, the rest goes upstream unchanged. No reserved prefix is captured (`claude-`, `gemini-`, `glm-`,
-    `minimax-`, `deepseek-`, `kimi`, `grok`, `cursor`, `agy`, `gpt`, `sol`, `luna`, `terra`, `astra`, `fable`, `opus`,
-    `sonnet`, `haiku`). The key is the first line of `<config dir>/<name>/api_key`; a row is listed when that file has
-    a key, or at once when it is keyless (`kilo`: 200 requests an hour per address; `ovh`: 2 a minute per model);
-    asking for the id by name still routes. Requests carry a `cc-proxy/<version>` User-Agent: Cloudflare in front
-    of Zro refuses a request with none (error 1010). An upstream 401, 402, 403 or 429 becomes a plain 429 with
-    `retry-after`; a 400 or 404 about the model is a 400; a 5xx or a dropped connection is a 502. A row's default
-    chain is the row, then `accounts`, then `codex`. Passed on 2026-12-12 (read, edit, run): NVIDIA MiniMax M3.1
-    Flash (58 s) and Kimi K3.1 Pro (297 s), Token Harbor `deepseek-v4.1-flash:free` (53 s), Zro `deepseek-v4.1-flash`
-    (47 s), Kilo `nvidia/nemotron-3.5-lightning:free` (77 s), Requesty `nvidia/nemotron-3.5-lightning-30b-a3b`
-    (390 s). NVIDIA GLM 5.3 Flash answered but took 170 s to its first byte; NVIDIA Mistral Large 4 answered 400.
-    Left out because they failed the same gate: AIHubMix (its free models answer a text refusal "to prevent abuse of
-    free resources" until the account unlocks), Google AI Studio (403), Hugging Face (402). OrcaRouter is in the
-    table but unverified (its free models unlock once a GitHub account is linked). Zro and Token Harbor also
-    document a Messages endpoint, but their pages show `Authorization: Bearer`, not the `x-api-key` the keyed relay
-    sends, so they go through chat completions.
+    vendor mode, trap 12's translator). Every model in it passed a real Claude Code task (read, edit, run) through
+    the built router on 2026-12-12 (owner's rule: the most requests and tokens per minute for strong models, so a
+    thin provider gets no row). A row is a name, a base URL (`CCP_<NAME>_BASE_URL`), the model ids and whether it is
+    keyless. Ids are `<vendor>/<upstream id>` (for example `nvidia/minimaxai/minimax-m3.1-flash`,
+    `token-harbor/deepseek-v4.1-flash:free`): the first segment names the row, the rest goes upstream unchanged. No
+    reserved prefix is captured (`claude-`, `gemini-`, `glm-`, `minimax-`, `deepseek-`, `kimi`, `grok`, `cursor`, `agy`,
+    `gpt`, `sol`, `luna`, `terra`, `astra`, `fable`, `opus`, `sonnet`, `haiku`). The key is the first line of
+    `<config dir>/<name>/api_key`; a row is listed when that file has a key, or at once when it is keyless (`kilo`:
+    200 requests an hour per address); asking for the id by name still routes. Requests carry a `cc-proxy/<version>`
+    User-Agent: Cloudflare in front of Zro refuses a request with none (error 1010). An upstream 401, 402, 403 or 429
+    becomes a plain 429 with `retry-after`; a 400 or 404 about the model is a 400; a 5xx or a dropped connection is a
+    502. A row's default chain is the row, then `accounts`, then `codex`.
+    Passed, with the task's duration: NVIDIA MiniMax M3.1 Flash (58 s), Nemotron 3 Ultra 550B (91 s), Step 5 Preview
+    (57 s), Nemotron 3.5 Super VL 120B (43 s), Poolside Laguna XS (53 s), Inkling 2 Mini (96 s) and Kimi K3.1 Pro
+    (297 s); Token Harbor `deepseek-v4.1-flash:free` (53 s), `deepseek-v4-flash:free` (60 s) and
+    `mimo-v2.6-flash:free` (72 s); Zro `deepseek-v4.1-flash` (47 s) and `deepseek-v4-flash-0731` (51 s); Kilo
+    `nvidia/nemotron-3.5-lightning:free` (77 s), `nvidia/nemotron-3.5-super-vl:free` (151 s) and
+    `meta/muse-ember-1.1:free` (235 s).
+    Left out after the same gate: NVIDIA GLM 5.3 Flash (170 s to its first byte) and Mistral Large 4 (400), Zro GLM
+    5.3 Flash (no answer in 420 s), Requesty (200 requests a day; one model passed in 390 s, two never answered), OVH
+    (every model answered "temporarily limiting requests" at once), OrcaRouter (its free models refuse until the
+    workspace owner links a GitHub account registered for some time), Groq (8k tokens a minute), AIHubMix (a text
+    refusal "to prevent abuse of free resources" until the account unlocks), Google AI Studio (403) and Hugging Face
+    (402). Zro and Token Harbor also document a Messages endpoint, but their pages show `Authorization: Bearer`, not
+    the `x-api-key` the keyed relay sends, so they go through chat completions.
 
 ## Working on it
 

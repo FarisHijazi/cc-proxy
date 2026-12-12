@@ -1,9 +1,9 @@
 //! OpenAI-compatible vendors served by one table. Each row is a name, a base
 //! URL and the model ids worth using. A row is listed when its key file
 //! `<config dir>/<name>/api_key` is not empty, or at once when the row is
-//! keyless; asking for its id by name still routes. Listed means named by the
-//! provider's own catalogue and checked once with a tools request, not
-//! guaranteed: free tiers change.
+//! keyless; asking for its id by name still routes. Every listed model passed a
+//! real Claude Code task (read, edit, run) through this router on 2026-12-12;
+//! free tiers change, so a row can still run out later.
 //!
 //! The table keeps the providers with the most requests and tokens per minute
 //! for strong models (owner's rule, 2026-12-12); a thin one is not worth a row.
@@ -87,7 +87,11 @@ pub static NVIDIA: Vendor = vendor(
     "CCP_NVIDIA_BASE_URL",
     &[
         "minimaxai/minimax-m3.1-flash",
-        "z-ai/glm-5.3-flash",
+        "nvidia/nemotron-3-ultra-550b-a55b",
+        "stepfun-ai/step-5-preview",
+        "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        "poolside/laguna-xs-2.1",
+        "thinkingmachines/inkling-2-mini",
         "moonshotai/kimi-k3.1-pro",
     ],
 );
@@ -103,40 +107,13 @@ pub static TOKEN_HARBOR: Vendor = vendor(
         "mimo-v2.6-flash:free",
     ],
 );
-/// A daily allowance on the DeepSeek and GLM flash models.
+/// A daily allowance on the DeepSeek flash models.
 pub static ZRO: Vendor = vendor(
     "zro",
     "Zro",
     "https://zro.moonmath.ai/v1",
     "CCP_ZRO_BASE_URL",
-    &[
-        "deepseek-v4.1-flash",
-        "deepseek-v4-flash-0731",
-        "glm-5.3-flash",
-    ],
-);
-/// 20 requests a minute, 200 a day.
-pub static REQUESTY: Vendor = vendor(
-    "requesty",
-    "Requesty",
-    "https://router.requesty.ai/v1",
-    "CCP_REQUESTY_BASE_URL",
-    &[
-        "nvidia/nemotron-3.5-lightning-30b-a3b",
-        "nvidia/nemotron-3-ultra-550b-a55b",
-        "google/gemma-4-31b-it",
-    ],
-);
-/// 10 requests a minute, 50 a day; the free models unlock once a GitHub account is linked.
-pub static ORCAROUTER: Vendor = vendor(
-    "orcarouter",
-    "OrcaRouter",
-    "https://api.orcarouter.ai/v1",
-    "CCP_ORCAROUTER_BASE_URL",
-    &[
-        "z-ai/glm-5.3-flash-free",
-        "deepseek/deepseek-v4.1-flash-free",
-    ],
+    &["deepseek-v4.1-flash", "deepseek-v4-flash-0731"],
 );
 /// 200 requests an hour per address without an account.
 pub static KILO: Vendor = keyless_vendor(
@@ -150,38 +127,8 @@ pub static KILO: Vendor = keyless_vendor(
         "meta/muse-ember-1.1:free",
     ],
 );
-/// 2 requests a minute per model per address without an account.
-pub static OVH: Vendor = keyless_vendor(
-    "ovh",
-    "OVH AI Endpoints",
-    "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1",
-    "CCP_OVH_BASE_URL",
-    &[
-        "DeepSeek-V4.1-Flash-1017",
-        "gpt-oss-120b",
-        "Qwen3.8-27B",
-        "Qwen3.5-397B-A17B",
-    ],
-);
-/// 8k tokens a minute on most chat models: too small for a coding prompt.
-pub static GROQ: Vendor = vendor(
-    "groq",
-    "Groq",
-    "https://api.groq.com/openai/v1",
-    "CCP_GROQ_BASE_URL",
-    &["openai/gpt-oss-120b", "qwen/qwen3.8-27b"],
-);
 
-pub static VENDORS: &[&Vendor] = &[
-    &NVIDIA,
-    &TOKEN_HARBOR,
-    &ZRO,
-    &REQUESTY,
-    &ORCAROUTER,
-    &KILO,
-    &OVH,
-    &GROQ,
-];
+pub static VENDORS: &[&Vendor] = &[&NVIDIA, &TOKEN_HARBOR, &ZRO, &KILO];
 
 /// The vendor a `<name>/<model>` id names, if `name` is a table row.
 pub fn vendor_for_model(model: &str) -> Option<&'static Vendor> {

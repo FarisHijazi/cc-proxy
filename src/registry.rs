@@ -662,8 +662,8 @@ mod tests {
         for (model, provider) in [
             ("zro/deepseek-v4.1-flash", "zro"),
             ("kilo/nvidia/nemotron-3.5-lightning:free", "kilo"),
-            ("nvidia/z-ai/glm-5.3-flash", "nvidia"),
-            ("groq/openai/gpt-oss-120b", "groq"),
+            ("nvidia/nvidia/nemotron-3-ultra-550b-a55b", "nvidia"),
+            ("token-harbor/deepseek-v4.1-flash:free", "token-harbor"),
         ] {
             assert_eq!(
                 registry
