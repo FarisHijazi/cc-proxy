@@ -101,6 +101,12 @@ impl Registry {
             "local".into(),
             crate::providers::gemini::GeminiProvider::local().supported_models(),
         );
+        for vendor in crate::providers::openai_vendors::VENDORS {
+            models.insert(
+                vendor.name.into(),
+                crate::providers::gemini::GeminiProvider::vendor(vendor).supported_models(),
+            );
+        }
         let mut handlers = BTreeMap::new();
         for (name, entries) in &models {
             let handler: Arc<dyn Provider> = match name.as_str() {
@@ -113,12 +119,23 @@ impl Registry {
                 "gemini" => Arc::new(crate::providers::gemini::GeminiProvider::new()),
                 "local" => Arc::new(crate::providers::gemini::GeminiProvider::local()),
                 "grok" => Arc::new(crate::providers::grok::GrokProvider::new()),
-                _ => match crate::providers::keyed::VENDORS
-                    .into_iter()
+                _ => match crate::providers::openai_vendors::VENDORS
+                    .iter()
+                    .copied()
                     .find(|vendor| vendor.name == name)
                 {
-                    Some(vendor) => Arc::new(crate::providers::keyed::KeyedProvider::new(vendor)),
-                    None => Arc::new(PlaceholderProvider::new(name, entries.clone())),
+                    Some(vendor) => {
+                        Arc::new(crate::providers::gemini::GeminiProvider::vendor(vendor))
+                    }
+                    None => match crate::providers::keyed::VENDORS
+                        .into_iter()
+                        .find(|vendor| vendor.name == name)
+                    {
+                        Some(vendor) => {
+                            Arc::new(crate::providers::keyed::KeyedProvider::new(vendor))
+                        }
+                        None => Arc::new(PlaceholderProvider::new(name, entries.clone())),
+                    },
                 },
             };
             handlers.insert(name.clone(), handler);
@@ -279,10 +296,15 @@ impl Registry {
             ("minimax", crate::providers::keyed::MINIMAX.label),
             ("deepseek", crate::providers::keyed::DEEPSEEK.label),
         ];
+        let vendor_labels: Vec<(&str, &str)> = crate::providers::openai_vendors::VENDORS
+            .iter()
+            .map(|vendor| (vendor.name, vendor.label))
+            .collect();
         let mut catalog = serde_json::Map::new();
         for (provider, models) in groups {
             let label = labels
                 .iter()
+                .chain(vendor_labels.iter())
                 .find(|(name, _)| *name == provider)
                 .map(|(_, label)| *label)
                 .unwrap_or(&provider);
@@ -386,6 +408,13 @@ impl Registry {
         }
         if normalized.to_ascii_lowercase().starts_with("deepseek-") {
             return self.handlers.get("deepseek").cloned();
+        }
+        // `<vendor>/<upstream id>`: the first segment names a table row, the
+        // rest goes upstream unchanged. Checked last so no reserved prefix
+        // (claude-, gemini-, glm-, minimax-, deepseek-, kimi, grok, cursor,
+        // agy, gpt, the codex aliases) can be captured.
+        if let Some(vendor) = crate::providers::openai_vendors::vendor_for_model(&normalized) {
+            return self.handlers.get(vendor.name).cloned();
         }
 
         None
@@ -625,6 +654,56 @@ mod tests {
         assert_eq!(listed.len(), crate::providers::keyed::MINIMAX.models.len());
         assert!(listed.contains(&serde_json::json!("MiniMax-M4")));
         assert_eq!(catalog["zai"]["label"], "Z.ai GLM");
+    }
+
+    #[test]
+    fn openai_vendor_ids_route_by_their_first_segment() {
+        let registry = Registry::with_default_alias();
+        for (model, provider) in [
+            ("zro/deepseek-v4.1-flash", "zro"),
+            ("kilo/nvidia/nemotron-3.5-lightning:free", "kilo"),
+            ("nvidia/z-ai/glm-5.3-flash", "nvidia"),
+            ("groq/openai/gpt-oss-120b", "groq"),
+        ] {
+            assert_eq!(
+                registry
+                    .provider_for_model(model, None)
+                    .map(|p| p.name().to_string()),
+                Some(provider.to_string()),
+                "{model}"
+            );
+        }
+        // No reserved prefix is captured by a vendor row.
+        for model in [
+            "claude-opus-5",
+            "gemini-3-flash",
+            "glm-5.4",
+            "minimax-m4",
+            "deepseek-v4-pro",
+            "kimi-k3",
+            "grok-4.5",
+            "cursor-agent",
+            "agy:claude-opus",
+            "gpt-5.6-terra",
+            "sol",
+            "luna",
+            "terra",
+            "astra",
+            "fable",
+            "opus",
+            "sonnet",
+            "haiku",
+        ] {
+            assert_ne!(
+                registry.provider_for_model(model, None).map(|p| {
+                    crate::providers::openai_vendors::VENDORS
+                        .iter()
+                        .any(|vendor| vendor.name == p.name())
+                }),
+                Some(true),
+                "{model}"
+            );
+        }
     }
 
     #[test]

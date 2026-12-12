@@ -915,6 +915,7 @@ are listed, never on the request path.
 | `gemini` | something is listening at `gemini.baseUrl` |
 | `kimi`, `grok` | signed in through this proxy |
 | `zai`, `minimax` | an API key is in `<config dir>/zai/api_key` or `<config dir>/minimax/api_key` |
+| an OpenAI vendor row (`nvidia`, `token-harbor`, `zro`, ...) | an API key is in `<config dir>/<name>/api_key`; `kilo` and `ovh` need none |
 
 Routing stays permissive: an id that is hidden still routes if you ask for it by
 name, so signing into a backend takes effect without restarting the proxy. The
@@ -1237,6 +1238,16 @@ MiniMax uses the international host `https://api.minimax.io/anthropic`; a
 Coding Plan key from it is rejected by the China host. A bad key, a spent plan
 or an exhausted balance answers as a plain 429, so the fallback chain (the
 vendor, then Claude accounts, then Codex) takes the request instead.
+
+### OpenAI-compatible vendors (`nvidia`, `token-harbor`, `zro`, ...)
+
+One table (`src/providers/openai_vendors/`) covers the free OpenAI chat-completions providers with the most
+requests and tokens per minute for strong models. Ask for `<vendor>/<model>` (for example
+`nvidia/minimaxai/minimax-m3.1-flash`) and the part after the first slash goes upstream unchanged. Put the key in
+`<config dir>/<vendor>/api_key`; the models stay hidden until that file exists, except for the keyless rows
+(`kilo`, `ovh`), which work at once. `CCP_<NAME>_BASE_URL` overrides the base URL. A rejected or spent key
+answers as a plain 429, so the fallback chain (the vendor, then Claude accounts, then Codex) takes the request.
+Free tiers change: a listed id is known to work only after one live tools request.
 
 ### Locking the proxy (optional)
 
