@@ -1,7 +1,7 @@
 //! `RunInferenceServerMessage` frames for tests, shaped like the live captures in
 //! `tests/fixtures/cursor/`.
 
-use super::connect::{FLAG_END, encode_connect_frame};
+use super::connect::{FLAG_END, FLAG_GZIP, encode_connect_frame};
 use super::proto::{bytes_field, string_field, varint_field};
 
 fn response_frame(part_field: u64, part: &[u8]) -> Vec<u8> {
@@ -37,6 +37,13 @@ pub(crate) fn stream_error_frame(code: &str, message: &str) -> Vec<u8> {
 
 pub(crate) fn end_frame() -> Vec<u8> {
     encode_connect_frame(b"{}", FLAG_END).to_vec()
+}
+
+pub(crate) fn gzip_end_frame(payload: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(payload).unwrap();
+    encode_connect_frame(encoder.finish().unwrap(), FLAG_END | FLAG_GZIP).to_vec()
 }
 
 pub(crate) fn error_end_frame(code: &str, message: &str) -> Vec<u8> {

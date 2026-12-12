@@ -288,7 +288,14 @@ any of the three.
    (END frame, HTTP body, in-band `stream_error` / `invocation_end`): `resource_exhausted` (usage limit,
    `ERROR_RATE_LIMITED_CHANGEABLE`) is a 429 with `retry-after: 60`; `not_found` (unknown model, also a bare HTTP 404)
    and `invalid_argument` are a 400; the rest a 502. A 401/403, or a 429 of either kind, tries the next sign-in
-   (cursor-agent's, then the Grok Build CLI's; they can be different Cursor accounts) before the client hears it. A streaming request holds its status for 20 s (`COMMIT_AFTER`), so an
+   (cursor-agent's, then the Grok Build CLI's; they can be different Cursor accounts) before the client hears it.
+   **The END frame arrives gzip-compressed whenever it carries an error** (2026-12-12), so it is decompressed before it
+   is read: read raw, Cursor's usage limit looked like an empty turn (502), and neither the next sign-in nor the
+   cooldown followed. Cursor's own words are `details[0].debug.details.title` and `.detail` (`message` is only
+   "Error"): `ERROR_USAGE_PRICING_REQUIRED`, "Claude Opus 5 is not included in your weekly usage"
+   (`unifiedSkuLimitKind: third_party_model`), is Cursor's weekly limit on third-party models, a 429. The dashboard's
+   Cursor card does not read that meter (API showed 0% while every Cursor Claude id was refused; composer and grok
+   still answered). A streaming request holds its status for 20 s (`COMMIT_AFTER`), so an
    early refusal stays a 429; after that it answers 200 with SSE `: keep-alive` comments every 5 s until the whole
    message, or an `error` event, is ready. The server adds no prompt for composer (190 input
    tokens for a two-line request); grok-4.7 bills about 1.2k more. `x-cursor-client-version` must end in `-agent-host`
