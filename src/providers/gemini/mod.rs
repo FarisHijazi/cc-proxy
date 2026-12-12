@@ -46,10 +46,20 @@ use self::models::{GEMINI_DEFAULT_MODEL, GEMINI_MODELS, assert_allowed_model, re
 use self::translate::request::translate_request_with;
 use self::translate::stream::StreamTranslator;
 
+/// Which OpenAI chat-completions server this transport talks to.
+enum Mode {
+    /// gemini-web-api: no key of its own, the Google session lives there.
+    Gemini,
+    /// One self-hosted server, from `local.*` / `CCP_LOCAL_*`.
+    Local,
+    /// One row of [`crate::providers::openai_vendors::VENDORS`].
+    Vendor(&'static crate::providers::openai_vendors::Vendor),
+}
+
 /// Shared OpenAI chat-completions transport. Gemini retains its existing
 /// defaults; the optional local backend has independent endpoint/model config.
 pub struct GeminiProvider {
-    local: bool,
+    mode: Mode,
 }
 
 impl Default for GeminiProvider {
@@ -60,15 +70,34 @@ impl Default for GeminiProvider {
 
 impl GeminiProvider {
     pub fn new() -> Self {
-        Self { local: false }
+        Self { mode: Mode::Gemini }
     }
 
     pub fn local() -> Self {
-        Self { local: true }
+        Self { mode: Mode::Local }
+    }
+
+    pub fn vendor(vendor: &'static crate::providers::openai_vendors::Vendor) -> Self {
+        Self {
+            mode: Mode::Vendor(vendor),
+        }
+    }
+
+    fn is_local(&self) -> bool {
+        matches!(self.mode, Mode::Local)
     }
 
     fn client(&self) -> anyhow::Result<GeminiClient> {
-        if !self.local {
+        if let Mode::Vendor(vendor) = self.mode {
+            if !vendor.configured() {
+                anyhow::bail!("no {} API key is configured", vendor.label);
+            }
+            return GeminiClient::new(
+                crate::config::openai_vendor_base_url(vendor),
+                vendor.api_key(),
+            );
+        }
+        if !self.is_local() {
             return GeminiClient::from_config();
         }
         crate::config::local_context_window()?;
@@ -90,7 +119,12 @@ impl GeminiProvider {
         ctx: &RequestContext,
     ) -> Result<(String, translate::request::GeminiChatRequest), ProviderError> {
         let requested = body.model.as_deref().unwrap_or(GEMINI_DEFAULT_MODEL);
-        let resolved = if self.local {
+        let resolved = if let Mode::Vendor(vendor) = self.mode {
+            requested
+                .strip_prefix(&format!("{}/", vendor.name))
+                .unwrap_or(requested)
+                .to_string()
+        } else if self.is_local() {
             let config = crate::config::local_config();
             config
                 .upstream_model
@@ -98,7 +132,7 @@ impl GeminiProvider {
         } else {
             resolve_model(requested)
         };
-        if !self.local {
+        if matches!(self.mode, Mode::Gemini) {
             assert_allowed_model(&resolved).map_err(|error| {
                 ProviderError::new(
                     StatusCode::BAD_REQUEST,
@@ -114,14 +148,14 @@ impl GeminiProvider {
             monitor.model_resolved(&ctx.req_id, &resolved);
         }
         let mut translated =
-            translate_request_with(body, &resolved, self.local).map_err(|error| {
+            translate_request_with(body, &resolved, self.is_local()).map_err(|error| {
                 ProviderError::new(
                     StatusCode::BAD_REQUEST,
                     ProviderErrorKind::InvalidRequest,
                     error.to_string(),
                 )
             })?;
-        if self.local {
+        if self.is_local() {
             translated.stream_options = Some(serde_json::json!({"include_usage": true}));
             // Some local servers accept only string tool_choice values. A
             // single advertised function + required preserves named selection.
@@ -159,7 +193,18 @@ impl Provider for GeminiProvider {
     /// A TCP connect rather than an HTTP request — enough to tell a listening
     /// server from nothing at all, and bounded so a listing never hangs on it.
     fn availability(&self) -> crate::provider::Availability {
-        let base_url = if self.local {
+        if let Mode::Vendor(vendor) = self.mode {
+            return if !vendor.configured() {
+                crate::provider::Availability::unavailable(format!(
+                    "put a {} key in {}",
+                    vendor.label,
+                    vendor.key_path().display()
+                ))
+            } else {
+                crate::provider::Availability::Ready
+            };
+        }
+        let base_url = if self.is_local() {
             if let Err(error) = crate::config::local_context_window() {
                 return crate::provider::Availability::unavailable(error.to_string());
             }
@@ -184,11 +229,22 @@ impl Provider for GeminiProvider {
     }
 
     fn name(&self) -> &'static str {
-        if self.local { "local" } else { "gemini" }
+        match self.mode {
+            Mode::Local => "local",
+            Mode::Gemini => "gemini",
+            Mode::Vendor(vendor) => vendor.name,
+        }
     }
 
     fn supported_models(&self) -> Vec<String> {
-        if self.local {
+        if let Mode::Vendor(vendor) = self.mode {
+            return vendor
+                .models
+                .iter()
+                .map(|model| format!("{}/{}", vendor.name, model))
+                .collect();
+        }
+        if self.is_local() {
             return vec![
                 crate::config::local_config()
                     .model
@@ -202,7 +258,11 @@ impl Provider for GeminiProvider {
     }
 
     fn cli(&self) -> &'static dyn CliHandlers {
-        if self.local { &LOCAL_CLI } else { &GEMINI_CLI }
+        if self.is_local() {
+            &LOCAL_CLI
+        } else {
+            &GEMINI_CLI
+        }
     }
 
     async fn handle_messages(&self, body: MessagesRequest, ctx: RequestContext) -> Response {
@@ -217,7 +277,7 @@ impl Provider for GeminiProvider {
             Ok(prepared) => prepared,
             Err(error) => return provider_error_response(&error),
         };
-        let resolved = if self.local {
+        let resolved = if self.is_local() {
             body.model.clone().unwrap_or(upstream_model)
         } else {
             upstream_model
@@ -247,7 +307,7 @@ impl Provider for GeminiProvider {
         if let Some(monitor) = ctx.monitor.as_ref() {
             monitor.upstream_started(&ctx.req_id);
         }
-        if self.local && want_stream {
+        if self.is_local() && want_stream {
             // Start downstream streaming before even the upstream headers arrive:
             // CPU prefill can exceed a forward proxy's response-idle deadline.
             let upstream = futures_util::stream::once(async move {
@@ -343,7 +403,7 @@ impl Provider for GeminiProvider {
         body.stream = true;
         let message_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
         let (upstream_model, mut translated) = self.prepare(&body, &ctx)?;
-        let resolved = if self.local {
+        let resolved = if self.is_local() {
             body.model.clone().unwrap_or(upstream_model)
         } else {
             upstream_model
@@ -595,6 +655,9 @@ fn gemini_provider_error(error: GeminiError) -> ProviderError {
     if let Some(overflow) = context_overflow(&error) {
         return overflow;
     }
+    if let Some(mapped) = vendor_error(&error) {
+        return mapped;
+    }
     let kind = match error.status {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ProviderErrorKind::Authentication,
         StatusCode::TOO_MANY_REQUESTS => ProviderErrorKind::RateLimit,
@@ -610,8 +673,65 @@ fn gemini_provider_error(error: GeminiError) -> ProviderError {
     provider_error
 }
 
+/// An OpenAI vendor's answer, mapped so the fallback chain can walk it.
+/// A spent key or a quota (401, 402, 403, 429) becomes a plain 429 and is never
+/// retried inside the same request; a 400 or 404 about the model stops the
+/// chain; a 5xx or a dropped connection is a 502. The key is never in the text.
+fn vendor_error(error: &GeminiError) -> Option<ProviderError> {
+    let body: serde_json::Value =
+        serde_json::from_str(&error.message).unwrap_or(serde_json::Value::Null);
+    let detail = body.get("error").unwrap_or(&body);
+    let code = detail
+        .get("code")
+        .and_then(|value| value.as_str().or_else(|| value.as_i64().map(|_| "")))
+        .unwrap_or("");
+    let text = detail
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let about_model = matches!(
+        error.status,
+        StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND
+    ) && (text.to_ascii_lowercase().contains("model")
+        || code.to_ascii_lowercase().contains("model"));
+    let (status, kind, retry_after) = match error.status {
+        StatusCode::UNAUTHORIZED
+        | StatusCode::PAYMENT_REQUIRED
+        | StatusCode::FORBIDDEN
+        | StatusCode::TOO_MANY_REQUESTS => (
+            StatusCode::TOO_MANY_REQUESTS,
+            ProviderErrorKind::RateLimit,
+            Some(error.retry_after.clone().unwrap_or_else(|| "60".into())),
+        ),
+        _ if about_model => (
+            StatusCode::BAD_REQUEST,
+            ProviderErrorKind::InvalidRequest,
+            None,
+        ),
+        status if status.is_server_error() || status == StatusCode::BAD_GATEWAY => {
+            (StatusCode::BAD_GATEWAY, ProviderErrorKind::Api, None)
+        }
+        _ => return None,
+    };
+    let mut mapped = ProviderError::new(
+        status,
+        kind,
+        format!("openai vendor upstream returned {}", error.status.as_u16()),
+    );
+    mapped.retry_after = retry_after;
+    Some(mapped)
+}
+
 fn provider_error_response(error: &ProviderError) -> Response {
-    json_error(error.status, error.error_type(), error.message.clone())
+    let mut response = json_error(error.status, error.error_type(), error.message.clone());
+    if let Some(retry_after) = error.retry_after.as_deref()
+        && let Ok(value) = http::HeaderValue::from_str(retry_after)
+    {
+        response
+            .headers_mut()
+            .insert(http::header::RETRY_AFTER, value);
+    }
+    response
 }
 
 fn gemini_error_response(error: &GeminiError) -> Response {
@@ -956,6 +1076,180 @@ mod tests {
         };
         let (resolved, _) = GeminiProvider::new().prepare(&body, &ctx).expect("prepare");
         assert_eq!(resolved, GEMINI_DEFAULT_MODEL);
+    }
+
+    fn vendor() -> &'static crate::providers::openai_vendors::Vendor {
+        crate::providers::openai_vendors::VENDORS
+            .iter()
+            .copied()
+            .find(|vendor| vendor.name == "zro")
+            .expect("zro row")
+    }
+
+    fn vendor_provider() -> GeminiProvider {
+        GeminiProvider::vendor(vendor())
+    }
+
+    #[test]
+    fn vendor_model_id_keeps_only_the_upstream_part() {
+        let body = MessagesRequest {
+            model: Some("zro/deepseek-v4.1-flash".into()),
+            max_tokens: Some(16),
+            messages: vec![],
+            stream: false,
+            bypass_provider_model_override: false,
+            extra: serde_json::Map::new(),
+        };
+        let ctx = RequestContext {
+            req_id: "req".into(),
+            session_id: None,
+            session_seq: None,
+            provider: "zro".into(),
+            traffic: None,
+            monitor: None,
+            passthrough: None,
+        };
+        let (resolved, translated) = vendor_provider().prepare(&body, &ctx).expect("prepare");
+        assert_eq!(resolved, "deepseek-v4.1-flash");
+        assert_eq!(translated.model, "deepseek-v4.1-flash");
+    }
+
+    #[test]
+    fn vendor_is_hidden_without_a_key_and_listed_with_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // SAFETY: tests run single-threaded (`--test-threads=1`).
+        unsafe { std::env::set_var("CCP_CONFIG_DIR", dir.path()) };
+        let provider = vendor_provider();
+        assert!(!provider.availability().is_ready(), "no key file");
+        let key = dir.path().join("zro").join("api_key");
+        std::fs::create_dir_all(key.parent().expect("parent")).expect("dir");
+        std::fs::write(&key, "k-1\nk-2\n").expect("key");
+        assert!(provider.availability().is_ready(), "key file");
+        assert!(
+            provider
+                .supported_models()
+                .contains(&"zro/deepseek-v4.1-flash".to_string())
+        );
+        unsafe { std::env::remove_var("CCP_CONFIG_DIR") };
+    }
+
+    fn mapped(status: StatusCode, body: &str, retry_after: Option<&str>) -> ProviderError {
+        vendor_error(&GeminiError {
+            status,
+            message: body.into(),
+            retry_after: retry_after.map(str::to_string),
+        })
+        .expect("mapped")
+    }
+
+    #[test]
+    fn vendor_errors_map_to_the_chain_statuses() {
+        for status in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::PAYMENT_REQUIRED,
+            StatusCode::FORBIDDEN,
+            StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            let error = mapped(status, r#"{"error":{"message":"no"}}"#, None);
+            assert_eq!(error.status, StatusCode::TOO_MANY_REQUESTS, "{status}");
+            assert_eq!(error.retry_after.as_deref(), Some("60"), "{status}");
+            assert!(!error.message.contains("k-"), "{status}");
+        }
+        let kept = mapped(
+            StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"message":"slow"}}"#,
+            Some("7"),
+        );
+        assert_eq!(kept.retry_after.as_deref(), Some("7"));
+        for (status, body) in [
+            (
+                StatusCode::NOT_FOUND,
+                r#"{"error":{"message":"model not found"}}"#,
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                r#"{"error":{"code":"model_not_found"}}"#,
+            ),
+        ] {
+            assert_eq!(mapped(status, body, None).status, StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(
+            mapped(StatusCode::INTERNAL_SERVER_ERROR, "boom", None).status,
+            StatusCode::BAD_GATEWAY
+        );
+        let refused = GeminiError {
+            status: StatusCode::BAD_GATEWAY,
+            message: "cannot reach the OpenAI-compatible server at http://x (connection refused)"
+                .into(),
+            retry_after: None,
+        };
+        assert_eq!(
+            vendor_error(&refused).expect("refused").status,
+            StatusCode::BAD_GATEWAY
+        );
+        assert!(
+            vendor_error(&GeminiError {
+                status: StatusCode::BAD_REQUEST,
+                message: r#"{"error":{"message":"bad json schema"}}"#.into(),
+                retry_after: None,
+            })
+            .is_none()
+        );
+    }
+
+    const TOOL_TURN: &str = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"pa\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"th\\\":\\\"a.txt\\\"}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+
+    fn tool_events(sse: &[u8]) -> (String, String) {
+        let events: Vec<(String, serde_json::Value)> = crate::anthropic::sse::parse_sse_events(sse)
+            .into_iter()
+            .map(|event| {
+                (
+                    event.event.unwrap_or_default(),
+                    serde_json::from_str(&event.data).unwrap_or(serde_json::Value::Null),
+                )
+            })
+            .collect();
+        let name = events
+            .iter()
+            .find(|(kind, _)| kind == "content_block_start")
+            .map(|(_, data)| {
+                data["content_block"]["name"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .expect("tool start");
+        let arguments: String = events
+            .iter()
+            .filter_map(|(_, data)| data.pointer("/delta/partial_json").and_then(|v| v.as_str()))
+            .collect();
+        (name, arguments)
+    }
+
+    #[test]
+    fn vendor_tool_turn_streams_and_buffers_to_the_same_tool_use() {
+        let streamed = crate::providers::gemini::translate::stream::translate_stream_bytes(
+            TOOL_TURN.as_bytes(),
+            "msg_v",
+            "zro/deepseek-v4.1-flash",
+        );
+        let (name, arguments) = tool_events(&streamed);
+        assert_eq!(name, "read");
+        assert_eq!(arguments, r#"{"path":"a.txt"}"#);
+        let value = crate::anthropic::accumulate::accumulate_response(
+            &streamed,
+            "msg_v",
+            "zro/deepseek-v4.1-flash",
+        )
+        .expect("accumulate");
+        assert_eq!(value["stop_reason"], "tool_use");
+        assert_eq!(value["content"][0]["name"], "read");
+        assert_eq!(value["content"][0]["input"]["path"], "a.txt");
     }
 }
 

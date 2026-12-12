@@ -303,17 +303,26 @@ fn normalize(model: &str) -> String {
 
 /// The router's own defaults, for dashboards to show and edit from.
 pub fn defaults() -> Value {
-    json!({
-        "chains": {
-            "claude": DEFAULT_CLAUDE,
-            "codex": DEFAULT_CODEX,
-            "kimi": DEFAULT_KIMI,
-            "zai": DEFAULT_ZAI,
-            "minimax": DEFAULT_MINIMAX,
-            "deepseek": DEFAULT_DEEPSEEK,
-        },
-        "tiers": default_tiers(),
-    })
+    let mut chains = serde_json::Map::new();
+    for (family, targets) in [
+        ("claude", DEFAULT_CLAUDE),
+        ("codex", DEFAULT_CODEX),
+        ("kimi", DEFAULT_KIMI),
+        ("zai", DEFAULT_ZAI),
+        ("minimax", DEFAULT_MINIMAX),
+        ("deepseek", DEFAULT_DEEPSEEK),
+    ] {
+        chains.insert(family.into(), json!(targets));
+    }
+    for vendor in crate::providers::openai_vendors::VENDORS {
+        chains.insert(vendor.name.into(), json!(vendor_chain(vendor.name)));
+    }
+    json!({"chains": chains, "tiers": default_tiers()})
+}
+
+/// A vendor's own model, then accounts, then codex. Never a claude chain.
+fn vendor_chain(name: &str) -> Vec<String> {
+    vec![name.into(), "accounts".into(), "codex".into()]
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -374,6 +383,13 @@ fn chain(
         (None, None) if family == "zai" => DEFAULT_ZAI.to_vec(),
         (None, None) if family == "minimax" => DEFAULT_MINIMAX.to_vec(),
         (None, None) if family == "deepseek" => DEFAULT_DEEPSEEK.to_vec(),
+        (None, None)
+            if crate::providers::openai_vendors::VENDORS
+                .iter()
+                .any(|vendor| vendor.name == family) =>
+        {
+            vec![family, "accounts", "codex"]
+        }
         (None, None) => Vec::new(),
     };
     let tier = policy.tier(model);
@@ -1357,21 +1373,28 @@ pub async fn dispatch(
 mod tests {
     use super::*;
 
-    const PROVIDERS: &[&str] = &[
-        "anthropic",
-        "codex",
-        "cursor",
-        "gemini",
-        "grok",
-        "kimi",
-        "local",
-        "zai",
-        "minimax",
-        "deepseek",
-    ];
-
     fn names() -> Vec<String> {
-        PROVIDERS.iter().map(|name| name.to_string()).collect()
+        let mut names = [
+            "anthropic",
+            "codex",
+            "cursor",
+            "gemini",
+            "grok",
+            "kimi",
+            "local",
+            "zai",
+            "minimax",
+            "deepseek",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+        names.extend(
+            crate::providers::openai_vendors::VENDORS
+                .iter()
+                .map(|vendor| vendor.name.to_string()),
+        );
+        names
     }
 
     fn chain(provider: &str, model: &str, accounts: usize, policy: &Policy) -> Vec<Step> {
@@ -1680,6 +1703,32 @@ mod tests {
                 !chain(provider, model, 1, &policy)
                     .iter()
                     .any(|step| matches!(step, Step::Substitute(m) if m.starts_with("glm-"))),
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_openai_vendor_falls_back_to_accounts_then_codex_and_no_claude_chain_gains_it() {
+        let policy = Policy::default();
+        assert_eq!(
+            chain("zro", "zro/sonnet", 1, &policy),
+            [
+                Step::Original,
+                Step::Account(0, "claude-sonnet-5-5".into()),
+                sub("gpt-6-luna")
+            ]
+        );
+        for (provider, model) in [("anthropic", "claude-opus-5-5"), ("codex", "gpt-6-luna")] {
+            assert!(
+                !chain(provider, model, 1, &policy)
+                    .iter()
+                    .any(|step| matches!(
+                        step,
+                        Step::Substitute(m) if crate::providers::openai_vendors::VENDORS
+                            .iter()
+                            .any(|vendor| m.starts_with(&format!("{}/", vendor.name)))
+                    )),
                 "{model}"
             );
         }
