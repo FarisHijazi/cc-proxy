@@ -279,6 +279,9 @@ async fn anthropic_upstream() -> Upstream {
                 });
                 return Body::from_stream(cut).into_response();
             }
+            if auth.starts_with("Bearer nocredits") {
+                return (StatusCode::BAD_REQUEST, axum::Json(json!({"type":"error","error":{"type":"invalid_request_error","message":"You're out of usage credits. Switch to another model."}}))).into_response();
+            }
             if auth.starts_with("Bearer invalid") {
                 return (StatusCode::UNAUTHORIZED, axum::Json(json!({"type":"error","error":{"type":"authentication_error","message":"expired"}}))).into_response();
             }
@@ -548,6 +551,47 @@ async fn all_accounts_exhausted_uses_codex_tier_then_a_configured_cursor() {
     assert_eq!(body["servedBy"], "cursor");
     assert_eq!(*codex.seen.lock().unwrap(), ["gpt-6.1-sol"]);
     assert_eq!(*cursor.seen.lock().unwrap(), ["cursor:claude-opus-5"]);
+}
+
+#[tokio::test]
+async fn a_target_that_cannot_serve_the_request_does_not_hide_the_next_one() {
+    let upstream = anthropic_upstream().await;
+    let codex = stub("codex", "gpt-6.1-sol", StatusCode::BAD_REQUEST);
+    let cursor = stub("cursor", "cursor:claude-opus-5", StatusCode::OK);
+    let router = gateway(&upstream.base, vec![codex.clone(), cursor.clone()]);
+    // An account without access to the model answers 400 "out of usage credits", and a backend
+    // that cannot run the request answers 400 too: the targets after them still answer.
+    let policy = json!({"chains": {"claude": ["accounts", "codex", "cursor"]}});
+    let accounts = pool(&[("a", "nocredits-a"), ("b", "dead-b")]);
+    let (status, body) = send_with(
+        router.clone(),
+        "claude-opus-5-5",
+        Some(accounts.clone()),
+        false,
+        Some(policy.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["servedBy"], "cursor");
+    assert_eq!(*codex.seen.lock().unwrap(), ["gpt-6.1-sol"]);
+    assert_eq!(*cursor.seen.lock().unwrap(), ["cursor:claude-opus-5"]);
+    // With nothing after it the refusal itself is the answer, both for streaming and not.
+    let only_accounts = json!({"chains": {"claude": ["accounts"]}});
+    let (status, body) = send_with(
+        router.clone(),
+        "claude-opus-5-5",
+        Some(accounts.clone()),
+        false,
+        Some(only_accounts),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("usage credits")
+    );
 }
 
 #[tokio::test]
@@ -2124,13 +2168,13 @@ async fn a_refused_thread_delta_is_never_sent_to_a_refusal_model() {
 }
 
 #[tokio::test]
-async fn retired_read_only_fallback_requires_config_migration_before_switch() {
+async fn a_retired_read_only_target_is_walked_past_to_the_next_configured_target() {
     let upstream = anthropic_upstream().await;
     let cursor = stub("cursor", "cursor-cli", StatusCode::BAD_REQUEST);
     let codex = stub("codex", "gpt-6.1-sol", StatusCode::OK);
     let router = gateway(&upstream.base, vec![cursor.clone(), codex.clone()]);
     let accounts = pool(&[("spent", "dead-spent")]);
-    let (status, _) = send_with(
+    let (status, reply) = send_with(
         router.clone(),
         "claude-opus-5-5",
         Some(accounts.clone()),
@@ -2138,17 +2182,17 @@ async fn retired_read_only_fallback_requires_config_migration_before_switch() {
         Some(json!({"chains":{"claude-opus-5-5":["accounts","cursor-cli","gpt-6.1-sol"]}})),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(*cursor.seen.lock().unwrap(), ["cursor-cli"]);
-    assert!(codex.seen.lock().unwrap().is_empty());
-    let (status, reply) = send_with(
-        router,
-        "claude-opus-5-5",
-        Some(accounts),
-        false,
-        Some(json!({"chains":{"claude-opus-5-5":["accounts","gpt-6.1-sol"]}})),
-    )
-    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(reply["model"], "gpt-6.1-sol");
+    assert_eq!(*cursor.seen.lock().unwrap(), ["cursor-cli"]);
+    // Asked for directly, the retired target is still refused: nothing follows it in the chain.
+    let (status, _) = send_with(
+        router,
+        "cursor-cli",
+        Some(accounts),
+        false,
+        Some(json!({"chains":{"cursor-cli":["cursor-cli"]}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }

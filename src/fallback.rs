@@ -845,6 +845,15 @@ fn fit_thinking(request: &mut Map<String, Value>, destination: &str) {
     request.insert("thinking".into(), json!({"type": "adaptive"}));
 }
 
+/// A status that says this target cannot serve this request (400, 402, 404), as against one that
+/// says the request itself is unusable on any target: the chain walks on past it.
+fn weak_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST | StatusCode::PAYMENT_REQUIRED
+    )
+}
+
 /// Remove the pool and policy headers so they can never be relayed or recorded, and
 /// parse them. An unreadable policy keeps the default chains.
 pub fn take_pool(headers: &mut HeaderMap) -> Option<Pool> {
@@ -1217,6 +1226,30 @@ pub async fn dispatch(
             if declined.is_some() && !status.is_success() {
                 continue;
             }
+            // A refusal about this target, not about the request, must not hide the targets after
+            // it: an account without access to the model (a 400 "out of usage credits"), a backend
+            // that cannot run one of the request's hosted tools, an id a cold catalogue does not
+            // know yet. The chain walks on, and the refusal reaches the client only when nothing
+            // else answered (2026-12-12: Fable sessions saw that 400 with Cursor's Fable waiting).
+            // A missing model still obeys its own switch.
+            let cannot_serve = weak_status(status)
+                && (status != StatusCode::NOT_FOUND || policy.on.model_unavailable);
+            if cannot_serve && !queue.is_empty() {
+                if rejection.is_none() {
+                    rejection = Some(response);
+                }
+                log.warn(
+                    "fallback target cannot serve the request",
+                    Some(Map::from_iter([
+                        ("reqId".to_string(), json!(ctx.req_id)),
+                        ("requested".to_string(), json!(requested)),
+                        ("target".to_string(), json!(owner)),
+                        ("model".to_string(), json!(model)),
+                        ("status".to_string(), json!(status.as_u16())),
+                    ])),
+                );
+                continue;
+            }
             let served = format!("{owner}/{model}");
             let mut response = response;
             if declined.is_none()
@@ -1313,12 +1346,7 @@ pub async fn dispatch(
         }
         // Lack of model access or credit must not hide a usable account's quota/auth failure:
         // Claude Code retries a 429 but stops at a 400.
-        let weak = |status: StatusCode| {
-            matches!(
-                status,
-                StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST | StatusCode::PAYMENT_REQUIRED
-            )
-        };
+        let weak = weak_status;
         if rejection
             .as_ref()
             .is_none_or(|prior| weak(prior.status()) && !weak(status))

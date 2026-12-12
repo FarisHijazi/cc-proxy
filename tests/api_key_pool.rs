@@ -287,7 +287,7 @@ async fn a_reached_workspace_spend_limit_or_a_billing_error_falls_back_like_empt
 }
 
 #[tokio::test]
-async fn any_other_bad_request_from_the_key_is_returned_and_never_retried() {
+async fn a_plain_bad_request_from_the_key_hands_over_to_the_account_behind_it() {
     let upstream = upstream().await;
     let router = gateway(&upstream.base);
     let (status, body) = send(
@@ -298,9 +298,14 @@ async fn any_other_bad_request_from_the_key_is_returned_and_never_retried() {
         false,
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["message"], "messages: bad");
-    assert_eq!(credentials(&upstream), ["key:key-invalid"]);
+    // A 400 cannot say whether the request or only this target is at fault, so the account
+    // behind the key gets its chance. The key itself is never retried.
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["servedBy"], "Bearer sub-token");
+    assert_eq!(
+        credentials(&upstream),
+        ["key:key-invalid", "Bearer sub-token"]
+    );
 }
 
 #[tokio::test]
