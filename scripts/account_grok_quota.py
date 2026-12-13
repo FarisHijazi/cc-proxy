@@ -43,7 +43,7 @@ def card(quota):
     included, on_demand = quota.get("included"), quota.get("on_demand")
     resets = datetime.fromtimestamp(quota["resets_at"], UTC).isoformat() if quota.get("resets_at") else None
     windows = []
-    if included and included["limit_cents"] > 0:
+    if included and (included.get("limit_cents") or 0) > 0:
         windows.append({"label": "Monthly", "used": included["total_percent"], "limit": 100, "unit": "%",
                         "resets_at": resets})
     if on_demand and on_demand["enabled"]:
