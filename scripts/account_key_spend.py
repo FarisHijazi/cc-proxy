@@ -43,23 +43,37 @@ def month_start(now=None):
     return calendar.timegm((day.tm_year, day.tm_mon, 1, 0, 0, 0))
 
 
+def answered_identities(db, alias):
+    """Each distinct `served_by` of `alias` (case-insensitive, as LIKE 'alias/%' matched), found by one
+    flows_answered_account seek per identity. An alias-wide range cannot also bound or order by `started`,
+    so it walked the alias's whole history: 76-126 s per read on a 51 GB database."""
+    found, low, op = [], alias + "/", ">="
+    while row := db.execute(
+            f"SELECT served_by FROM flows WHERE status = 200 AND served_by IS NOT NULL AND served_by COLLATE NOCASE {op} ? "
+            "AND served_by COLLATE NOCASE < ? ORDER BY served_by COLLATE NOCASE LIMIT 1", (low, alias + "0")).fetchone():
+        found.append(row[0])
+        low, op = row[0], ">"
+    return found
+
+
 def spend_since(db, alias, since):
     """USD the proxy spent through `alias` since the unix time `since`. Rows recorded before the cache
     write columns existed are priced from their stored reply."""
     columns = {row[1] for row in db.execute("PRAGMA table_info(flows)")}
     write = "cache_write_tokens" if "cache_write_tokens" in columns else "NULL"
     write_1h = "cache_write_1h_tokens" if "cache_write_1h_tokens" in columns else "NULL"
-    rows = db.execute(
-        f"SELECT served_by, input_tokens, cache_read_tokens, output_tokens, {write}, {write_1h}, "
-        f"CASE WHEN {write} IS NULL THEN response_body END FROM flows WHERE started >= ? AND status = 200 "
-        "AND served_by IS NOT NULL AND served_by LIKE ? ESCAPE '\\' AND coalesce(url, '') NOT LIKE '%/v1/messages/count_tokens%'",
-        (since, alias.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "/%"),
-    ).fetchall()
     total = 0.0
-    for served_by, inp, read, out, cache_write, cache_write_1h, body in rows:
-        tokens = reply_tokens(body) if cache_write is None else {
-            "input": inp or 0, "cache_read": read or 0, "output": out or 0,
-            "cache_write": cache_write, "cache_write_1h": cache_write_1h or 0}
-        if tokens:
-            total += reply_cost(served_by.split("/", 1)[1], tokens)
+    for identity in answered_identities(db, alias):
+        rows = db.execute(
+            f"SELECT input_tokens, cache_read_tokens, output_tokens, {write}, {write_1h}, "
+            f"CASE WHEN {write} IS NULL THEN response_body END FROM flows WHERE status = 200 AND served_by IS NOT NULL "
+            "AND served_by = ? COLLATE NOCASE AND started >= ? AND coalesce(url, '') NOT LIKE '%/v1/messages/count_tokens%'",
+            (identity, since),
+        )
+        for inp, read, out, cache_write, cache_write_1h, body in rows:
+            tokens = reply_tokens(body) if cache_write is None else {
+                "input": inp or 0, "cache_read": read or 0, "output": out or 0,
+                "cache_write": cache_write, "cache_write_1h": cache_write_1h or 0}
+            if tokens:
+                total += reply_cost(identity.split("/", 1)[1], tokens)
     return total

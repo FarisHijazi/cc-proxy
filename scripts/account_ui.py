@@ -71,6 +71,7 @@ MCPRelay = runpy.run_path(str(HERE / "account_mcp_relay.py"), run_name="account_
 LINKS_CACHE_S = 60
 # Three blocking calls to Cursor per read, so read it less often than usage.
 QUOTA_CACHE_S = 300
+PROVIDER_USAGE_CACHE_S = 300  # a 24 h rollup: 28 s cold on the live 51 GB database
 # Scrapes keep account usage and spend at most this old, without polling Anthropic as often as an open dashboard.
 METRICS_CACHE_S = 300
 
@@ -245,7 +246,7 @@ def usage_size(entry):
 
 
 _spend = runpy.run_path(str(Path(__file__).with_name("account_key_spend.py")))
-spend_since, month_start = _spend["spend_since"], _spend["month_start"]
+spend_since, month_start, answered_identities = _spend["spend_since"], _spend["month_start"], _spend["answered_identities"]
 
 
 def private_write(path, data):
@@ -318,11 +319,12 @@ class Dashboard:
     def last_reply(self, alias, cfg):
         db = self.database(cfg)
         try:
-            row = db.execute(
-                "SELECT started, response_headers FROM flows WHERE served_by IS NOT NULL AND served_by LIKE ? AND status = 200 "
-                "AND response_headers LIKE '%ratelimit-unified%' ORDER BY started DESC LIMIT 1",
-                (alias + "/%",),
-            ).fetchone() if db else None
+            rows = [db.execute(
+                "SELECT started, response_headers FROM flows WHERE status = 200 AND served_by IS NOT NULL "
+                "AND served_by = ? COLLATE NOCASE AND response_headers LIKE '%ratelimit-unified%' ORDER BY started DESC LIMIT 1",
+                (identity,),
+            ).fetchone() for identity in answered_identities(db, alias)] if db else []
+            row = max(filter(None, rows), default=None)
             return (reply_usage(json.loads(row[1])), row[0]) if row else ({}, None)
         finally:
             if db:
@@ -383,7 +385,7 @@ class Dashboard:
     def recorded_provider_usage(self, cfg):
         """Each non-Claude backend's last 24 h from the traffic database; None (unknown) without one."""
         hit = self.cache.get("provider_usage")
-        if not hit or time.time() - hit[0] >= CACHE_S:
+        if not hit or time.time() - hit[0] >= PROVIDER_USAGE_CACHE_S:
             db = self.database(cfg)
             try:
                 value = provider_usage(db, catalog=self.providers().get("catalog"))
@@ -491,7 +493,7 @@ class Dashboard:
             pending += ["quota", "provider_usage"]
         else:
             quota = part("quota", self.provider_quota, QUOTA_CACHE_S)
-            recorded = part("provider_usage", lambda: self.recorded_provider_usage(cfg))
+            recorded = part("provider_usage", lambda: self.recorded_provider_usage(cfg), PROVIDER_USAGE_CACHE_S)
         db_path, db_bytes, disk_free = self.db_size(cfg)
         return {
             "accounts": accounts,
@@ -811,7 +813,7 @@ class Dashboard:
                     for key in (("account", alias), ("key", alias)):
                         self.cache.pop(("state", key), None)
                         self.state_jobs.pop(key, None)
-        state = self.state()
+        state = self.state(progressive=True)
         return {**state, "created_key": created} if created else state
 
 
