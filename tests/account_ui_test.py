@@ -20,7 +20,8 @@ def dashboard(tmp_path):
     accounts.write_text(json.dumps({"main": "a", "accounts": {"a": 1, "b": 2}, "renamed": {"old": "a"}}))
     board = ui["Dashboard"].__new__(ui["Dashboard"])
     board.accounts_file = accounts
-    board.state = lambda: json.loads(accounts.read_text())
+    board.state = lambda progressive=False: json.loads(accounts.read_text())
+    board.cache, board.state_jobs, board.state_lock = {}, {}, threading.Lock()
     return board, accounts
 
 
@@ -66,6 +67,53 @@ def test_progressive_state_returns_controls_before_spend_finishes_and_coalesces_
     finally:
         release.set()
         board.state_pool.shutdown()
+
+
+def test_a_config_write_returns_before_slow_state_parts_settle(tmp_path):
+    path = tmp_path / "accounts.json"
+    path.write_text(json.dumps({"accounts": {"a": 1}, "disabled": []}))
+    board = ui["Dashboard"].__new__(ui["Dashboard"])
+    board.accounts_file, board.api_base = path, None
+    board.proxy = ui["urlsplit"]("http://127.0.0.1:9")
+    board.cache, board.state_jobs, board.state_lock = {}, {}, threading.Lock()
+    board.state_pool = ThreadPoolExecutor(4)
+    board.providers = lambda: {"reachable": True, "models": {}, "catalog": {}, "fallback_defaults": {"chains": {}}}
+    board.provider_quota, board.recorded_provider_usage = dict, lambda cfg: None
+    release = threading.Event()
+    board.account = lambda alias, slot, cfg: release.wait(5) and {"alias": alias, "usage": {}}
+    try:
+        started = time.monotonic()
+        saved = board.update({"disabled": ["a"]})
+        assert time.monotonic() - started < 1, "a write must not wait for usage or monthly traffic reads"
+        assert saved["accounts"][0]["disabled"] and ("account", "a") in map(eval, saved["pending"])
+    finally:
+        release.set()
+        board.state_pool.shutdown()
+
+
+def test_last_reply_seeks_the_newest_answer_per_model(tmp_path):
+    traffic = runpy.run_path(str(Path(__file__).parents[1] / "scripts/account_traffic.py"))
+    db_path = tmp_path / "traffic.sqlite3"
+    db = sqlite3.connect(db_path)
+    db.executescript(traffic["SCHEMA"])
+    db.execute(traffic["ACCOUNT_INDEX_SQL"])
+    headers = json.dumps([["anthropic-ratelimit-unified-5h-utilization", "0.25"]])
+    db.executemany("INSERT INTO flows (id, started, status, served_by, response_headers) VALUES (?, ?, 200, ?, ?)",
+                   [(str(i), i, f"a/claude-opus-5-{i % 2}", headers) for i in range(30_000)])
+    db.commit()
+    db.close()
+    board = ui["Dashboard"].__new__(ui["Dashboard"])
+    steps = []
+
+    def counted(cfg):
+        connection = ui["Dashboard"].database(board, cfg)
+        connection.set_progress_handler(lambda: steps.append(1) or 0, 100)
+        return connection
+
+    board.database = counted
+    _, at = board.last_reply("a", {"traffic_db": str(db_path)})
+    assert at == 29_999
+    assert len(steps) < 10, "never walk the account's whole history"
 
 
 def test_settings_are_saved_with_a_backup_and_other_keys_kept(tmp_path):
@@ -217,6 +265,45 @@ def test_max_budget_is_saved_per_account_or_key_and_cleared(tmp_path):
     assert accounts.read_text() == before
 
 
+def test_a_new_budget_amount_is_a_refill_and_an_unchanged_one_is_not(tmp_path, monkeypatch):
+    board, accounts = dashboard(tmp_path)
+    cfg = json.loads(accounts.read_text())
+    accounts.write_text(json.dumps({**cfg, "max_budget_usd": {"a": 20}}))
+    monkeypatch.setattr(ui["time"], "time", lambda: 2_000_000_000)
+    saved = board.update({"disabled": []})
+    assert saved["budget_refilled_at"] == {"a": ui["month_start"]()}, "a budget from before refills counts from the 1st"
+    saved = board.update({"max_budget_usd": {"b": 10}})
+    assert saved["budget_refilled_at"] == {"a": ui["month_start"](), "b": 2_000_000_000}, "setting one is a refill"
+    monkeypatch.setattr(ui["time"], "time", lambda: 2_000_000_500)
+    assert board.update({"max_budget_usd": {"b": 10}})["budget_refilled_at"]["b"] == 2_000_000_000, "unchanged: no refill"
+    assert board.update({"max_budget_usd": {"b": 15}})["budget_refilled_at"]["b"] == 2_000_000_500, "a new amount refills"
+    saved = board.update({"max_budget_usd": {"a": None, "b": None}})
+    assert "budget_refilled_at" not in saved and "budget_refilled_at" not in json.loads(accounts.read_text())
+
+
+def test_a_refill_drops_spend_read_for_the_old_refill(tmp_path, monkeypatch):
+    path = tmp_path / "accounts.json"
+    path.write_text(json.dumps({"main": "a", "accounts": {}, "api_key_accounts": {"console": {"key": "fake"}},
+                                "max_budget_usd": {"console": 50}, "budget_refilled_at": {"console": 1_000}}))
+    board = ui["Dashboard"].__new__(ui["Dashboard"])
+    board.accounts_file, board.api_base = path, None
+    board.proxy = ui["urlsplit"]("http://127.0.0.1:9")
+    board.cache, board.state_jobs, board.state_lock = {}, {}, threading.Lock()
+    board.state_pool = ThreadPoolExecutor(2)
+    board.providers = lambda: {"reachable": True, "models": {}, "catalog": {}, "fallback_defaults": {"chains": {}}}
+    board.provider_quota, board.recorded_provider_usage = dict, lambda cfg: None
+    board.key_account = lambda alias, cfg: {"alias": alias, "kind": "api_key", "usage": {}, "spend_usd": 50,
+                                            "spend_since": cfg["budget_refilled_at"][alias]}
+    monkeypatch.setattr(ui["time"], "time", lambda: 2_000_000_000)
+    try:
+        assert board.state()["accounts"][0]["spend_since"] == 1_000
+        saved = board.update({"max_budget_usd": {"console": 60}})
+        assert all(a.get("spend_since") != 1_000 for a in saved["accounts"]), "a save never shows the old refill's spend"
+        assert board.state()["accounts"][0]["spend_since"] == 2_000_000_000
+    finally:
+        board.state_pool.shutdown()
+
+
 def test_spend_is_read_for_subscription_accounts_too(tmp_path):
     board, _ = dashboard(tmp_path)
     cfg = {"traffic_db": str(tmp_path / "missing.sqlite3")}
@@ -232,6 +319,8 @@ def test_spend_is_read_for_subscription_accounts_too(tmp_path):
     db.close()
     assert board.spend("a", {"traffic_db": str(db_path)}) == pytest.approx(4.0), "1M input tokens at opus list price"
     assert board.spend("b", {"traffic_db": str(db_path)}) == 0
+    refilled = {"traffic_db": str(db_path), "budget_refilled_at": {"a": time.time() + 60}}
+    assert board.spend("a", refilled) == 0, "a refill counts only what is spent after it"
     board.fetch = lambda alias, path: {}
     board.last_reply = lambda alias, cfg: ({}, None)
     budgeted = {"traffic_db": str(db_path), "max_budget_usd": {"a": 10}}
@@ -564,7 +653,7 @@ def test_a_console_key_account_is_shown_and_toggled_but_its_key_never_leaves_the
     card = board.key_account("console", saved)
     assert card == {"alias": "console", "kind": "api_key", "preferred": True, "disabled": True,
                     "usage": {}, "usage_at": None, "token_only": False, "error": None,
-                    "slot": None, "email": None, "plan": "api key", "spend_usd": None}
+                    "slot": None, "email": None, "plan": "api key", "spend_usd": None, "spend_since": None}
     assert "sk-ant" not in json.dumps(card)
     with pytest.raises(ValueError):
         board.update({"balance": {"strategy": "prefer", "prefer": "console"}})

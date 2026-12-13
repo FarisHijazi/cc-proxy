@@ -1,4 +1,4 @@
-"""An alias's month-to-date spend: official prices times each reply's exact usage."""
+"""An alias's spend since a time: official prices times each reply's exact usage."""
 
 import ast
 import calendar
@@ -43,7 +43,7 @@ def flows(tmp_path):
     return db
 
 
-def test_month_spend_seeks_the_answered_account_index_instead_of_scanning_other_flows(tmp_path):
+def test_spend_seeks_the_answered_account_index_instead_of_scanning_other_flows(tmp_path):
     source = Path(__file__).parents[1] / "scripts/account_traffic.py"
     constants = {t.id: ast.literal_eval(node.value) for node in ast.parse(source.read_text()).body
                  if isinstance(node, ast.Assign) for t in node.targets
@@ -57,13 +57,37 @@ def test_month_spend_seeks_the_answered_account_index_instead_of_scanning_other_
                "VALUES ('key', ?, 200, 'key_a/claude-sonnet-5-5', 0, 1000000, 0)", (NOW,))
     steps = []
     db.set_progress_handler(lambda: steps.append(1) or 0, 100)
-    assert spend["month_spend"](db, "key_a", NOW) == pytest.approx(10.0)
+    assert spend["spend_since"](db, "key_a", spend["month_start"](NOW)) == pytest.approx(10.0)
     assert len(steps) < 10, "the real monthly calculation must not visit 20,000 unrelated rows"
-    assert spend["month_spend"](db, "KEY_A", NOW) == pytest.approx(10.0), "retain LIKE's case-insensitive alias semantics"
+    assert spend["spend_since"](db, "KEY_A", spend["month_start"](NOW)) == pytest.approx(10.0), "retain LIKE's case-insensitive alias semantics"
     db.close()
 
 
-def test_month_spend_counts_only_this_months_answered_messages_of_that_key(tmp_path):
+def indexed_flows(tmp_path):
+    traffic = runpy.run_path(str(Path(__file__).parents[1] / "scripts/account_traffic.py"))
+    db = sqlite3.connect(tmp_path / "traffic.sqlite3")
+    db.executescript(traffic["SCHEMA"])
+    db.execute(traffic["ACCOUNT_INDEX_SQL"])
+    return db
+
+
+def test_spend_never_walks_the_aliass_earlier_months(tmp_path):
+    db = indexed_flows(tmp_path)
+    last_month = calendar.timegm((2026, 10, 15, 0, 0, 0))
+    db.executemany("INSERT INTO flows (id, started, status, served_by, output_tokens, cache_write_tokens) "
+                   "VALUES (?, ?, 200, ?, 1000000, 0)",
+                   [(str(i), last_month + i, f"key_a/claude-sonnet-5-{i % 3}") for i in range(30_000)])
+    db.execute("INSERT INTO flows (id, started, status, served_by, input_tokens, output_tokens, cache_write_tokens) "
+               "VALUES ('now', ?, 200, 'Key_A/claude-sonnet-5-5', 0, 1000000, 0)", (NOW,))
+    assert sorted(spend["answered_identities"](db, "key_a")) == [
+        "Key_A/claude-sonnet-5-5", *(f"key_a/claude-sonnet-5-{i}" for i in range(3))]
+    steps = []
+    db.set_progress_handler(lambda: steps.append(1) or 0, 100)
+    assert spend["spend_since"](db, "key_a", spend["month_start"](NOW)) == pytest.approx(10.0)
+    assert len(steps) < 10, "one index seek per model, bounded by started, not 30,000 rows of earlier months"
+
+
+def test_spend_counts_only_this_months_answered_messages_of_that_key(tmp_path):
     db = flows(tmp_path)
     url = "https://api.anthropic.com/v1/messages?beta=true"
     reply = zlib.compress(json.dumps({"usage": {"input_tokens": 0, "cache_creation_input_tokens": 1_000_000,
@@ -78,4 +102,15 @@ def test_month_spend_counts_only_this_months_answered_messages_of_that_key(tmp_p
         (calendar.timegm((2026, 10, 31, 23, 59, 0)), 200, "key_a/claude-sonnet-5-5", url, 0, 0, 1_000_000, 0, 0, None),
     ]
     db.executemany("INSERT INTO flows VALUES (?,?,?,?,?,?,?,?,?,?)", rows)
-    assert spend["month_spend"](db, "key_a", NOW) == pytest.approx(14.0)
+    assert spend["spend_since"](db, "key_a", spend["month_start"](NOW)) == pytest.approx(14.0)
+
+
+def test_spend_counts_only_replies_since_the_refill(tmp_path):
+    db = flows(tmp_path)
+    url = "https://api.anthropic.com/v1/messages"
+    db.executemany("INSERT INTO flows VALUES (?,?,?,?,?,?,?,?,?,?)", [
+        (NOW - 120, 200, "key_a/claude-sonnet-5-5", url, 0, 0, 1_000_000, 0, 0, None),  # before the refill
+        (NOW - 30, 200, "key_a/claude-sonnet-5-5", url, 0, 0, 500_000, 0, 0, None),
+    ])
+    assert spend["spend_since"](db, "key_a", NOW - 60) == pytest.approx(5.0)
+    assert spend["spend_since"](db, "key_a", NOW + 1) == 0

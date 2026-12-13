@@ -514,19 +514,23 @@ no route, the original refusal if all fail; the prompt is never modified).
 applies `threshold`, putting accounts whose last reply reported 5h/7d utilization at or over it last in
 the pool (primary marker unchanged). See `docs/devlog/claude_20261027-failover-config-ui.md`.
 Per subscription account, `failover_at` (`{alias: 1-100}`, the dashboard's "Fail over at" slider; absent = no ceiling)
-is a routing ceiling on the provider-reported 5h/7d utilization. `AccountInject.standing()` drops an account this
-proxy process has seen at or over it from that process's pools and from `_start` (pinned, preferred and sticky
-sessions included) until that window's reset passes; a starting account over it hands `primary` to the first account
+is a routing ceiling on the provider-reported 7d utilization, the longest window (the 5h window never drops an
+account: it only refuses for a few hours, and the router falls over on that refusal). `AccountInject.standing()`
+drops an account this proxy process has seen at or over it from that process's pools and from `_start` (pinned,
+preferred and sticky sessions included) until the 7d reset passes; a starting account over it hands `primary` to the first account
 left. Readings are per proxy process (lost on restart, not shared between affinity workers) and merge per window;
 a reply without a reset header is assumed to last the full window. Reply headers carry only 5h/7d (measured);
 model-specific weekly windows are dashboard-only. "Unknown" (no reading, or a below-ceiling reading older than
-`USAGE_FRESH_S` with no reset since) demotes only accounts other than the session's own, never reads as 0%.
+`USAGE_FRESH_S` with no 7d reset since) demotes only accounts other than the session's own, never reads as 0%.
 It is not an exact budget: the crossing reply and in-flight requests overshoot.
 Per alias, subscription or Console key alike, `max_budget_usd` (`{alias: USD > 0}`, the dashboard's "Max budget";
-absent = none) caps what THIS proxy spent through it since the 1st, 00:00 UTC (`month_spend`, API list prices, so a
-subscription's figure is a USD equivalent). `AccountInject.standing()` combines it with `failover_at`: at/over either
-is "over" (dropped from pools and `_start`, pinned and preferred too; a reading at/over the budget stays "over" until
-the month ends, since spend only grows); otherwise spend unknown or stale is "unknown", which demotes a subscription
+absent = infinite) is a refill: it caps what THIS proxy spent through it since `budget_refilled_at[alias]`
+(`spend_since`, API list prices, so a subscription's figure is a USD equivalent), and the dashboard counts the
+amount left down. The dashboard writer stamps that time whenever an alias's amount changes (re-saving the same
+amount keeps it) and fills a missing one (a budget saved before refills) with the 1st of the month, 00:00 UTC.
+`AccountInject.standing()` combines it with `failover_at`: at/over either is "over" (dropped from pools and `_start`,
+pinned and preferred too; a reading at/over the budget stays "over" until the next refill, since spend only grows;
+a reading taken for an earlier refill time counts for nothing); otherwise spend unknown or stale is "unknown", which demotes a subscription
 like an unknown ceiling and leaves a key out entirely (`key_member`). A pool member with a known budget carries
 `budget_usd` left, so the router skips any request that might not fit (below). Each spend read is a month-long query
 (about 2 minutes per alias on ftower's 25 GB DB while `flows_answered_account` is missing), so the dashboard reads
@@ -661,7 +665,10 @@ Dashboard: `scripts/account_ui.py` + `account_ui.html` (stdlib server, no build)
 skipped by `AccountInject.pool()`/`start()`. See `docs/devlog/claude_20261027-dashboard.md` (plain path).
 The browser uses `/api/state?progressive=1`: config and controls arrive first; account usage, key spend,
 model catalog and vendor quota settle independently through the existing dashboard cache with one
-in-flight refresh per part. Never put a monthly traffic scan back on the initial state response.
+in-flight refresh per part. Never put a monthly traffic scan back on the initial state response, nor on
+`POST /api/config`: it returns the progressive state and the browser polls its `pending` parts (a blocking
+state there made every save take 86-95 s). Alias reads seek each answering identity
+(`answered_identities`), never an alias-prefix `LIKE` range, which cannot bound `started` (126 s on 51 GB).
 Hidden views do not poll; identical in-flight GETs are coalesced. The recorder owns the partial
 `flows_answered_account` index used by monthly spend and last-reply reads. Its existing writer retries
 index maintenance only when idle, with no lock wait, a three-second work budget and five-minute backoff.
