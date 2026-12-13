@@ -531,7 +531,8 @@ def test_kimi_is_an_equivalence_destination():
 
 def test_a_vendor_login_takes_its_full_model_id_per_tier():
     tiers = [{"name": "heavy", "match": ["opus"],
-              "models": {"nvidia": "nvidia/moonshotai/kimi-k3.1-pro", "kilo": "kilo/meta/muse-ember-1.1:free"}}]
+              "models": {"nvidia": "nvidia/moonshotai/kimi-k3.1-pro", "kilo": "kilo/meta/muse-ember-1.1:free",
+                         "openrouter": "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free"}}]
     assert ui["checked_tiers"](tiers) == tiers
     with pytest.raises(ValueError, match="vendor"):
         ui["checked_tiers"]([{"name": "heavy", "match": ["opus"], "models": {"zro": "deepseek-v4.1-flash"}}])

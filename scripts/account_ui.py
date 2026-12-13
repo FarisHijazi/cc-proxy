@@ -34,7 +34,7 @@ STRATEGIES = ["session", "prefer", "round-robin", "least-sessions", "fastest"]
 WINDOWS = ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"]
 CACHE_S = 60
 # Equivalence groups travel in a request header, so keep them small. Defaults come from the router (src/fallback.rs).
-OPENAI_VENDORS = ["nvidia", "token-harbor", "zro", "kilo"]
+OPENAI_VENDORS = ["nvidia", "token-harbor", "zro", "kilo", "openrouter"]
 TIER_PROVIDERS = ["anthropic", "codex", "cursor", "kimi", "zai", "minimax", "deepseek", *OPENAI_VENDORS]
 MAX_TIERS, MAX_TIER_KEYS, MAX_TIER_BYTES = 24, 16, 8192
 TRIGGERS = ["rate_limit", "auth", "server_error", "model_unavailable"]
