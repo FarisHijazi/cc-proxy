@@ -139,6 +139,12 @@ def test_cursor_cutover_lists_every_catalog_variant_and_drops_cursor_cli_rows(tm
     assert not list(agent_files(real).glob("cursor*.md"))
 
 
+def test_hidden_ids_are_never_listed_and_a_previous_row_is_removed(tmp_path, run):
+    link, real = settings_file(tmp_path, {})
+    run(link, models=["cursor:composer-2.5 (cursor)", "cursor:gpt-5.5-high (cursor)"])
+    assert models(real) == ["cursor:gpt-5.5-high"]
+
+
 def test_cursor_discovery_never_enables_handback_and_prunes_only_generated_agents(tmp_path, run):
     picker = runpy.run_path(str(SCRIPT))
     link, real = settings_file(tmp_path, {})
