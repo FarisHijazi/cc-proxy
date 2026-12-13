@@ -1163,6 +1163,11 @@ def test_picker_lists_every_router_model_after_saved_rows(tmp_path, monkeypatch)
     ]
 
 
+def test_launcher_menu_never_lists_hidden_ids():
+    rows = launcher["served_rows"](["cursor:composer-2.5 (cursor)", "cursor:gpt-5.5 (cursor)"])
+    assert [row["model"] for row in rows] == ["cursor:gpt-5.5"]
+
+
 def test_full_cursor_catalogue_fits_one_settings_argument_and_matches_the_synced_menu(tmp_path, monkeypatch):
     picker = runpy.run_path(str(Path(__file__).parents[1] / "scripts/claude-model-picker"))
     efforts = ("low", "medium", "high", "xhigh", "max", "high-thinking", "max-thinking", "high-fast")
