@@ -459,13 +459,16 @@ def model_picker(extra, served=()):
     return {**picker, "options": options}
 
 
+HIDDEN_IDS = {"cursor:composer-2.5"}
+
+
 def served_rows(served):
     """Picker rows for the router's non-Claude ids; Claude Code lists Claude models itself."""
     rows = {}
     for name in served:
         model, _, backend = name.rpartition(" (")
         backend = backend.removesuffix(")")
-        if model and backend != "anthropic":
+        if model and backend != "anthropic" and model not in HIDDEN_IDS:
             rows.setdefault(model, {"model": model, "label": name, "description": f"{backend} via cc-proxy"})
     return list(rows.values())
 
