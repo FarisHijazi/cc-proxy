@@ -532,7 +532,7 @@ pub fn grok_client_version() -> String {
     {
         return version;
     }
-    "0.2.93".to_string()
+    "1.0.13".to_string()
 }
 
 // ---------------------------------------------------------------------------

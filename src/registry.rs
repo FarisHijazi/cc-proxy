@@ -664,6 +664,7 @@ mod tests {
             ("kilo/nvidia/nemotron-3.5-lightning:free", "kilo"),
             ("nvidia/nvidia/nemotron-3-ultra-550b-a55b", "nvidia"),
             ("token-harbor/deepseek-v4.1-flash:free", "token-harbor"),
+            ("openrouter/deepseek/deepseek-v4.1-flash-1017", "openrouter"),
         ] {
             assert_eq!(
                 registry

@@ -121,7 +121,7 @@ that over duplicating per-backend logic.
 | `agy` | the Antigravity `agy` binary | none — reuses the CLI's |
 | `agy-api` | Antigravity's Cloud Code endpoint over HTTPS | reads and refreshes the `agy` CLI's stored session; the OAuth client comes from `CCP_AGY_API_CLIENT_ID` / `_SECRET` |
 | `zai`, `minimax`, `deepseek` | the vendor's Anthropic-compatible Messages API | API key file `<name>/api_key`, one key per line |
-| `nvidia`, `token-harbor`, `zro`, `kilo` (`src/providers/openai_vendors/`) | the vendor's OpenAI chat-completions API | API key file `<name>/api_key`; `kilo` needs none |
+| `nvidia`, `token-harbor`, `zro`, `kilo`, `openrouter` (`src/providers/openai_vendors/`) | the vendor's OpenAI chat-completions API | API key file `<name>/api_key`; `kilo` needs none |
 
 ## What this fork adds
 
@@ -400,6 +400,11 @@ any of the three.
     `mimo-v2.6-flash:free` (72 s); Zro `deepseek-v4.1-flash` (47 s) and `deepseek-v4-flash-0731` (51 s); Kilo
     `nvidia/nemotron-3.5-lightning:free` (77 s), `nvidia/nemotron-3.5-super-vl:free` (151 s) and
     `meta/muse-ember-1.1:free` (235 s).
+    OpenRouter, gated on 2026-12-13: `nvidia/nemotron-3-ultra-550b-a55b:free` (66 s),
+    `nvidia/nemotron-3.5-super-vl:free` (76 s), `meta/muse-ember-1.1:free` (92 s), and the paid
+    `deepseek/deepseek-v4.1-flash-1017` (50 s), `minimax/minimax-m4` (49 s), `z-ai/glm-5.4` (52 s),
+    `moonshotai/kimi-k3.1-pro` (43 s) and `qwen/qwen4-max` (41 s). Its `/api/v1/messages` also takes
+    `x-api-key` and returns tool calls; it stays a chat-completions row because that is one table line.
     Left out after the same gate: NVIDIA GLM 5.3 Flash (170 s to its first byte) and Mistral Large 4 (400), Zro GLM
     5.3 Flash (no answer in 420 s), Requesty (200 requests a day; one model passed in 390 s, two never answered), OVH
     (every model answered "temporarily limiting requests" at once), OrcaRouter (its free models refuse until the

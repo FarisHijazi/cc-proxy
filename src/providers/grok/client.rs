@@ -206,11 +206,20 @@ impl GrokClient {
             return Err(GrokError {
                 status,
                 retry_after,
-                message: "Grok upstream rejected the request".into(),
+                message: rejected_message(status, &self.client_version),
             });
         }
         Ok(response)
     }
+}
+
+fn rejected_message(status: StatusCode, client_version: &str) -> String {
+    if status == StatusCode::UPGRADE_REQUIRED {
+        return format!(
+            "Grok upstream refuses client version {client_version} as outdated; raise CCP_GROK_CLIENT_VERSION"
+        );
+    }
+    "Grok upstream rejected the request".into()
 }
 
 async fn read_rejected_body(response: reqwest::Response, limit: usize) -> (Vec<u8>, bool) {
@@ -297,7 +306,16 @@ fn auth_error(_: anyhow::Error) -> GrokError {
 
 #[cfg(test)]
 mod tests {
-    use super::responses_url;
+    use super::{StatusCode, rejected_message, responses_url};
+    #[test]
+    fn outdated_client_version_names_the_version_and_the_knob() {
+        let message = rejected_message(StatusCode::UPGRADE_REQUIRED, "0.2.93");
+        assert!(message.contains("0.2.93") && message.contains("CCP_GROK_CLIENT_VERSION"));
+        assert_eq!(
+            rejected_message(StatusCode::BAD_REQUEST, "1.0.13"),
+            "Grok upstream rejected the request"
+        );
+    }
     #[test]
     fn responses_url_appends_responses_to_base_path() {
         assert_eq!(
