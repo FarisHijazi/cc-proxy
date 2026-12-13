@@ -658,7 +658,10 @@ Dashboard: `scripts/account_ui.py` + `account_ui.html` (stdlib server, no build)
 skipped by `AccountInject.pool()`/`start()`. See `docs/devlog/claude_20261027-dashboard.md` (plain path).
 The browser uses `/api/state?progressive=1`: config and controls arrive first; account usage, key spend,
 model catalog and vendor quota settle independently through the existing dashboard cache with one
-in-flight refresh per part. Never put a monthly traffic scan back on the initial state response.
+in-flight refresh per part. Never put a monthly traffic scan back on the initial state response, nor on
+`POST /api/config`: it returns the progressive state and the browser polls its `pending` parts (a blocking
+state there made every save take 86-95 s). Alias reads seek each answering identity
+(`answered_identities`), never an alias-prefix `LIKE` range, which cannot bound `started` (126 s on 51 GB).
 Hidden views do not poll; identical in-flight GETs are coalesced. The recorder owns the partial
 `flows_answered_account` index used by monthly spend and last-reply reads. Its existing writer retries
 index maintenance only when idle, with no lock wait, a three-second work budget and five-minute backoff.

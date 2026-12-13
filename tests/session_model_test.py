@@ -33,7 +33,7 @@ def dashboard(path):
     board = ui["Dashboard"].__new__(ui["Dashboard"])
     board.accounts_file = path
     board.links = None
-    board.state = lambda: json.loads(path.read_text())
+    board.state = lambda progressive=False: json.loads(path.read_text())
     return board
 
 

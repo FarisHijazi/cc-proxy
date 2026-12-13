@@ -30,12 +30,15 @@ let server;
 try {
   const page = await (await browser.newContext({ viewport: { width: 1280, height: 3000 } })).newPage();
   const budgets = { "over@example.com": 50, "under@example.com": 100, "unknown@example.com": 20, "loading@example.com": 20 };
+  let saved = false, readsAfterSave = 0;
   await page.route("http://dash.test/**", async (route) => {
     const url = new URL(route.request().url());
     const json = (body) => route.fulfill({ contentType: "application/json", body: JSON.stringify(body) });
     if (url.pathname === "/") return route.fulfill({ contentType: "text/html", body: html });
-    if (url.pathname === "/api/state") return json({
-      accounts: ACCOUNTS, balance: { strategy: "session" }, strategies: ["session"], fallback: {}, max_budget_usd: budgets,
+    if (url.pathname === "/api/config") saved = true;
+    else if (url.pathname === "/api/state" && saved) readsAfterSave++;
+    if (url.pathname === "/api/state" || url.pathname === "/api/config") return json({
+      pending: saved && readsAfterSave === 0 ? ["('account', 'loading@example.com')"] : [], accounts: ACCOUNTS, balance: { strategy: "session" }, strategies: ["session"], fallback: {}, max_budget_usd: budgets,
       fallback_defaults: { chains: { claude: ["accounts"] }, tiers: [] }, providers: { reachable: true, models: {}, catalog: {} },
       proxy: { address: "x:1", up: true }, db: { path: null, bytes: 0, disk_free: 1 }, traffic_days: null });
     if (url.pathname === "/api/sessions") return json({ days: 7, limit: 50, traffic_db: false, sessions: [] });
@@ -52,6 +55,10 @@ try {
   assert.doesNotMatch(await text(page, "loading@example.com"), /unknown|of \$20/, "no verdict before spend loads");
   assert.match(await text(page, "none@example.com"), /Max budget off.*Off: no budget\./);
   assert(await card(page, "none@example.com").locator("[data-budget]").isDisabled(), "field is inert while off");
+  const polled = page.waitForRequest((r) => saved && new URL(r.url()).pathname === "/api/state", { timeout: 5000 });
+  await card(page, "under@example.com").locator("[data-budget]").fill("90");
+  await card(page, "under@example.com").locator("[data-budget]").press("Enter");
+  await polled; // a save returns before slow parts settle, so its pending parts must be polled
   await page.unrouteAll();
 
   const dir = mkdtempSync(join(tmpdir(), "ui-budget-")), file = join(dir, "accounts.json");
