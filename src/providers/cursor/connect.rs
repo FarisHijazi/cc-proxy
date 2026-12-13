@@ -120,7 +120,28 @@ pub fn parse_connect_error(payload: &[u8]) -> Option<ConnectEndError> {
     let error = parsed.get("error")?;
     let code = error.get("code")?.as_str()?;
     let message = error.get("message")?.as_str().unwrap_or("Connect error");
+    let message = cursor_words(error).unwrap_or_else(|| message.to_string());
     Some(ConnectEndError::new(code, message, parsed.to_string()))
+}
+
+/// Cursor's words for the error: `message` is only "Error" (measured 2026-12-12), and
+/// `details[0].debug.details` holds a `title` and a `detail`.
+fn cursor_words(error: &serde_json::Value) -> Option<String> {
+    let details = &error.get("details")?.as_array()?.first()?["debug"]["details"];
+    let title = details.get("title")?.as_str()?.trim();
+    if title.is_empty() {
+        return None;
+    }
+    let detail = details
+        .get("detail")
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .trim();
+    Some(if detail.is_empty() {
+        title.to_string()
+    } else {
+        format!("{title}. {detail}")
+    })
 }
 
 /// The HTTP status a Connect code stands for, by name or by number (an in-band error's code is
@@ -333,6 +354,26 @@ mod tests {
         assert_eq!(err.code, "resource_exhausted");
         assert_eq!(err.status, 429);
         assert_eq!(err.message, "quota exceeded");
+    }
+
+    #[test]
+    fn cursor_words_precede_its_bare_error_message() {
+        let json_err = serde_json::json!({
+            "error": {
+                "code": "resource_exhausted",
+                "message": "Error",
+                "details": [{"debug": {"details": {
+                    "title": "Claude Opus 5 is not included in your weekly usage",
+                    "detail": "Buy credits or switch to a Grok model to continue."
+                }}}]
+            }
+        });
+        let err = parse_connect_error(json_err.to_string().as_bytes()).unwrap();
+        assert_eq!(err.status, 429);
+        assert_eq!(
+            err.message,
+            "Claude Opus 5 is not included in your weekly usage. Buy credits or switch to a Grok model to continue."
+        );
     }
 
     #[test]

@@ -169,17 +169,20 @@ def cursor_card_quota(quota):
     included, on_demand = quota.get("included"), quota.get("on_demand")
     resets = datetime.fromtimestamp(quota["resets_at"], UTC).isoformat() if quota.get("resets_at") else None
     if included:
-        # Cursor reports three readings that disagree: dollars of the included budget (its own "you've
-        # used N%" message), and the API (named models, e.g. cursor-cli:<claude id>) and Auto buckets
-        # that cursor-agent's /usage shows. Show all three rather than pick one.
-        windows += [
-            {"label": "Included", "used": included["used_cents"] / 100, "limit": included["limit_cents"] / 100,
-             "unit": "USD", "resets_at": resets},
-            {"label": "API", "used": included["api_percent"], "limit": 100, "unit": "%", "resets_at": None},
-            {"label": "Auto", "used": included["auto_percent"], "limit": 100, "unit": "%", "resets_at": None},
-        ]
+        # Cursor reports readings that disagree: dollars of the included budget (its own "you've used
+        # N%" message), and the API (named models, e.g. cursor-cli:<claude id>) and Auto buckets that
+        # cursor-agent's /usage shows. Show what it sent: a bucket left out of the reply is unknown, not 0.
+        windows.append({"label": "Included",
+                        "used": included["used_cents"] / 100 if included.get("used_cents") is not None else None,
+                        "limit": included["limit_cents"] / 100 if included.get("limit_cents") is not None else None,
+                        "unit": "USD", "resets_at": resets})
+        windows += [{"label": label, "used": included[key], "limit": 100, "unit": "%", "resets_at": None}
+                    for label, key in (("API", "api_percent"), ("Auto", "auto_percent"))
+                    if included.get(key) is not None]
         notes.append("API = named models such as cursor-cli Claude/GPT ids; Auto = Auto/Composer; "
                      f"cursor-agent /usage total {included['total_percent']:.0f}%")
+        if included.get("api_percent") is None:
+            notes.append("Cursor does not report its weekly limit on third-party models (Claude, GPT) here")
     if on_demand and on_demand["enabled"]:
         limit = on_demand["limit_cents"]
         windows.append({"label": "On-demand", "used": on_demand["used_cents"] / 100,

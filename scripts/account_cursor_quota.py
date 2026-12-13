@@ -110,16 +110,19 @@ def parse(usage, plan=None, hard=None, now=None):
         "message": usage.get("displayMessage") or None,
     }
     if pu is not None:
-        used, limit = pu.get("includedSpend", 0), pu.get("limit", 0)
+        used, limit = pu.get("includedSpend"), pu.get("limit")
+        both = used is not None and limit is not None
         out["included"] = {
             "used_cents": used,
             "limit_cents": limit,
-            "remaining_cents": pu.get("remaining", max(limit - used, 0)),
-            "spend_percent": used / limit * 100 if limit > 0 else None,
+            "remaining_cents": pu.get("remaining", max(limit - used, 0) if both else None),
+            "spend_percent": used / limit * 100 if both and limit > 0 else None,
             # The CLI's /usage headline: totalPercentUsed when sent, else spend/limit.
-            "total_percent": pu.get("totalPercentUsed", used / limit * 100 if limit > 0 else 0),
-            "auto_percent": pu.get("autoPercentUsed", 0),
-            "api_percent": pu.get("apiPercentUsed", 0),
+            "total_percent": pu.get("totalPercentUsed", used / limit * 100 if both and limit > 0 else 0),
+            # A bucket Cursor leaves out of the reply is unknown, never 0 (2026-12-12: no API bucket,
+            # while every Claude id was refused).
+            "auto_percent": pu.get("autoPercentUsed"),
+            "api_percent": pu.get("apiPercentUsed"),
         }
     sl = usage.get("spendLimitUsage") or {}
     od_used = sl.get("individualUsed", 0)

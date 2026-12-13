@@ -78,19 +78,20 @@ pub fn decode_upstream_response(body: &[u8]) -> Result<Vec<CursorStreamEvent>, C
     let mut events = Vec::new();
     let mut ended = false;
     for frame in frames {
-        if frame.flags & FLAG_END != 0 {
-            if let Some(error) = parse_connect_error(&frame.payload) {
-                return Err(CursorDecodeError::ConnectEnd(error));
-            }
-            ended = true;
-            break;
-        }
+        // Before the END check: Cursor gzips that frame too when it carries an error (2026-12-12).
         let payload = if frame.flags & FLAG_GZIP != 0 {
             decode_gzip_frame(&frame.payload)
                 .map_err(|error| CursorDecodeError::Decode(format!("gzip decompress: {error}")))?
         } else {
             frame.payload.to_vec()
         };
+        if frame.flags & FLAG_END != 0 {
+            if let Some(error) = parse_connect_error(&payload) {
+                return Err(CursorDecodeError::ConnectEnd(error));
+            }
+            ended = true;
+            break;
+        }
         if let Some(end) = message(&payload, 4)
             && let Some(error) = message(end, 2)
         {
@@ -305,6 +306,24 @@ mod tests {
         )]
         .concat();
         assert_eq!(decode_upstream_response(&body).unwrap_err().status(), 429);
+    }
+
+    #[test]
+    fn a_gzipped_end_frame_error_is_read_and_keeps_its_connect_code() {
+        // Live capture, 2026-12-12: Cursor's weekly limit on third-party models. Read compressed,
+        // this looked like an empty turn (502), so neither the next sign-in nor a cooldown followed.
+        let error = decode_upstream_response(&fixture("usage_limit_end")).unwrap_err();
+        assert_eq!(error.status(), 429, "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("Claude Opus 5 is not included in your weekly usage"),
+            "{error}"
+        );
+        assert_eq!(
+            decode_upstream_response(&[text_frame("hi"), gzip_end_frame(b"{}")].concat()).unwrap(),
+            vec![CursorStreamEvent::TextDelta { text: "hi".into() }]
+        );
     }
 
     #[test]

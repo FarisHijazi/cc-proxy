@@ -48,6 +48,18 @@ def test_hard_limit_is_dollars_and_max_int_is_unlimited():
         "enabled": True, "used_cents": 0, "limit_cents": None}
 
 
+def test_buckets_cursor_leaves_out_are_unknown_not_zero():
+    """Live Premium reply of 2026-12-12: no spend and no API bucket, while every Claude id was refused."""
+    usage = {"billingCycleStart": "1797004808437", "billingCycleEnd": "1797609608437",
+             "planUsage": {"autoPercentUsed": 9.12, "totalPercentUsed": 9.12},
+             "spendLimitUsage": {"limitType": "user"}, "enabled": True,
+             "displayMessage": "You've used 9% of your included usage", "autoBucketModels": ["default"]}
+    included = quota["parse"](usage, None, None, NOW)["included"]
+    assert (included["api_percent"], included["used_cents"], included["limit_cents"],
+            included["remaining_cents"]) == (None, None, None, None)
+    assert included["auto_percent"] == 9.12 and included["total_percent"] == 9.12
+
+
 def test_missing_plan_usage_and_cycle_fall_back():
     q = quota["parse"]({"billingCycleEnd": "0"}, PLAN, None, NOW)
     assert q["included"] is None and q["on_demand"] is None

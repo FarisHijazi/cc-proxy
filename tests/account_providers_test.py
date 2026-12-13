@@ -184,6 +184,16 @@ def test_cursor_on_demand_without_a_cap_has_no_limit():
         "label": "On-demand", "used": 2.5, "limit": None, "unit": "USD", "resets_at": "2027-02-05T08:00:00+00:00"}
 
 
+def test_cursor_bucket_left_out_of_the_reply_is_not_shown_as_zero():
+    included = {"used_cents": None, "limit_cents": None, "total_percent": 9.12, "auto_percent": 9.12, "api_percent": None}
+    card = providers["cursor_card_quota"](dict(CURSOR, included=included))
+    assert card["windows"] == [
+        {"label": "Included", "used": None, "limit": None, "unit": "USD", "resets_at": "2027-02-05T08:00:00+00:00"},
+        {"label": "Auto", "used": 9.12, "limit": 100, "unit": "%", "resets_at": None},
+    ]
+    assert "third-party models" in card["note"]
+
+
 def test_cursor_unknown_and_errors_pass_through():
     assert providers["cursor_card_quota"](None) is None
     assert providers["cursor_card_quota"]({"error": "GetCurrentPeriodUsage HTTP 401"}) == {"error": "GetCurrentPeriodUsage HTTP 401"}
