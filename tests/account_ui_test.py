@@ -91,6 +91,66 @@ def test_a_config_write_returns_before_slow_state_parts_settle(tmp_path):
         board.state_pool.shutdown()
 
 
+def test_state_stream_sends_each_account_when_it_settles_not_after_the_slowest(tmp_path):
+    path = tmp_path / "accounts.json"
+    path.write_text(json.dumps({"accounts": {"slow": 1, "fast": 2}, "disabled": []}))
+    board = ui["Dashboard"].__new__(ui["Dashboard"])
+    board.accounts_file, board.api_base = path, None
+    board.proxy = ui["urlsplit"]("http://127.0.0.1:9")
+    board.cache, board.state_jobs, board.state_lock = {}, {}, threading.Lock()
+    board.state_pool = ThreadPoolExecutor(8)
+    board.providers = lambda: {"reachable": True, "models": {}, "catalog": {}, "fallback_defaults": {"chains": {}}}
+    board.provider_quota, board.recorded_provider_usage = dict, lambda cfg: None
+    fast_may_finish, slow_may_finish = threading.Event(), threading.Event()
+
+    def account(alias, slot, cfg):
+        assert (slow_may_finish if alias == "slow" else fast_may_finish).wait(5)
+        return {"alias": alias, "usage": {"five_hour": {"utilization": 40 if alias == "fast" else 90}}}
+
+    board.account = account
+    cards = lambda state: {a["alias"]: a for a in state["accounts"]}
+    try:
+        stream = board.state_stream()
+        first = cards(next(stream))
+        assert first["slow"]["loading"] and first["fast"]["loading"], "every card is listed before any usage"
+        assert first["slow"]["usage"] == {} and first["fast"]["usage"] == {}
+        fast_may_finish.set()
+        started = time.monotonic()
+        state = next(stream)
+        while cards(state)["fast"]["loading"]:
+            state = next(stream)
+        assert time.monotonic() - started < 2, "the fast card arrives while the slow one is still running"
+        assert cards(state)["fast"]["usage"]["five_hour"]["utilization"] == 40
+        assert cards(state)["slow"]["loading"] and "('account', 'slow')" in state["pending"]
+        slow_may_finish.set()
+        last = list(stream)[-1]
+        assert not cards(last)["slow"]["loading"] and not last["pending"], "the stream ends once nothing is pending"
+    finally:
+        fast_may_finish.set(), slow_may_finish.set()
+        board.state_pool.shutdown()
+
+
+def test_state_stream_gives_up_at_its_limit(tmp_path):
+    path = tmp_path / "accounts.json"
+    path.write_text(json.dumps({"accounts": {"stuck": 1}, "disabled": []}))
+    board = ui["Dashboard"].__new__(ui["Dashboard"])
+    board.accounts_file, board.api_base = path, None
+    board.proxy = ui["urlsplit"]("http://127.0.0.1:9")
+    board.cache, board.state_jobs, board.state_lock = {}, {}, threading.Lock()
+    board.state_pool = ThreadPoolExecutor(8)
+    board.providers = lambda: {"reachable": True, "models": {}, "catalog": {}, "fallback_defaults": {"chains": {}}}
+    board.provider_quota, board.recorded_provider_usage = dict, lambda cfg: None
+    release = threading.Event()
+    board.account = lambda alias, slot, cfg: release.wait(5) and {"alias": alias, "usage": {}}
+    try:
+        started = time.monotonic()
+        states = list(board.state_stream(limit_s=0.3))
+        assert time.monotonic() - started < 2 and states[-1]["pending"], "a stuck part never holds the stream open"
+    finally:
+        release.set()
+        board.state_pool.shutdown()
+
+
 def test_last_reply_seeks_the_newest_answer_per_model(tmp_path):
     traffic = runpy.run_path(str(Path(__file__).parents[1] / "scripts/account_traffic.py"))
     db_path = tmp_path / "traffic.sqlite3"

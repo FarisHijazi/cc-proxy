@@ -141,3 +141,12 @@ def test_insights_without_a_traffic_database_say_so_instead_of_zeros(app):
     base, _ = app
     status, _, raw = call(base, "/api/insights?hours=24")
     assert status == 200 and json.loads(raw) == {"hours": 24, "traffic_db": False}
+
+
+def test_state_stream_is_server_sent_events_of_whole_states(app):
+    base, _ = app
+    status, headers, body = call(base, "/api/state?progressive=1&stream=1")
+    assert status == 200 and headers["content-type"] == "text/event-stream"
+    events = [json.loads(e.removeprefix("data: ")) for e in body.decode().split("\n\n") if e]
+    assert events and all(e["accounts"][0]["alias"] == "a" for e in events)
+    assert events[0]["pending"] and not events[-1]["pending"], "first the config, last the settled parts"

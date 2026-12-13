@@ -663,10 +663,12 @@ from the accounts file; profiles are cached a day in `<state>/profiles.json`. Ru
 Dashboard: `scripts/account_ui.py` + `account_ui.html` (stdlib server, no build). It writes only `order`, `balance`,
 `disabled`, `traffic_days`, `fallback`, `failover_at`, `max_budget_usd`, `session_models`, `api_keys`, and existing `api_key_accounts` members' `preferred` boolean in the accounts file (privately: it may hold a Console key); usage comes through the proxy with placeholders. The Accounts view's Console API key priority selector changes ordering only; it never edits keys or budgets or implies upstream credit is available. `disabled` accounts are
 skipped by `AccountInject.pool()`/`start()`. See `docs/devlog/claude_20261027-dashboard.md` (plain path).
-The browser uses `/api/state?progressive=1`: config and controls arrive first; account usage, key spend,
-model catalog and vendor quota settle independently through the existing dashboard cache with one
-in-flight refresh per part. Never put a monthly traffic scan back on the initial state response, nor on
-`POST /api/config`: it returns the progressive state and the browser polls its `pending` parts (a blocking
+The browser reads `/api/state?progressive=1&stream=1` (server-sent events, one whole progressive state per
+event): config and controls arrive first with every card as a placeholder; account usage, key spend, model
+catalog and vendor quota settle independently through the existing dashboard cache with one in-flight refresh
+per part (8 workers), and each settled part sends a new event, so a card fills the moment its part is ready.
+The stream closes once nothing is pending, or after `STREAM_S`. Never put a monthly traffic scan back on the initial state response, nor on
+`POST /api/config`: it returns the progressive state and the browser streams its `pending` parts (a blocking
 state there made every save take 86-95 s). Alias reads seek each answering identity
 (`answered_identities`), never an alias-prefix `LIKE` range, which cannot bound `started` (126 s on 51 GB).
 Hidden views do not poll; identical in-flight GETs are coalesced. The recorder owns the partial

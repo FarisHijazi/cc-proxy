@@ -108,6 +108,10 @@
   .scroll { max-height: 520px; overflow: auto; border-radius: var(--radius); }
   .status-bad { color: var(--bad); } .status-ok { color: var(--ok); }
   .skeleton { color: var(--muted); padding: 24px; text-align: center; }
+  .loading-rows span { display: block; height: 10px; margin: 10px 0; border-radius: 5px; background: linear-gradient(90deg, var(--track) 30%, var(--line) 50%, var(--track) 70%) 0 0 / 300% 100%; animation: shimmer 1.4s linear infinite; }
+  .loading-rows span:last-child { width: 60%; }
+  @keyframes shimmer { to { background-position: -150% 0; } }
+  @media (prefers-reduced-motion: reduce) { .loading-rows span { animation: none; } }
   .error { background: color-mix(in srgb, var(--bad) 12%, var(--panel)); border: 1px solid var(--bad);
            color: var(--text); padding: 10px 14px; border-radius: var(--radius); margin-bottom: 12px; }
   dialog { border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); color: var(--text);
@@ -355,10 +359,10 @@ function ago(t) { const s = Date.now() / 1000 - t; return s < 60 ? `${Math.round
 async function save(change) {
   if (saving) return false;
   saving = true;
+  stateStream?.abort();
   try {
     state = await api("/api/config", change); render(); showError(null);
-    clearTimeout(stateRetry);
-    if (state.pending?.length) stateRetry = setTimeout(loadState, 1000);
+    if (state.pending?.length) loadState();
     return true;
   }
   catch (e) { showError(e); return false; }
@@ -504,8 +508,10 @@ function saveItems(items) {
   save({order: items.filter((x) => x.a).map((x) => x.a.alias), fallback: f});
 }
 
+// Not-yet-loaded data is a placeholder, never a zero, a dash or an empty meter.
+const skeleton = (label) => `<div class="loading-rows" role="status" aria-busy="true" aria-label="${label}"><span></span><span></span></div>`;
 function accountBody(a) {
-  if (a.loading) return `<div class="small muted">Loading usage and profile…</div>`;
+  if (a.loading) return skeleton("Loading usage and profile");
   const windows = Object.entries(a.usage);
   return `${a.email && a.email !== a.alias ? `<div class="small muted">${esc(a.alias)}</div>` : ""}
       ${windows.length ? windows.map(([n, w]) => meter(n, w)).join("") : `<div class="small muted">${a.error ? "usage unavailable: " + esc(a.error) : a.token_only ? "no replies recorded yet; usage appears after its first one" : "no usage reported"}</div>`}
@@ -845,7 +851,7 @@ function providerQuota(name, q) {
     `<div class="small muted">${q.note ? esc(q.note) + ". " : ""}Quota from ${esc(q.source)}, as of ${esc(new Date(q.at * 1000).toLocaleTimeString())}.</div>`;
 }
 function providerBody(name) {
-  if (state.providers.loading) return `<div class="small muted">Loading backend availability…</div>`;
+  if (state.providers.loading) return skeleton("Loading backend availability");
   const p = state.providers, u = state.provider_usage ?? null, ids = p.models[name] || [], spots = chainSpots(name);
   const tiers = effectiveTiers().filter((t) => t.models[name]).map((t) => `${t.name} → ${t.models[name]}`);
   const [dot, status] = !p.reachable ? ["", "availability unknown: router unreachable"]
@@ -853,8 +859,8 @@ function providerBody(name) {
   return `<div class="small"><span title="${esc(ids.join("\n"))}"><span class="dot ${dot}" style="display:inline-block;width:6px;height:6px"></span> ${esc(status)}</span></div>
       ${spots.length ? `<div class="small">Routing overrides: ${esc(spots.join(" · "))}</div>` : ""}
       ${tiers.length ? `<div class="small" data-tier-models>Same tier: ${esc(tiers.join(" · "))}</div>` : ""}
-      ${state.pending?.includes("provider_usage") ? `<div class="small muted">Loading recorded usage…</div>` : providerUsage(u, u?.providers?.[name] ? {name, ...u.providers[name]} : null)}
-      ${state.pending?.includes("quota") ? `<div class="small muted">Loading vendor quota…</div>` : providerQuota(name, (state.provider_quota || {})[name])}`;
+      ${state.pending?.includes("provider_usage") ? skeleton("Loading recorded usage") : providerUsage(u, u?.providers?.[name] ? {name, ...u.providers[name]} : null)}
+      ${state.pending?.includes("quota") ? skeleton("Loading vendor quota") : providerQuota(name, (state.provider_quota || {})[name])}`;
 }
 
 function addOptions(family) {
@@ -1319,17 +1325,31 @@ function render() {
   if (!state.providers.loading) { renderCatalog(); renderModels(); renderRouting(); renderChains(); renderTriggers(); }
 }
 
-let stateRetry, stateLoading = false;
+// One stream per load: the server sends the whole state again each time an account's or provider's part settles,
+// so every card fills the moment its own data is ready. A newer load (a save, a refresh) replaces the old stream.
+let stateRetry, stateStream;
 async function loadState() {
-  if (stateLoading) return;
-  stateLoading = true;
+  stateStream?.abort();
   clearTimeout(stateRetry);
+  const stream = stateStream = new AbortController();
+  const show = (event) => {
+    state = JSON.parse(event.replace(/^data: /, "")); hasLoaded = true; render(); showError(null);
+  };
   try {
-    state = await api("/api/state?progressive=1"); hasLoaded = true; render(); showError(null);
+    const res = await fetch("/api/state?progressive=1&stream=1", {signal: stream.signal});
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || res.statusText);
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = "";
+    for (let read; !(read = await reader.read()).done;) {
+      const events = (buffer += read.value).split("\n\n");
+      buffer = events.pop();
+      events.forEach(show);
+    }
+    if (buffer.trim()) show(buffer);
     if (state.pending?.length) stateRetry = setTimeout(loadState, 1000);
   }
-  catch (e) { showError(e); if (!hasLoaded) modelsFailed(e); }
-  finally { stateLoading = false; }
+  catch (e) { if (stream.signal.aborted) return; showError(e); if (!hasLoaded) modelsFailed(e); }
+  finally { if (stateStream === stream) stateStream = null; }
 }
 
 $("refresh").onclick = () => { loadState(); loadView(); };

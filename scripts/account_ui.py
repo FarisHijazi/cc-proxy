@@ -23,7 +23,7 @@ import threading
 import time
 import urllib.request
 import zlib
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -33,6 +33,7 @@ HERE = Path(__file__).resolve().parent
 STRATEGIES = ["session", "prefer", "round-robin", "least-sessions", "fastest"]
 WINDOWS = ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"]
 CACHE_S = 60
+STREAM_S = 120  # longest a state stream stays open; a cold 24 h provider rollup takes ~28 s
 # Equivalence groups travel in a request header, so keep them small. Defaults come from the router (src/fallback.rs).
 OPENAI_VENDORS = ["nvidia", "token-harbor", "zro", "kilo", "openrouter"]
 TIER_PROVIDERS = ["anthropic", "codex", "cursor", "kimi", "zai", "minimax", "deepseek", *OPENAI_VENDORS]
@@ -277,7 +278,7 @@ class Dashboard:
         self.metrics = Metrics()
         self.state_lock = threading.Lock()
         self.state_jobs = {}
-        self.state_pool = ThreadPoolExecutor(4, thread_name_prefix="dashboard-state")
+        self.state_pool = ThreadPoolExecutor(8, thread_name_prefix="dashboard-state")
         self.restored = runpy.run_path(str(HERE / "claude-traffic"), run_name="claude_traffic")["restored"]
 
     def config(self):
@@ -520,6 +521,21 @@ class Dashboard:
             "proxy": {"address": f"{self.proxy.hostname}:{self.proxy.port}", "up": self.proxy_up()},
             "db": {"path": str(db_path) if db_path else None, "bytes": db_bytes, "disk_free": disk_free},
         }
+
+    def state_stream(self, limit_s=STREAM_S):
+        """The progressive state, then again each time a part settles, until nothing is pending."""
+        end = time.monotonic() + limit_s
+        while True:
+            state = self.state(progressive=True)
+            yield state
+            if not state["pending"] or time.monotonic() >= end:
+                return
+            with self.state_lock:
+                jobs = list(self.state_jobs.values())
+            if jobs:
+                wait(jobs, end - time.monotonic(), FIRST_COMPLETED)
+            else:  # another request settled the part between our reads; the next read sees it
+                time.sleep(0.2)
 
     def proxy_up(self):
         try:
@@ -852,6 +868,25 @@ def handler(dashboard, mcp_relay=None):
             self.end_headers()
             self.wfile.write(data)
 
+        def stream_state(self):
+            """Server-sent events, one whole progressive state per event, so each card fills as its part settles."""
+            states = dashboard.state_stream()
+            state = next(states)  # a failure here is still an ordinary error reply
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.send_header("cache-control", "no-store")
+            self.send_header("x-accel-buffering", "no")
+            self.end_headers()
+            try:
+                while True:
+                    self.wfile.write(b"data: " + json.dumps(state).encode() + b"\n\n")
+                    self.wfile.flush()
+                    state = next(states)
+            except StopIteration:
+                pass
+            except (OSError, ValueError, sqlite3.Error):  # the page reads the parts still pending again
+                pass
+
         def do_GET(self):
             self.started_at = time.perf_counter()
             if mcp_relay and mcp_relay.handle(self):
@@ -863,6 +898,8 @@ def handler(dashboard, mcp_relay=None):
                     return self.reply(200, (HERE / "account_ui.html").read_bytes(), "text/html; charset=utf-8")
                 if url.path == "/pico.css":
                     return self.reply(200, (HERE / "pico.conditional.min.css").read_bytes(), "text/css; charset=utf-8")
+                if url.path == "/api/state" and query.get("stream") == "1":
+                    return self.stream_state()
                 if url.path == "/api/state":
                     return self.reply(200, dashboard.state(progressive=True) if query.get("progressive") == "1" else dashboard.state())
                 if url.path == "/api/traffic":
