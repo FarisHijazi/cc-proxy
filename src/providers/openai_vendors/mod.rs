@@ -128,7 +128,27 @@ pub static KILO: Vendor = keyless_vendor(
     ],
 );
 
-pub static VENDORS: &[&Vendor] = &[&NVIDIA, &TOKEN_HARBOR, &ZRO, &KILO];
+/// Paid ids spend account credits; `:free` ids cost nothing, 1,000 requests a day
+/// once credits were bought. Its Anthropic Messages endpoint also works, but one more chat
+/// completions row is the smaller change.
+pub static OPENROUTER: Vendor = vendor(
+    "openrouter",
+    "OpenRouter",
+    "https://openrouter.ai/api/v1",
+    "CCP_OPENROUTER_BASE_URL",
+    &[
+        "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "nvidia/nemotron-3.5-super-vl:free",
+        "meta/muse-ember-1.1:free",
+        "deepseek/deepseek-v4.1-flash-1017",
+        "minimax/minimax-m4",
+        "z-ai/glm-5.4",
+        "moonshotai/kimi-k3.1-pro",
+        "qwen/qwen4-max",
+    ],
+);
+
+pub static VENDORS: &[&Vendor] = &[&NVIDIA, &TOKEN_HARBOR, &ZRO, &KILO, &OPENROUTER];
 
 /// The vendor a `<name>/<model>` id names, if `name` is a table row.
 pub fn vendor_for_model(model: &str) -> Option<&'static Vendor> {
