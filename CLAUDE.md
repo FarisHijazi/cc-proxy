@@ -224,7 +224,8 @@ any of the three.
    (`legacySlug`) to a model `name` plus parameter values, and `requested_model` carries
    both, as the CLI sends them (`gemini-4-carbon-high` = `gemini-4-carbon` with
    `context=300k`, `reasoning_effort=high`). The slug alone gets Connect `not_found`,
-   mapped to 400 so fallback stops. The "Follow-ups:" tail is plain model text, cut in `response.rs`.
+   mapped to 400, the answer only when no later target remains. The "Follow-ups:" tail is plain model text,
+   cut in `response.rs`.
 12. **`gemini` overlaps with `claude-code-router`**, which routes to any
    OpenAI-compatible endpoint from config. It is kept to avoid running a second
    gateway alongside the Claude/Codex subscription logic here — see the devlog
@@ -431,7 +432,11 @@ id remains a Cursor API alias. History: `docs/devlog/claude_20261028-model-acces
 Quota fallback: `account_inject` (the credential owner) attaches every usable login,
 session alias first, as `x-claude-codex-account-pool` on `POST /v1/messages` and `/v1/messages/count_tokens`;
 `src/fallback.rs` (the routing owner) strips it and walks the tier chain on 429,
-plus Claude-account 401 with a bounded credential quarantine. An empty Claude pool
+plus Claude-account 401 with a bounded credential quarantine, and past a 400, 402 or 404 while a later target
+remains: that is a refusal about the target (an account without access to the model such as a 400 "out of usage
+credits", a backend that cannot run one of the request's hosted tools, an id a cold catalogue does not know yet),
+logged as "fallback target cannot serve the request" and returned only when nothing else answered (2026-12-12).
+An empty Claude pool
 still reaches other vendors. The explicit primary-account marker prevents a filtered
 pool from handing thread ownership to a backup; cooldowns belong to each Registry.
 Rejected-account cooldowns are capped at 5 minutes (not the hours-away unified reset) so one request re-probes, and every cooldown is logged as "cooling down" in serve.log. A chain target that resolves to no backend (a misspelled model id) is skipped with a warn "fallback target not routable".
