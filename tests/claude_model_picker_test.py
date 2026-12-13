@@ -140,7 +140,8 @@ def test_cursor_cutover_lists_every_catalog_variant_and_drops_cursor_cli_rows(tm
 
 
 def test_hidden_ids_are_never_listed_and_a_previous_row_is_removed(tmp_path, run):
-    link, real = settings_file(tmp_path, {})
+    old = {"model": "cursor:composer-2.5", "label": "x", "description": "cursor via cc-proxy"}
+    link, real = settings_file(tmp_path, {"modelPicker": {"options": [old]}})
     run(link, models=["cursor:composer-2.5 (cursor)", "cursor:gpt-5.5-high (cursor)"])
     assert models(real) == ["cursor:gpt-5.5-high"]
 
