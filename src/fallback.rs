@@ -1572,6 +1572,39 @@ mod tests {
     }
 
     #[test]
+    fn a_vendor_login_is_one_target_that_takes_its_tier_cell() {
+        let mut tiers = default_tiers().to_vec();
+        tiers[0]
+            .models
+            .insert("nvidia".into(), "nvidia/moonshotai/kimi-k3.1-pro".into());
+        let configured = Policy {
+            chains: HashMap::from([(
+                GLOBAL.into(),
+                vec![
+                    "accounts".into(),
+                    "nvidia".into(),
+                    "kilo".into(),
+                    "zro/deepseek-v4.1-flash".into(),
+                ],
+            )]),
+            tiers,
+            ..Policy::default()
+        };
+        assert_eq!(
+            chain("anthropic", "claude-opus-5-5", 1, &configured),
+            [
+                opus(0),
+                sub("nvidia/moonshotai/kimi-k3.1-pro"),
+                sub("zro/deepseek-v4.1-flash")
+            ]
+        );
+        assert_eq!(
+            chain("anthropic", "claude-sonnet-5-5", 0, &configured),
+            [sub("zro/deepseek-v4.1-flash")]
+        );
+    }
+
+    #[test]
     fn a_provider_without_a_tier_cell_is_skipped_never_a_model_id() {
         for chains in [
             json!({"*": ["accounts", "gemini", "grok", "local"]}),
