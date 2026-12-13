@@ -422,17 +422,19 @@ const subscriptions = () => state.accounts.filter((a) => a.kind !== "api_key");
 const pendingBudgets = {};
 const usd = (n) => `$${n.toFixed(2)}`;
 function budgetOf(a) { return state.max_budget_usd?.[a.alias] ?? null; }
+// Spend read for an earlier refill is not this budget's spend yet.
+function spendPending(a) { return a.loading || (a.spend_since ?? null) !== (state.budget_refilled_at?.[a.alias] ?? null); }
 function budgetRow(a) {
   const budget = budgetOf(a), on = budget != null, label = esc(a.email || a.alias);
   let status;
   const refilled = state.budget_refilled_at?.[a.alias];
   // Spend is read only for keys and budgeted accounts (each read can be a month-long query).
   if (!on && a.kind !== "api_key") status = "Off: no budget, never fails over on spend.";
-  else if (a.loading) status = "Loading spend…";
+  else if (spendPending(a)) status = "Loading spend…";
   else if (a.spend_usd == null) status = `Spend unknown: not read yet, or no traffic database.${on ? (a.kind === "api_key" ? " Not used until it is known." : " Tried after accounts known to be under their budget.") : ""}`;
   else if (!on) status = `${usd(a.spend_usd)} this month through the proxy · no budget set`;
   else status = `${usd(a.spend_usd)} of ${usd(budget)} spent through the proxy since it was set${refilled ? ` ${ago(refilled)} ago` : " (the 1st, UTC)"}${a.spend_usd >= budget ? `: <span style="color:var(--warn)">budget used up, skipped even when pinned or preferred until you set a new amount</span>` : ""}.`;
-  const left = on && !a.loading && a.spend_usd != null ? Math.max(0, budget - a.spend_usd) : null;
+  const left = on && !spendPending(a) && a.spend_usd != null ? Math.max(0, budget - a.spend_usd) : null;
   return `<div class="budget" style="margin-top:8px">
     <div class="row"><span class="small">Max budget <strong>${!on ? "off" : left == null ? usd(budget) : `${usd(left)} left of ${usd(budget)}`}</strong></span><span class="spacer"></span>
       <input type="number" min="0.01" step="0.01" inputmode="decimal" style="width:8em" value="${on ? budget : ""}" placeholder="USD" data-budget="${esc(a.alias)}" aria-label="Max budget in USD for ${label}; a new amount refills it" ${on ? "" : "disabled"}>
@@ -457,7 +459,7 @@ function keyCard(a) {
       <div class="small muted">${a.preferred ? "Before subscription accounts in unpinned pools." : "After subscription accounts in the Claude pool; other providers follow Routing."} Priority only changes order, not availability. Pinned sessions and existing fallback affinity still apply. Budget and upstream credit limits always apply; billing failures fall back.</div>
       ${budgetRow(a)}
       <div class="card-foot">
-        <span class="small muted">${a.disabled ? "Disabled: never tried" : budgetOf(a) != null && !a.loading && a.spend_usd == null ? "Budget unknown: not usable" : budgetOf(a) != null && a.spend_usd >= budgetOf(a) ? "Budget used up: not usable" : "Enabled; upstream credit not verified"}</span><span class="spacer"></span>
+        <span class="small muted">${a.disabled ? "Disabled: never tried" : budgetOf(a) != null && spendPending(a) ? "Loading spend…" : budgetOf(a) != null && a.spend_usd == null ? "Budget unknown: not usable" : budgetOf(a) != null && a.spend_usd >= budgetOf(a) ? "Budget used up: not usable" : "Enabled; upstream credit not verified"}</span><span class="spacer"></span>
         <label class="switch" title="${a.disabled ? "Off: never tried" : "In rotation"}"><input type="checkbox" data-alias="${esc(a.alias)}" ${a.disabled ? "" : "checked"}><span></span></label>
       </div></div>`;
 }

@@ -15,13 +15,15 @@ import { fileURLToPath } from "node:url";
 const here = dirname(fileURLToPath(import.meta.url));
 const { chromium } = createRequire(join(process.env.PLAYWRIGHT_DIR || join(homedir(), "Projects/gittok"), "x.js"))("playwright");
 const html = readFileSync(join(here, "../scripts/account_ui.html"), "utf8");
+const OVER_REFILL = Date.now() / 1000 - 7200, UNDER_REFILL = Date.now() / 1000 - 3 * 86400;
 const ACCOUNTS = [
-  { alias: "over@example.com", email: "over@example.com", slot: 1, usage: {}, spend_usd: 50 },
-  { alias: "under@example.com", email: "under@example.com", slot: 2, usage: {}, spend_usd: 12.5 },
+  { alias: "over@example.com", email: "over@example.com", slot: 1, usage: {}, spend_usd: 50, spend_since: OVER_REFILL },
+  { alias: "under@example.com", email: "under@example.com", slot: 2, usage: {}, spend_usd: 12.5, spend_since: UNDER_REFILL },
   { alias: "unknown@example.com", email: "unknown@example.com", slot: 3, usage: {}, spend_usd: null },
   { alias: "loading@example.com", email: "loading@example.com", slot: 4, usage: {}, spend_usd: null, loading: true },
   { alias: "none@example.com", email: "none@example.com", slot: 5, usage: {}, spend_usd: null },
   { alias: "legacy@example.com", email: "legacy@example.com", slot: 6, usage: {}, spend_usd: 5 },
+  { alias: "stale@example.com", email: "stale@example.com", slot: 7, usage: {}, spend_usd: 50, spend_since: OVER_REFILL },
 ];
 const card = (page, alias) => page.locator("#accounts .card", { hasText: alias });
 const text = async (page, alias) => (await card(page, alias).locator(".budget").innerText()).replace(/\s+/g, " ");
@@ -31,8 +33,8 @@ let server;
 try {
   const page = await (await browser.newContext({ viewport: { width: 1280, height: 3000 } })).newPage();
   const budgets = { "over@example.com": 50, "under@example.com": 100, "unknown@example.com": 20, "loading@example.com": 20,
-    "legacy@example.com": 10 };
-  const refilled = { "over@example.com": Date.now() / 1000 - 7200, "under@example.com": Date.now() / 1000 - 3 * 86400 };
+    "legacy@example.com": 10, "stale@example.com": 60 };
+  const refilled = { "over@example.com": OVER_REFILL, "under@example.com": UNDER_REFILL, "stale@example.com": Date.now() / 1000 };
   await page.route("http://dash.test/**", async (route) => {
     const url = new URL(route.request().url());
     const json = (body) => route.fulfill({ contentType: "application/json", body: JSON.stringify(body) });
@@ -55,6 +57,8 @@ try {
   assert.doesNotMatch(await text(page, "unknown@example.com"), /\$0\.00|(^|[^0-9])0%/, "unknown is never shown as zero");
   assert.match(await text(page, "loading@example.com"), /Loading spend/);
   assert.doesNotMatch(await text(page, "loading@example.com"), /unknown|of \$20|left/, "no amount left before spend loads");
+  assert.match(await text(page, "stale@example.com"), /Loading spend/, "spend read before the refill is not shown");
+  assert.doesNotMatch(await text(page, "stale@example.com"), /left|used up|\$50\.00 of/, "no countdown from the old refill");
   assert.match(await text(page, "none@example.com"), /Max budget off.*Off: no budget, never fails over on spend\./);
   assert(await card(page, "none@example.com").locator("[data-budget]").isDisabled(), "field is inert while off");
   await page.unrouteAll();

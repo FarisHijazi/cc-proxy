@@ -353,6 +353,7 @@ class Dashboard:
             "error": None if token_only else error,
             "disabled": alias in cfg.get("disabled", []),
             "spend_usd": self.spend(alias, cfg) if alias in cfg.get("max_budget_usd", {}) else None,
+            "spend_since": cfg.get("budget_refilled_at", {}).get(alias),
         }
 
     def spend(self, alias, cfg):
@@ -376,6 +377,7 @@ class Dashboard:
             "usage": {}, "usage_at": None, "token_only": False, "error": None,
             "disabled": alias in cfg.get("disabled", []),
             "spend_usd": self.spend(alias, cfg),
+            "spend_since": cfg.get("budget_refilled_at", {}).get(alias),
         }
 
     def recorded_provider_usage(self, cfg):
@@ -769,6 +771,7 @@ class Dashboard:
             else:
                 cfg.pop("failover_at", None)
         refilled = cfg.pop("budget_refilled_at", {})
+        was_refilled = dict(refilled)
         if "max_budget_usd" in change:
             old = cfg.get("max_budget_usd", {})
             budgets = checked_max_budget(old, change["max_budget_usd"], {*aliases, *cfg.get("api_key_accounts", {})})
@@ -802,6 +805,12 @@ class Dashboard:
         private_write(self.accounts_file.with_name(self.accounts_file.name + ".before-ui"),
                       self.accounts_file.read_bytes())
         private_write(self.accounts_file, (json.dumps(cfg, indent=2) + "\n").encode())
+        with self.state_lock:
+            for alias in {*was_refilled, *cfg.get("budget_refilled_at", {})}:
+                if was_refilled.get(alias) != cfg.get("budget_refilled_at", {}).get(alias):
+                    for key in (("account", alias), ("key", alias)):
+                        self.cache.pop(("state", key), None)
+                        self.state_jobs.pop(key, None)
         state = self.state()
         return {**state, "created_key": created} if created else state
 

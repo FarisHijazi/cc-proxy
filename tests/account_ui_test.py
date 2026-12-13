@@ -21,6 +21,7 @@ def dashboard(tmp_path):
     board = ui["Dashboard"].__new__(ui["Dashboard"])
     board.accounts_file = accounts
     board.state = lambda: json.loads(accounts.read_text())
+    board.cache, board.state_jobs, board.state_lock = {}, {}, threading.Lock()
     return board, accounts
 
 
@@ -231,6 +232,27 @@ def test_a_new_budget_amount_is_a_refill_and_an_unchanged_one_is_not(tmp_path, m
     assert board.update({"max_budget_usd": {"b": 15}})["budget_refilled_at"]["b"] == 2_000_000_500, "a new amount refills"
     saved = board.update({"max_budget_usd": {"a": None, "b": None}})
     assert "budget_refilled_at" not in saved and "budget_refilled_at" not in json.loads(accounts.read_text())
+
+
+def test_a_refill_drops_spend_read_for_the_old_refill(tmp_path, monkeypatch):
+    path = tmp_path / "accounts.json"
+    path.write_text(json.dumps({"main": "a", "accounts": {}, "api_key_accounts": {"console": {"key": "fake"}},
+                                "max_budget_usd": {"console": 50}, "budget_refilled_at": {"console": 1_000}}))
+    board = ui["Dashboard"].__new__(ui["Dashboard"])
+    board.accounts_file, board.api_base = path, None
+    board.proxy = ui["urlsplit"]("http://127.0.0.1:9")
+    board.cache, board.state_jobs, board.state_lock = {}, {}, threading.Lock()
+    board.state_pool = ThreadPoolExecutor(2)
+    board.providers = lambda: {"reachable": True, "models": {}, "catalog": {}, "fallback_defaults": {"chains": {}}}
+    board.provider_quota, board.recorded_provider_usage = dict, lambda cfg: None
+    board.key_account = lambda alias, cfg: {"alias": alias, "kind": "api_key", "usage": {}, "spend_usd": 50,
+                                            "spend_since": cfg["budget_refilled_at"][alias]}
+    monkeypatch.setattr(ui["time"], "time", lambda: 2_000_000_000)
+    try:
+        assert board.state()["accounts"][0]["spend_since"] == 1_000
+        assert board.update({"max_budget_usd": {"console": 60}})["accounts"][0]["spend_since"] == 2_000_000_000
+    finally:
+        board.state_pool.shutdown()
 
 
 def test_spend_is_read_for_subscription_accounts_too(tmp_path):
@@ -573,7 +595,7 @@ def test_a_console_key_account_is_shown_and_toggled_but_its_key_never_leaves_the
     card = board.key_account("console", saved)
     assert card == {"alias": "console", "kind": "api_key", "preferred": True, "disabled": True,
                     "usage": {}, "usage_at": None, "token_only": False, "error": None,
-                    "slot": None, "email": None, "plan": "api key", "spend_usd": None}
+                    "slot": None, "email": None, "plan": "api key", "spend_usd": None, "spend_since": None}
     assert "sk-ant" not in json.dumps(card)
     with pytest.raises(ValueError):
         board.update({"balance": {"strategy": "prefer", "prefer": "console"}})
