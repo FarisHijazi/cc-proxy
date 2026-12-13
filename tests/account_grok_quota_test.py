@@ -35,6 +35,12 @@ def test_pay_as_you_go_window_when_enabled():
                                "resets_at": "2026-12-19T19:33:09+00:00"}
 
 
+def test_a_limit_cursor_leaves_out_is_no_window_not_an_error():
+    """Live Premium reply of 2026-12-13: no limit in it, so no Monthly window; the card used to raise on None."""
+    usage = {"billingCycleEnd": "1797708789000", "planUsage": {"autoPercentUsed": 9.12, "totalPercentUsed": 9.12}}
+    assert quota["grok_quota"](NOW, token="toy", call=lambda t, rpc: usage)["windows"] == []
+
+
 def test_no_plan_limit_is_unknown_not_zero():
     usage = {"billingCycleEnd": "1797708789000", "planUsage": {"limit": 0}}
     assert quota["grok_quota"](NOW, token="toy", call=lambda t, rpc: usage)["windows"] == []
