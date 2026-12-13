@@ -4,6 +4,7 @@ import importlib.util
 import json
 import runpy
 import sqlite3
+import threading
 import time
 from pathlib import Path
 
@@ -34,6 +35,7 @@ def dashboard(path):
     board.accounts_file = path
     board.links = None
     board.state = lambda progressive=False: json.loads(path.read_text())
+    board.cache, board.state_jobs, board.state_lock = {}, {}, threading.Lock()
     return board
 
 

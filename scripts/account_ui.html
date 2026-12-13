@@ -422,27 +422,31 @@ function meter(name, w) {
 const isRun = (t) => t === "accounts" || /^accounts:\d+$/.test(t);
 // Console API keys sit outside the draggable order: a preferred one leads every pool, the rest follow it.
 const subscriptions = () => state.accounts.filter((a) => a.kind !== "api_key");
-// Spend is only what this proxy sent through the alias since the 1st (UTC); null means unknown, never zero.
+// Spend is only what this proxy sent through the alias since its budget's refill (since the 1st, UTC, without
+// one); null means unknown, never zero. Setting a new amount is a refill: the amount left counts down from it.
 const pendingBudgets = {};
 const usd = (n) => `$${n.toFixed(2)}`;
 function budgetOf(a) { return state.max_budget_usd?.[a.alias] ?? null; }
+// Spend read for an earlier refill is not this budget's spend yet.
+function spendPending(a) { return a.loading || (a.spend_since ?? null) !== (state.budget_refilled_at?.[a.alias] ?? null); }
 function budgetRow(a) {
   const budget = budgetOf(a), on = budget != null, label = esc(a.email || a.alias);
   let status;
-  // Spend is read only for keys and budgeted accounts (each read is a month-long query).
-  if (!on && a.kind !== "api_key") status = "Off: no budget.";
-  else if (a.loading) status = "Loading month-to-date spend…";
+  const refilled = state.budget_refilled_at?.[a.alias];
+  // Spend is read only for keys and budgeted accounts (each read can be a month-long query).
+  if (!on && a.kind !== "api_key") status = "Off: no budget, never fails over on spend.";
+  else if (spendPending(a)) status = "Loading spend…";
   else if (a.spend_usd == null) status = `Spend unknown: not read yet, or no traffic database.${on ? (a.kind === "api_key" ? " Not used until it is known." : " Tried after accounts known to be under their budget.") : ""}`;
   else if (!on) status = `${usd(a.spend_usd)} this month through the proxy · no budget set`;
-  else status = `${usd(a.spend_usd)} of ${usd(budget)} this month through the proxy${a.spend_usd >= budget ? `: <span style="color:var(--warn)">budget reached, skipped even when pinned or preferred until the 1st (UTC)</span>` : ""}.`;
-  const pct = on && a.spend_usd != null ? Math.min(100, a.spend_usd / budget * 100) : null;
+  else status = `${usd(a.spend_usd)} of ${usd(budget)} spent through the proxy since it was set${refilled ? ` ${ago(refilled)} ago` : " (the 1st, UTC)"}${a.spend_usd >= budget ? `: <span style="color:var(--warn)">budget used up, skipped even when pinned or preferred until you set a new amount</span>` : ""}.`;
+  const left = on && !spendPending(a) && a.spend_usd != null ? Math.max(0, budget - a.spend_usd) : null;
   return `<div class="budget" style="margin-top:8px">
-    <div class="row"><span class="small">Max budget <strong>${on ? `${usd(budget)} a month` : "off"}</strong></span><span class="spacer"></span>
-      <input type="number" min="0.01" step="0.01" inputmode="decimal" style="width:8em" value="${on ? budget : ""}" placeholder="USD" data-budget="${esc(a.alias)}" aria-label="Max monthly budget in USD for ${label}" ${on ? "" : "disabled"}>
-      <label class="switch" title="${on ? "Leaves the pool once this proxy has spent this much through it this month" : "No budget"}"><input type="checkbox" data-budget-on="${esc(a.alias)}" ${on ? "checked" : ""}><span></span></label></div>
-    ${pct == null ? "" : `<div class="meter"><span class="muted">month</span>
-      <div class="track" title="Resets on the 1st, UTC"><div class="fill ${pct >= 90 ? "bad" : pct >= 70 ? "warn" : ""}" style="width:${pct}%"></div></div>
-      <span>${Math.round(pct)}%</span></div>`}
+    <div class="row"><span class="small">Max budget <strong>${!on ? "off" : left == null ? usd(budget) : `${usd(left)} left of ${usd(budget)}`}</strong></span><span class="spacer"></span>
+      <input type="number" min="0.01" step="0.01" inputmode="decimal" style="width:8em" value="${on ? budget : ""}" placeholder="USD" data-budget="${esc(a.alias)}" aria-label="Max budget in USD for ${label}; a new amount refills it" ${on ? "" : "disabled"}>
+      <label class="switch" title="${on ? "Leaves the pool once this proxy has spent this much through it since it was set" : "No budget"}"><input type="checkbox" data-budget-on="${esc(a.alias)}" ${on ? "checked" : ""}><span></span></label></div>
+    ${left == null ? "" : `<div class="meter"><span class="muted">left</span>
+      <div class="track" title="Counts down from the amount set; a new amount refills it"><div class="fill ${left <= budget * 0.1 ? "bad" : left <= budget * 0.3 ? "warn" : ""}" style="width:${left / budget * 100}%"></div></div>
+      <span>${Math.round(left / budget * 100)}%</span></div>`}
     <div class="small muted">${status} Counted at API list prices from what this proxy sent; other users of the ${a.kind === "api_key" ? "key" : "account"} are not counted.</div></div>`;
 }
 function keyCard(a) {
@@ -460,7 +464,7 @@ function keyCard(a) {
       <div class="small muted">${a.preferred ? "Before subscription accounts in unpinned pools." : "After subscription accounts in the Claude pool; other providers follow Routing."} Priority only changes order, not availability. Pinned sessions and existing fallback affinity still apply. Budget and upstream credit limits always apply; billing failures fall back.</div>
       ${budgetRow(a)}
       <div class="card-foot">
-        <span class="small muted">${a.disabled ? "Disabled: never tried" : budgetOf(a) != null && !a.loading && a.spend_usd == null ? "Budget unknown: not usable" : budgetOf(a) != null && a.spend_usd >= budgetOf(a) ? "Budget reached: not usable" : "Enabled; upstream credit not verified"}</span><span class="spacer"></span>
+        <span class="small muted">${a.disabled ? "Disabled: never tried" : budgetOf(a) != null && spendPending(a) ? "Loading spend…" : budgetOf(a) != null && a.spend_usd == null ? "Budget unknown: not usable" : budgetOf(a) != null && a.spend_usd >= budgetOf(a) ? "Budget used up: not usable" : "Enabled; upstream credit not verified"}</span><span class="spacer"></span>
         <label class="switch" title="${a.disabled ? "Off: never tried" : "In rotation"}"><input type="checkbox" data-alias="${esc(a.alias)}" ${a.disabled ? "" : "checked"}><span></span></label>
       </div></div>`;
 }
@@ -518,8 +522,8 @@ function speedRows(a) {
 }
 
 const pendingCeilings = {};
-// The proxy routes on the 5h and 7d windows every reply reports; the model-specific weekly ones are shown only.
-const CEILING_WINDOWS = ["five_hour", "seven_day"];
+// The proxy fails over on the 7d window, the longest one every reply reports; the others are shown only.
+const CEILING_WINDOWS = ["seven_day"];
 function ceilingStatus(a, pct) {
   if (a.loading) return "";
   const active = CEILING_WINDOWS.filter((n) => a.usage[n] && (!a.usage[n].resets_at || new Date(a.usage[n].resets_at) > Date.now()));
@@ -534,7 +538,7 @@ function ceilingRow(a) {
     <div class="row"><span class="small">Fail over at <strong data-ceiling-label="${esc(a.alias)}">${on ? pct + "%" : "off"}</strong></span><span class="spacer"></span>
       <label class="switch" title="${on ? "Leaves the pool at this usage" : "No ceiling: used until Anthropic refuses it"}"><input type="checkbox" data-ceiling-on="${esc(a.alias)}" ${on ? "checked" : ""}><span></span></label></div>
     <input type="range" min="1" max="100" step="1" value="${pct ?? 90}" data-ceiling="${esc(a.alias)}" aria-label="Fail over at percentage for ${esc(a.email || a.alias)}" ${on ? "" : "disabled"}>
-    <div class="small muted">${on ? `Skipped, even when pinned or preferred, once Anthropic reports its 5-hour or 7-day usage at or above ${pct}%; it rejoins when that window resets. Replies report usage after the fact, so requests in flight can carry it past. ${ceilingStatus(a, pct)} This card reads the dashboard's usage; the proxy routes on its own last reply, so the two can briefly differ.`
+    <div class="small muted">${on ? `Skipped, even when pinned or preferred, once Anthropic reports its 7-day usage at or above ${pct}% (the 5-hour window never drops it); it rejoins when the 7-day window resets. Replies report usage after the fact, so requests in flight can carry it past. ${ceilingStatus(a, pct)} This card reads the dashboard's usage; the proxy routes on its own last reply, so the two can briefly differ.`
       : "Off: used until Anthropic refuses it."}</div></div>`;
 }
 

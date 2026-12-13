@@ -18,9 +18,9 @@ const html = readFileSync(join(here, "../scripts/account_ui.html"), "utf8");
 const soon = new Date(Date.now() + 2 * 3600e3).toISOString(), week = new Date(Date.now() + 5 * 86400e3).toISOString();
 const ACCOUNTS = [
   { alias: "over@example.com", email: "over@example.com", slot: 1,
-    usage: { five_hour: { utilization: 20, resets_at: soon }, seven_day: { utilization: 5, resets_at: week } } },
+    usage: { five_hour: { utilization: 5, resets_at: soon }, seven_day: { utilization: 20, resets_at: week } } },
   { alias: "under@example.com", email: "under@example.com", slot: 2,
-    usage: { five_hour: { utilization: 19, resets_at: soon }, seven_day: { utilization: 10, resets_at: week },
+    usage: { five_hour: { utilization: 99, resets_at: soon }, seven_day: { utilization: 10, resets_at: week },
       seven_day_opus: { utilization: 99, resets_at: week } } },
   { alias: "unknown@example.com", email: "unknown@example.com", slot: 3, usage: {} },
   { alias: "loading@example.com", email: "loading@example.com", slot: 4, usage: {}, loading: true },
@@ -59,9 +59,10 @@ try {
   await page.goto("http://dash.test/#accounts");
   await card(page, "off@example.com").waitFor();
   const text = async (alias) => (await card(page, alias).locator(".ceiling").innerText()).replace(/\s+/g, " ");
-  assert.match(await text("over@example.com"), /Fail over at 20%.*At its ceiling: skipped until 5 hours resets in 1h 5\dm/, "equal is at the ceiling");
+  assert.match(await text("over@example.com"), /Fail over at 20%.*At its ceiling: skipped until 7 days resets in 4d 23h/, "equal is at the ceiling");
   const under = await text("under@example.com");
-  assert.match(under, /Under it: 5 hours 19%, 7 days 10%\./, "both enforced windows, no model-specific one");
+  assert.match(under, /Under it: 7 days 10%\./, "only the longest window is enforced");
+  assert.doesNotMatch(under, /5 hours 99%/, "a full 5-hour window is shown in the meters but does not trip the ceiling");
   assert.doesNotMatch(under, /Opus/, "a 99% 7d Opus window is shown in the meters but does not trip the ceiling");
   assert.match(await text("unknown@example.com"), /Usage unknown: tried only after accounts known to be under their ceiling\./);
   assert.doesNotMatch(await text("unknown@example.com"), /(^|[^0-9])0%/, "unknown is never shown as zero");

@@ -84,18 +84,18 @@ GrantsUnavailable, PostgresGrants, read_key, write_private_json = (
 )
 CodexKeeper, CODEX_NAME = _grants["CodexKeeper"], _grants["CODEX_NAME"]
 _spend = runpy.run_path(str(Path(__file__).with_name("account_key_spend.py")))
-month_spend, month_start = _spend["month_spend"], _spend["month_start"]
+spend_since, month_start = _spend["spend_since"], _spend["month_start"]
 _insights = runpy.run_path(str(Path(__file__).with_name("account_insights.py")), run_name="account_insights")
 speeds, speed_options, base_model = _insights["speeds"], _insights["speed_options"], _insights["base_model"]
 # "fastest" re-reads the speeds this often (a window can be a day of rows); older than SPEED_STALE_S is unknown.
 SPEED_EVERY_S = 60
 SPEED_STALE_S = 300
-# A budgeted alias's month-to-date spend is re-read this often, off the event loop; older than
-# SPEND_STALE_S (or never read) is unknown, never zero; a reading at or over the budget stays valid until the month
-# ends, because spend only grows inside a month.
+# A budgeted alias's spend since its last refill is re-read this often, off the event loop; older than
+# SPEND_STALE_S (or never read) is unknown, never zero; a reading at or over the budget stays valid until the next
+# refill, because spend only grows.
 SPEND_EVERY_S = 10
 SPEND_STALE_S = 60
-# A below-ceiling reading older than this no longer proves the account is under its "failover_at" ceiling:
+# A below-ceiling 7d reading older than this no longer proves the account is under its "failover_at" ceiling:
 # other clients of the same subscription keep spending it. A reading at or over the ceiling stays valid
 # until its window resets, because utilization only grows inside a window.
 USAGE_FRESH_S = 900
@@ -320,12 +320,20 @@ def key_accounts(section, accounts):
 
 
 def max_budgets(section):
-    """The accounts file's "max_budget_usd": {account or key alias: positive USD this proxy may spend a month}."""
+    """The accounts file's "max_budget_usd": {account or key alias: positive USD this proxy may spend per refill}."""
     if not isinstance(section, dict) or not all(
             isinstance(alias, str) and not isinstance(usd, bool) and isinstance(usd, (int, float)) and usd > 0
             for alias, usd in section.items()):
         raise ValueError("max_budget_usd maps aliases to a positive USD amount")
     return {alias: float(usd) for alias, usd in section.items()}
+
+
+def refill_times(section):
+    """The accounts file's "budget_refilled_at": {alias: unix time its "max_budget_usd" was last set}."""
+    if not isinstance(section, dict) or not all(
+            not isinstance(at, bool) and isinstance(at, (int, float)) for at in section.values()):
+        raise ValueError("budget_refilled_at maps aliases to a unix time")
+    return dict(section)
 
 
 def failover_ceilings(section):
@@ -382,8 +390,9 @@ class AccountInject:
         self.api_keys, self.main = {}, None
         # alias -> Console API key, and the aliases tried before any subscription ("api_key_accounts").
         self.keys, self.preferred = {}, []
-        # alias -> monthly USD cap ("max_budget_usd"), and alias -> (USD spent this month, when it was read).
-        self.budgets, self.spend, self.spend_thread = {}, {}, None
+        # alias -> USD per refill ("max_budget_usd"), when it was refilled ("budget_refilled_at"),
+        # and alias -> (USD spent since that refill, when it was read, the refill time it was read for).
+        self.budgets, self.refilled, self.spend, self.spend_thread = {}, {}, {}, None
         # alias -> {window: (utilization %, reset epoch, seen epoch)}, each window from the latest reply carrying it.
         self.usage = {}
         # alias -> utilization % at which a subscription account leaves the pool ("failover_at").
@@ -481,6 +490,7 @@ class AccountInject:
         self.api_keys = {k["sha256"]: k["name"] for k in data.get("api_keys", [])}
         self.keys, self.preferred = key_accounts(data.get("api_key_accounts", {}), accounts)
         self.budgets = max_budgets(data.get("max_budget_usd", {}))
+        self.refilled = refill_times(data.get("budget_refilled_at", {}))
         self.main = data.get("main")
         if not set(self.renamed.values()) <= set(self.accounts):
             raise ValueError("renamed must point at configured aliases")
@@ -501,7 +511,7 @@ class AccountInject:
         ).expanduser()
 
     def track_spend(self):
-        """Keep each budgeted alias's month-to-date spend fresh, reading the traffic database read-only.
+        """Keep each budgeted alias's spend since its refill fresh, reading the traffic database read-only.
         Without one the spend stays unknown; the proxy still serves."""
         while True:
             if not self.traffic_db:
@@ -512,7 +522,8 @@ class AccountInject:
                 db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30)
                 try:
                     for alias in list(self.budgets):
-                        self.spend[alias] = (month_spend(db, alias), time.time())
+                        since = self.refilled_at(alias)
+                        self.spend[alias] = (spend_since(db, alias, since), time.time(), since)
                 finally:
                     db.close()
             except Exception as error:  # noqa: BLE001 - the spend goes stale, so it reads as unknown
@@ -535,11 +546,16 @@ class AccountInject:
                     logging.warning(f"reading speeds failed: {type(error).__name__}")
             time.sleep(SPEED_EVERY_S)
 
+    def refilled_at(self, alias):
+        """When the alias's budget was last refilled; a budget saved before refills existed counts from the 1st."""
+        return self.refilled.get(alias, month_start())
+
     def budget_left(self, alias):
-        """USD left of the alias's "max_budget_usd" this month (at most 0 once reached), or None without
-        a budget or while its spend is unknown or stale."""
-        spent, read_at = self.spend.get(alias, (None, 0))
-        if alias not in self.budgets or spent is None or time.time() - read_at > SPEND_STALE_S:
+        """USD left of the alias's "max_budget_usd" since its refill (at most 0 once reached), or None without
+        a budget or while its spend is unknown, stale or read for an earlier refill."""
+        spent, read_at, since = self.spend.get(alias, (None, 0, None))
+        if alias not in self.budgets or spent is None or since != self.refilled_at(alias) \
+                or time.time() - read_at > SPEND_STALE_S:
             return None
         return round(self.budgets[alias] - spent, 6)
 
@@ -547,8 +563,8 @@ class AccountInject:
         """Against the alias's own "max_budget_usd": "over", "unknown" or "clear" (also when it has none)."""
         if alias not in self.budgets:
             return "clear"
-        spent, read_at = self.spend.get(alias, (None, 0))
-        if spent is not None and spent >= self.budgets[alias] and month_start(read_at) == month_start():
+        spent, _, since = self.spend.get(alias, (None, 0, None))
+        if spent is not None and spent >= self.budgets[alias] and since == self.refilled_at(alias):
             return "over"
         return "clear" if self.budget_left(alias) is not None else "unknown"
 
@@ -743,19 +759,21 @@ class AccountInject:
 
     def ceiling_standing(self, alias):
         """Against the account's own "failover_at" ceiling: "over", "unknown" or "clear" (also when it has none).
-        Over means a provider-reported window is at or above it; the reply that crossed it, and requests
+        Over means the provider-reported 7d window, the longest one, is at or above it; the 5h window only
+        refuses for a few hours, so it never drops an account. The reply that crossed it, and requests
         already in flight, still went through, so this is a ceiling on routing, not an exact budget."""
         ceiling = self.failover_at.get(alias)
         if ceiling is None:
             return "clear"
         now = time.time()
-        readings = list(self.usage.get(alias, {}).values())
-        active = [(used, seen) for used, reset, seen in readings if reset > now]
-        if any(used >= ceiling for used, _ in active):
+        used, reset, seen = self.usage.get(alias, {}).get("7d", (None, 0, 0))
+        if used is None:
+            return "unknown"
+        if reset <= now:
+            return "clear"  # an observed reset
+        if used >= ceiling:
             return "over"
-        if len(active) < len(readings):
-            return "clear"  # a window it was read in has reset since: an observed reset
-        return "clear" if active and all(now - seen <= USAGE_FRESH_S for _, seen in active) else "unknown"
+        return "clear" if now - seen <= USAGE_FRESH_S else "unknown"
 
     def responseheaders(self, flow):
         if flow.response is None:

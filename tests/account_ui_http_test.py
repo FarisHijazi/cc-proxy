@@ -105,7 +105,8 @@ def test_console_priority_roundtrips_without_secrets_or_policy_changes(app, caps
             assert card["preferred"] is preferred and card["disabled"] is True
             assert json.loads(response)["max_budget_usd"] == {"console": 180}
             assert member["key"] not in response.decode()
-        expected = {**cfg, "api_key_accounts": {"console": {**member, "preferred": preferred}}}
+        expected = {**cfg, "api_key_accounts": {"console": {**member, "preferred": preferred}},
+                    "budget_refilled_at": {"console": ui["month_start"]()}}
         assert json.loads(accounts.read_text()) == expected
     assert member["key"] not in capsys.readouterr().err
 

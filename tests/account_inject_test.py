@@ -438,7 +438,7 @@ def test_fastest_skips_excluded_accounts(monkeypatch):
     measured = {n: {"all": stat(v), "models": {}} for n, v in (("a", 10), ("b", 90), ("c", 80), ("d", 70))}
     inject = fastest(monkeypatch, measured)
     inject.disabled = {"b"}
-    inject.failover_at, inject.usage = {"c": 50}, {"c": {"5h": (60, time.time() + 3600, time.time())}}
+    inject.failover_at, inject.usage = {"c": 50}, {"c": {"7d": (60, time.time() + 3600, time.time())}}
     inject.unusable = {"d": time.time() + 60}
     assert model_pool(inject, "s1")[0] == "a", "disabled, over its ceiling and unusable all lose"
     inject.disabled, inject.failover_at, inject.unusable = set(), {}, {}
@@ -761,33 +761,34 @@ LATER = int(time.time()) + 3600
 
 def test_an_account_leaves_the_pool_at_its_ceiling_not_below_it(monkeypatch):
     inject = ceiling_addon(monkeypatch, {"a": 29})
-    replied(inject, "a", five_h=(0.28, LATER), seven_d=(0.1, LATER))
+    replied(inject, "a", five_h=(0.1, LATER), seven_d=(0.28, LATER))
     assert session_pool(inject, None) == ["a", "b", "c"], "below the ceiling: unchanged"
-    replied(inject, "a", five_h=(0.29, LATER), seven_d=(0.1, LATER))
+    replied(inject, "a", five_h=(0.1, LATER), seven_d=(0.29, LATER))
     assert session_pool(inject, None) == ["b", "c"], "exactly at the ceiling (0.29 * 100 is not 28.99...)"
-    replied(inject, "a", five_h=(0.5, LATER), seven_d=(0.1, LATER))
+    replied(inject, "a", five_h=(0.1, LATER), seven_d=(0.5, LATER))
     assert session_pool(inject, None) == ["b", "c"], "above the ceiling"
 
 
-def test_any_window_at_the_ceiling_counts(monkeypatch):
-    inject = ceiling_addon(monkeypatch, {"a": 80})
+def test_only_the_longest_window_fails_over(monkeypatch):
+    inject = ceiling_addon(monkeypatch, {"a": 80, "b": 80})
     replied(inject, "a", five_h=(0.1, LATER), seven_d=(0.8, LATER + 86400))
-    assert session_pool(inject, None) == ["b", "c"], "the weekly window alone crosses it"
+    replied(inject, "b", five_h=(0.99, LATER), seven_d=(0.79, LATER + 86400))
+    assert session_pool(inject, None) == ["b", "c"], "the weekly window crosses it; a full 5h window does not"
 
 
 def test_an_account_rejoins_once_the_window_that_crossed_resets(monkeypatch):
     inject = ceiling_addon(monkeypatch, {"a": 20})
     now = time.time()
-    replied(inject, "a", five_h=(0.25, now + 60), seven_d=(0.1, now + 86400))
+    replied(inject, "a", five_h=(0.1, now + 3600), seven_d=(0.25, now + 60))
     assert session_pool(inject, None) == ["b", "c"]
     monkeypatch.setattr(module.time, "time", lambda: now + 61)
-    assert session_pool(inject, None) == ["a", "b", "c"], "5h reset; 7d at 10% is still a fresh reading"
+    assert session_pool(inject, None) == ["a", "b", "c"], "the 7d window reset"
 
 
 def test_a_crossed_ceiling_outlives_staleness_but_an_old_clear_reading_does_not(monkeypatch):
     inject = ceiling_addon(monkeypatch, {"a": 20, "b": 20})
     now = time.time()
-    replied(inject, "a", five_h=(0.3, now + 7200), seven_d=(0.1, now + 86400))
+    replied(inject, "a", five_h=(0.1, now + 7200), seven_d=(0.3, now + 86400))
     replied(inject, "b", five_h=(0.1, now + 7200), seven_d=(0.1, now + 86400))
     later = now + module.USAGE_FRESH_S + 1
     monkeypatch.setattr(module.time, "time", lambda: later)
@@ -813,7 +814,7 @@ def test_unknown_usage_is_never_read_as_zero_but_still_reachable(monkeypatch):
 
 def test_pin_preference_and_affinity_cannot_bypass_a_ceiling(monkeypatch):
     inject = ceiling_addon(monkeypatch, {"c": 20})
-    replied(inject, "c", five_h=(0.2, LATER), seven_d=(0.1, LATER))
+    replied(inject, "c", five_h=(0.1, LATER), seven_d=(0.2, LATER))
     flow = inference("Bearer proxy-account-c+pin")
     inject.requestheaders(flow)
     pool = json.loads(flow.request.headers[module.POOL_HEADER])
@@ -851,15 +852,15 @@ def test_an_idle_pinned_or_preferred_account_is_not_starved(monkeypatch):
 def test_an_observed_reset_makes_the_account_clear_again(monkeypatch):
     inject = ceiling_addon(monkeypatch, {"a": 20})
     now = time.time()
-    replied(inject, "a", five_h=(0.25, now + 60), seven_d=(0.1, now + 86400))
-    monkeypatch.setattr(module.time, "time", lambda: now + 3600)
-    assert inject.standing("a") == "clear", "its other window was under; the one that crossed has reset"
+    replied(inject, "a", five_h=(0.1, now + 3600), seven_d=(0.25, now + 60))
+    monkeypatch.setattr(module.time, "time", lambda: now + 3600 + module.USAGE_FRESH_S)
+    assert inject.standing("a") == "clear", "the 7d window that crossed has reset since"
     assert session_pool(inject, None, "b") == ["b", "a", "c"]
 
 
 def test_an_over_start_account_hands_the_thread_to_the_first_survivor(monkeypatch):
     inject = ceiling_addon(monkeypatch, {"a": 50})
-    replied(inject, "a", five_h=(0.6, LATER), seven_d=(0.1, LATER))
+    replied(inject, "a", five_h=(0.1, LATER), seven_d=(0.6, LATER))
     assert pool_primaries(inject, "proxy-account-a", "s1") == [("b", True), ("c", False)], "session strategy"
     inject.strategy, inject.prefer = "prefer", "a"
     assert pool_primaries(inject, "proxy-account-a", "s1") == [("b", True), ("c", False)], "prefer falls back to an over alias"
@@ -897,7 +898,7 @@ def test_an_over_reading_without_a_reset_lasts_the_window_length(monkeypatch):
 def test_every_account_at_its_ceiling_leaves_an_empty_claude_pool(monkeypatch):
     inject = ceiling_addon(monkeypatch, {"a": 50, "b": 50, "c": 50})
     for alias in "abc":
-        replied(inject, alias, five_h=(0.9, LATER), seven_d=(0.1, LATER))
+        replied(inject, alias, five_h=(0.1, LATER), seven_d=(0.9, LATER))
     flow = inference("Bearer proxy-account-a")
     inject.requestheaders(flow)
     assert json.loads(flow.request.headers[module.POOL_HEADER]) == [], "the router walks on to other backends"
@@ -907,7 +908,7 @@ def test_every_account_at_its_ceiling_leaves_an_empty_claude_pool(monkeypatch):
 def test_ceilings_never_touch_api_key_accounts(monkeypatch):
     inject = ceiling_addon(monkeypatch, {"a": 20})
     inject.keys = {"console": "sk-ant-fake"}
-    replied(inject, "a", five_h=(0.5, LATER), seven_d=(0.1, LATER))
+    replied(inject, "a", five_h=(0.1, LATER), seven_d=(0.5, LATER))
     assert session_pool(inject, None) == ["b", "c", "console"]
 
 
@@ -1289,7 +1290,7 @@ def budgeted(monkeypatch, tmp_path, spend):
     inject = with_key(monkeypatch, tmp_path, {"key": FAKE_KEY, "preferred": True}, max_budget_usd={"console": 180},
                       traffic_db=str(tmp_path / "traffic.sqlite3"))
     if spend is not None:
-        inject.spend["console"] = spend
+        inject.spend["console"] = (*spend, inject.refilled_at("console"))
     return inject
 
 
@@ -1330,7 +1331,7 @@ def subscription_budget(monkeypatch, tmp_path, spend, **config):
     inject = with_key(monkeypatch, tmp_path, {"key": FAKE_KEY}, max_budget_usd={"a": 50},
                       traffic_db=str(tmp_path / "traffic.sqlite3"), **config)
     if spend is not None:
-        inject.spend["a"] = (spend, time.time())
+        inject.spend["a"] = (spend, time.time(), inject.refilled_at("a"))
     return inject
 
 
@@ -1347,17 +1348,49 @@ def test_a_subscription_under_its_budget_stays_and_carries_what_is_left(monkeypa
     assert pool[0]["budget_usd"] == pytest.approx(0.5) and "budget_usd" not in pool[1]
 
 
-def test_a_reached_budget_outlives_a_stale_reading_until_the_month_ends(monkeypatch, tmp_path):
-    inject = subscription_budget(monkeypatch, tmp_path, None)
+def test_a_reached_budget_outlives_a_stale_reading_until_the_next_refill(monkeypatch, tmp_path):
+    refilled = time.time() - 40 * 86400
+    inject = subscription_budget(monkeypatch, tmp_path, None, budget_refilled_at={"a": refilled})
     now = time.time()
-    inject.spend["a"] = (60.0, now - module.SPEND_STALE_S - 1)
-    inject.spend["b"] = (1.0, now - module.SPEND_STALE_S - 1)
+    inject.spend["a"] = (60.0, now - module.SPEND_STALE_S - 1, refilled)
+    inject.spend["b"] = (1.0, now - module.SPEND_STALE_S - 1, inject.refilled_at("b"))
     inject.budgets["b"] = 50.0
-    if module.month_start(now - module.SPEND_STALE_S - 1) == module.month_start(now):
-        assert inject.standing("a") == "over", "spend only grows inside a month"
+    assert inject.standing("a") == "over", "spend only grows, so it stays used up across months"
     assert inject.standing("b") == "unknown", "an old reading under the budget proves nothing"
-    monkeypatch.setattr(module.time, "time", lambda: now + 32 * 86400)
-    assert inject.standing("a") == "unknown", "a new month resets the spend, so the old reading is unknown"
+    inject.refilled["a"] = now
+    assert inject.standing("a") == "unknown", "a refill makes the old reading count for nothing"
+
+
+def test_a_budget_counts_down_from_its_refill_and_infinite_without_one(monkeypatch, tmp_path):
+    refilled = time.time() - 3600
+    inject = subscription_budget(monkeypatch, tmp_path, None, budget_refilled_at={"a": refilled})
+    assert inject.refilled_at("a") == refilled
+    assert inject.refilled_at("b") == module.month_start(), "a budget saved before refills counts from the 1st"
+    inject.spend["a"] = (49.0, time.time(), module.month_start())
+    assert inject.budget_left("a") is None, "spend read for another refill time is unknown"
+    inject.spend["a"] = (49.0, time.time(), refilled)
+    assert inject.budget_left("a") == pytest.approx(1.0)
+    inject.spend["b"] = (1e9, time.time(), inject.refilled_at("b"))
+    assert inject.standing("b") == "clear", "no budget: never fails over on spend"
+
+
+def test_track_spend_counts_from_the_refill_time(monkeypatch, tmp_path):
+    refilled = time.time() - 60
+    inject = with_key(monkeypatch, tmp_path, {"key": FAKE_KEY})
+    inject.budgets, inject.refilled, inject.traffic_db = {"a": 50.0}, {"a": refilled}, str(tmp_path / "t.sqlite3")
+    calls = []
+    monkeypatch.setattr(module, "spend_since", lambda db, alias, since: calls.append((alias, since)) or 12.0)
+    monkeypatch.setattr(module.sqlite3, "connect", lambda *a, **k: type("DB", (), {"close": lambda self: None})())
+    monkeypatch.setattr(module.time, "sleep", lambda s: (_ for _ in ()).throw(StopIteration))
+    with pytest.raises(StopIteration):
+        inject.track_spend()
+    assert calls == [("a", refilled)] and inject.spend["a"][::2] == (12.0, refilled)
+
+
+@pytest.mark.parametrize("refilled", [{"a": "yesterday"}, {"a": True}, ["a"]])
+def test_a_malformed_refill_time_is_refused(monkeypatch, tmp_path, refilled):
+    with pytest.raises(ValueError, match="budget_refilled_at"):
+        subscription_budget(monkeypatch, tmp_path, None, budget_refilled_at=refilled)
 
 
 def test_a_subscription_whose_spend_is_unknown_is_demoted_not_dropped(monkeypatch, tmp_path):

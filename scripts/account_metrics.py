@@ -224,10 +224,10 @@ def standing(accounts, cfg, quota, db_bytes, disk_free, router_up):
            {(a,): int(a in cfg.get("disabled", [])) for a in aliases}, ("account",))
     family(lines, "cc_proxy_account_failover_at_percent", "gauge", "Usage ceiling at which the account leaves the "
            "pool (absent = none).", {(a,): v for a, v in cfg.get("failover_at", {}).items()}, ("account",))
-    family(lines, "cc_proxy_account_budget_usd", "gauge", "Monthly max budget (absent = none).",
+    family(lines, "cc_proxy_account_budget_usd", "gauge", "Max budget per refill (absent = none).",
            {(a,): v for a, v in cfg.get("max_budget_usd", {}).items()}, ("account",))
-    family(lines, "cc_proxy_account_month_spend_usd", "gauge", "USD this proxy spent through the alias since the "
-           "1st (UTC), as the budget counts it; read only for keys and budgeted accounts.", spend, ("account",))
+    family(lines, "cc_proxy_account_month_spend_usd", "gauge", "USD this proxy spent through the alias since its "
+           "budget's refill (since the 1st, UTC, without one); read only for keys and budgeted accounts.", spend, ("account",))
     names = ("provider", "window", "unit")
     family(lines, "cc_proxy_provider_quota_used", "gauge", "Vendor quota used, in `unit`.", used, names)
     family(lines, "cc_proxy_provider_quota_limit", "gauge", "Vendor quota limit, in `unit`.", limit, names)
