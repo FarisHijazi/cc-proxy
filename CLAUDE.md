@@ -394,6 +394,9 @@ any of the three.
     User-Agent: Cloudflare in front of Zro refuses a request with none (error 1010). An upstream 401, 402, 403 or 429
     becomes a plain 429 with `retry-after`; a 400 or 404 about the model is a 400; a 5xx or a dropped connection is a
     502. A row's default chain is the row, then `accounts`, then `codex`.
+    In a chain a vendor is one target, its name (`nvidia`), like `kimi`: each tier's `models` cell for it holds
+    the full `<vendor>/<model>` id it runs (the dashboard validates the prefix), so the Accounts view shows one
+    card per vendor login, not one per model. An explicit `<vendor>/<model>` target still runs that model.
     Passed, with the task's duration: NVIDIA MiniMax M3.1 Flash (58 s), Nemotron 3 Ultra 550B (91 s), Step 5 Preview
     (57 s), Nemotron 3.5 Super VL 120B (43 s), Poolside Laguna XS (53 s), Inkling 2 Mini (96 s) and Kimi K3.1 Pro
     (297 s); Token Harbor `deepseek-v4.1-flash:free` (53 s), `deepseek-v4-flash:free` (60 s) and

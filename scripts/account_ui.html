@@ -731,7 +731,10 @@ const FAMILIES = [["claude", "Claude models"], ["codex", "Codex / GPT models"], 
                   ["cursor-cli", "cursor-agent CLI"], ["agy", "Antigravity agy CLI"], ["agy-api", "Antigravity direct"], ["cursor", "Cursor API"], ["kimi", "Kimi models"], ["grok", "Grok models"],
                   ["zai", "Z.ai GLM models"], ["minimax", "MiniMax models"]];
 const PROVIDER = {anthropic: "Claude", codex: "Codex", cursor: "Cursor API", "cursor-cli": "cursor-agent CLI", agy: "Antigravity agy CLI", "agy-api": "Antigravity direct",
-                  gemini: "Gemini", kimi: "Kimi", grok: "Grok", zai: "Z.ai GLM", minimax: "MiniMax", local: "Local"};
+                  gemini: "Gemini", kimi: "Kimi", grok: "Grok", zai: "Z.ai GLM", minimax: "MiniMax", local: "Local",
+                  nvidia: "NVIDIA NIM", "token-harbor": "Token Harbor", zro: "Zro", kilo: "Kilo"};
+// One login each: a chain names the vendor, and each tier picks its model there.
+const TIER_VENDORS = ["nvidia", "token-harbor", "zro", "kilo"];
 const TRIGGERS = [["rate_limit", "Rate limited (429)", "Quota used up: try the next target, skip this one until it resets"],
                   ["auth", "Login rejected (401)", "A Claude account's login failed: skip it for a minute"],
                   ["server_error", "Server error (5xx)", "Backend down or overloaded: try the next target right away"],
@@ -835,10 +838,12 @@ function providerQuota(name, q) {
 function providerBody(name) {
   if (state.providers.loading) return `<div class="small muted">Loading backend availability…</div>`;
   const p = state.providers, u = state.provider_usage ?? null, ids = p.models[name] || [], spots = chainSpots(name);
+  const tiers = effectiveTiers().filter((t) => t.models[name]).map((t) => `${t.name} → ${t.models[name]}`);
   const [dot, status] = !p.reachable ? ["", "availability unknown: router unreachable"]
     : ids.length ? ["ok", `signed in · ${ids.length} model${ids.length === 1 ? "" : "s"}`] : ["bad", "unavailable on the proxy host"];
   return `<div class="small"><span title="${esc(ids.join("\n"))}"><span class="dot ${dot}" style="display:inline-block;width:6px;height:6px"></span> ${esc(status)}</span></div>
       ${spots.length ? `<div class="small">Routing overrides: ${esc(spots.join(" · "))}</div>` : ""}
+      ${tiers.length ? `<div class="small" data-tier-models>Same tier: ${esc(tiers.join(" · "))}</div>` : ""}
       ${state.pending?.includes("provider_usage") ? `<div class="small muted">Loading recorded usage…</div>` : providerUsage(u, u?.providers?.[name] ? {name, ...u.providers[name]} : null)}
       ${state.pending?.includes("quota") ? `<div class="small muted">Loading vendor quota…</div>` : providerQuota(name, (state.provider_quota || {})[name])}`;
 }
@@ -998,7 +1003,8 @@ async function loadSessions() {
   catch (e) { showError(e); }
 }
 
-const tierProviderLabels = () => tierProviderKeys().map(p => [p, PROVIDER[p] || p]);
+const tierProviderLabels = () => [...new Set([...tierProviderKeys(), ...TIER_VENDORS.filter((p) => state.providers.catalog?.[p])])]
+  .map(p => [p, PROVIDER[p] || p]);
 const tierRow = (t) => ({name: t.name, match: t.match.join(", "), models: {...t.models}});
 const tierSignature = (tiers) => JSON.stringify(tiers.map(({name, match, models}) => [name, match, Object.entries(models).sort(([a], [b]) => a.localeCompare(b))]));
 function draftTiers() {

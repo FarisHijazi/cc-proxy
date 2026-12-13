@@ -529,6 +529,14 @@ def test_kimi_is_an_equivalence_destination():
     assert ui["checked_tiers"](tiers) == tiers
 
 
+def test_a_vendor_login_takes_its_full_model_id_per_tier():
+    tiers = [{"name": "heavy", "match": ["opus"],
+              "models": {"nvidia": "nvidia/moonshotai/kimi-k3.1-pro", "kilo": "kilo/meta/muse-ember-1.1:free"}}]
+    assert ui["checked_tiers"](tiers) == tiers
+    with pytest.raises(ValueError, match="vendor"):
+        ui["checked_tiers"]([{"name": "heavy", "match": ["opus"], "models": {"zro": "deepseek-v4.1-flash"}}])
+
+
 def test_catalogue_identity_is_independent_of_display_labels():
     catalog = {"kimi": {"label": "Kimi", "family": "kimi", "models": ["k3.1-pro"],
                         "balance_base_url": "https://api.moonshot.ai/v1"}}

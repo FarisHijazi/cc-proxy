@@ -34,7 +34,8 @@ STRATEGIES = ["session", "prefer", "round-robin", "least-sessions", "fastest"]
 WINDOWS = ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"]
 CACHE_S = 60
 # Equivalence groups travel in a request header, so keep them small. Defaults come from the router (src/fallback.rs).
-TIER_PROVIDERS = ["anthropic", "codex", "cursor", "kimi", "zai", "minimax", "deepseek"]
+OPENAI_VENDORS = ["nvidia", "token-harbor", "zro", "kilo"]
+TIER_PROVIDERS = ["anthropic", "codex", "cursor", "kimi", "zai", "minimax", "deepseek", *OPENAI_VENDORS]
 MAX_TIERS, MAX_TIER_KEYS, MAX_TIER_BYTES = 24, 16, 8192
 TRIGGERS = ["rate_limit", "auth", "server_error", "model_unavailable"]
 CHAIN_KEY = re.compile(r"\*|[a-z][a-z0-9._-]{0,63}\*?")
@@ -94,6 +95,8 @@ def checked_tiers(tiers):
             raise ValueError(f"tier {name!r} needs model ids for {', '.join(TIER_PROVIDERS)}")
         if "anthropic" in models and not re.fullmatch(r"claude-[A-Za-z0-9][A-Za-z0-9._-]*", models["anthropic"].strip()):
             raise ValueError("Claude equivalents need a full claude-* model id without [1m]; native aliases are expanded by Claude Code")
+        if any(p in OPENAI_VENDORS and not m.strip().startswith(p + "/") for p, m in models.items()):
+            raise ValueError(f"tier {name!r}: a vendor's model is its full <vendor>/<model> id")
         name, match = name.strip(), [k.strip() for k in match]
         if name.lower() in names:
             raise ValueError(f"duplicate tier name {name!r}")
