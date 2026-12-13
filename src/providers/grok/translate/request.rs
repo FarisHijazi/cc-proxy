@@ -139,7 +139,6 @@ pub fn translate_request_with_mode(
     model: String,
     image_mode: GrokToolImageMode,
 ) -> anyhow::Result<GrokResponsesRequest> {
-    reject_unknown_top_level(req)?;
     let mut instructions = parse_system(req.extra.get("system"))?;
     let mut tools = parse_tools(req.extra.get("tools"))?;
     let hosted_web_search = tools
@@ -336,48 +335,6 @@ fn requests_web_search(req: &MessagesRequest) -> bool {
     .any(|phrase| text.contains(phrase))
 }
 
-fn reject_unknown_top_level(req: &MessagesRequest) -> anyhow::Result<()> {
-    for key in req.extra.keys() {
-        if ![
-            "system",
-            "tools",
-            "tool_choice",
-            "context_management",
-            "diagnostics",
-            "metadata",
-            "output_config",
-            "thinking",
-            "temperature",
-            "top_p",
-            "top_k",
-            "stop_sequences",
-            "service_tier",
-        ]
-        .contains(&key.as_str())
-        {
-            anyhow::bail!("unsupported Grok request field: {key}");
-        }
-    }
-    if !valid_diagnostics(req.extra.get("diagnostics")) {
-        anyhow::bail!("unsupported diagnostics");
-    }
-    Ok(())
-}
-
-fn valid_diagnostics(value: Option<&Value>) -> bool {
-    let Some(value) = value else { return true };
-    let Some(object) = value.as_object() else {
-        return value.is_null();
-    };
-    object.keys().all(|key| key == "previous_message_id")
-        && object.get("previous_message_id").is_none_or(|id| {
-            id.is_null()
-                || id
-                    .as_str()
-                    .is_some_and(|previous_message_id| !previous_message_id.is_empty())
-        })
-}
-
 fn parse_system(value: Option<&Value>) -> anyhow::Result<Option<String>> {
     let Some(value) = value else { return Ok(None) };
     match value {
@@ -429,6 +386,7 @@ fn parse_tools(value: Option<&Value>) -> anyhow::Result<Option<Vec<GrokTool>>> {
                 "input_schema",
                 "cache_control",
                 "eager_input_streaming",
+                "defer_loading",
             ]
             .contains(&key.as_str())
             {
@@ -1295,24 +1253,6 @@ mod tests {
     }
 
     #[test]
-    fn grok_translation_rejects_malformed_cache_diagnostics() {
-        for diagnostics in [
-            serde_json::json!(true),
-            serde_json::json!({"previous_message_id": 1}),
-            serde_json::json!({"previous_message_id": ""}),
-            serde_json::json!({"previous_message_id": null, "unknown": true}),
-        ] {
-            let request: MessagesRequest = serde_json::from_value(serde_json::json!({
-                "model":"grok-4.5",
-                "messages":[{"role":"user","content":"hello"}],
-                "diagnostics": diagnostics
-            }))
-            .unwrap();
-            assert!(translate_request(&request, "grok-4.5".into()).is_err());
-        }
-    }
-
-    #[test]
     fn grok_translation_accepts_cache_control_scope_without_forwarding_it() {
         let request: MessagesRequest = serde_json::from_value(serde_json::json!({
             "model":"grok-4.5",
@@ -1412,12 +1352,15 @@ mod tests {
     }
 
     #[test]
-    fn grok_translation_rejects_unknown_fields() {
-        let request: MessagesRequest = serde_json::from_value(
-            serde_json::json!({"model":"grok-4.5","messages":[],"unknown_field":true}),
-        )
+    fn grok_translation_accepts_claude_code_envelope_and_deferred_tools() {
+        let request: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "model":"grok-4.5","messages":[{"role":"user","content":"hi"}],
+            "data_flow":{"complete":true},"safeguards":[{"type":"dangerous_tool_use"}],
+            "diagnostics":{"previous_message_id":"msg_1","other":1},
+            "tools":[{"name":"lookup","defer_loading":true,"input_schema":{"type":"object"}}]
+        }))
         .unwrap();
-        assert!(translate_request(&request, "grok-4.5".into()).is_err());
+        assert!(translate_request(&request, "grok-4.5".into()).is_ok());
     }
 
     #[test]
