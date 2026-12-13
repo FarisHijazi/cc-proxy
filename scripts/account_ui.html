@@ -355,7 +355,12 @@ function ago(t) { const s = Date.now() / 1000 - t; return s < 60 ? `${Math.round
 async function save(change) {
   if (saving) return false;
   saving = true;
-  try { state = await api("/api/config", change); render(); showError(null); return true; }
+  try {
+    state = await api("/api/config", change); render(); showError(null);
+    clearTimeout(stateRetry);
+    if (state.pending?.length) stateRetry = setTimeout(loadState, 1000);
+    return true;
+  }
   catch (e) { showError(e); return false; }
   finally { saving = false; }
 }
