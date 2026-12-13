@@ -53,6 +53,8 @@ impl GeminiClient {
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(timeout)
             .tcp_nodelay(true)
+            // Cloudflare in front of some vendors (Zro) refuses a request with no User-Agent (error 1010).
+            .user_agent(concat!("cc-proxy/", env!("CARGO_PKG_VERSION")))
             .build()?;
         Ok(Self {
             client,

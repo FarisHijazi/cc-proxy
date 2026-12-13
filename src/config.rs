@@ -652,6 +652,11 @@ pub fn keyed_base_url(vendor: &crate::providers::keyed::Vendor) -> String {
     std::env::var(vendor.base_url_env).unwrap_or_else(|_| vendor.default_base_url.to_string())
 }
 
+/// `CCP_<NAME>_BASE_URL`, else the row's default.
+pub fn openai_vendor_base_url(vendor: &crate::providers::openai_vendors::Vendor) -> String {
+    std::env::var(vendor.base_url_env).unwrap_or_else(|_| vendor.default_base_url.to_string())
+}
+
 pub fn kimi_user_agent(default: &str) -> String {
     let env: HashMap<_, _> = std::env::vars().collect();
     if let Some(raw) = env.get("CCP_KIMI_USER_AGENT") {

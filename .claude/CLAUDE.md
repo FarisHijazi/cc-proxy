@@ -21,6 +21,9 @@ Messages API, so the proxy speaks it too and forwards or translates each request
   (`zai` backend, no translation; root `CLAUDE.md` trap 14).
 - `minimax-*` ids (any case, e.g. `MiniMax-M4`) go the same way to MiniMax with
   the proxy's MiniMax key (`minimax` backend; root `CLAUDE.md` trap 15).
+- `<vendor>/<model>` ids (for example `nvidia/minimaxai/minimax-m3.1-flash`) go to that row of the OpenAI vendor
+  table (`src/providers/openai_vendors/`; root `CLAUDE.md` trap 19), hidden until its key file exists
+  unless the row is keyless.
 - `agy-api` and `agy-api:<model>` ids go to Antigravity's Cloud Code endpoint
   with the login the `agy` CLI stores (`agy-api` backend; root `CLAUDE.md`
   trap 18).

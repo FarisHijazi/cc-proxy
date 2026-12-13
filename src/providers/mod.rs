@@ -8,4 +8,5 @@ pub mod gemini;
 pub mod grok;
 pub mod keyed;
 pub mod kimi;
+pub mod openai_vendors;
 pub mod translate_shared;

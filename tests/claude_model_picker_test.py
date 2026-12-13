@@ -16,6 +16,7 @@ SERVED = [
     "agy:gemini-4-high (agy)",
     "composer-2.5 (cursor)",
     "cursor-cli:grok-high (cursor-cli)",
+    "nvidia/z-ai/glm-5.3-flash (nvidia)",
 ]
 
 
@@ -81,7 +82,8 @@ def test_writes_every_non_claude_model_through_the_symlink_keeping_other_setting
     saved = json.loads(real.read_text())
     assert saved["theme"] == "dark" and saved["modelPicker"]["replaceBuiltInOptions"] is False
     assert models(real) == [
-        "mine", "glm-5.4", "kimi-k3", "agy:gemini-4-high", "composer-2.5", "cursor-cli:grok-high"]
+        "mine", "glm-5.4", "kimi-k3", "agy:gemini-4-high", "composer-2.5", "cursor-cli:grok-high",
+        "nvidia/z-ai/glm-5.3-flash"]
     assert saved["modelPicker"]["options"][1] == {
         "model": "glm-5.4", "label": "glm-5.4 (zai)", "description": "zai via cc-proxy"}
     assert len(list(real.parent.glob("settings.json.bak-model-picker-*"))) == 1
@@ -95,6 +97,7 @@ def test_generates_exact_model_agents_only_for_handback_capable_backends(tmp_pat
         "claude-mythos-5-2": "claude-mythos-5-2",
         "glm-5-4": "glm-5.4",
         "kimi-k3": "kimi-k3",
+        "nvidia-z-ai-glm-5-3-flash": "nvidia/z-ai/glm-5.3-flash",
     }
     assert {path.stem for path in agent_files(real).glob("*.md")} == set(expected)
     for name, model in expected.items():

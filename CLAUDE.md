@@ -90,7 +90,7 @@ signed-in Google account. Before adding a backend, check it can work without a
 per-token-billed key — if it cannot, it does not belong here. The owner explicitly authorized
 Moonshot Open Platform API-key use for Kimi on 2026-11-19, a Z.ai API key for GLM (`zai`) on 2026-11-24, and a
 MiniMax Coding Plan key (`minimax`) on 2026-12-08, a DeepSeek API key (`deepseek`) and a second Z.ai key on 2026-12-10;
-these are the only vendor-key exceptions.
+these are the only vendor-key exceptions. On 2026-12-11 the owner authorized the free-tier API keys of the providers in the OpenAI vendor table (`src/providers/openai_vendors/`, trap 19): he asked to sign up with every provider that still has a free API. Paid keys stay out.
 On 2026-11-23 the owner also authorized one Anthropic Console API key as a pool member tried before
 the subscriptions; the proxy's own monthly budget stops it before Anthropic does (quota fallback paragraph).
 
@@ -121,6 +121,7 @@ that over duplicating per-backend logic.
 | `agy` | the Antigravity `agy` binary | none — reuses the CLI's |
 | `agy-api` | Antigravity's Cloud Code endpoint over HTTPS | reads and refreshes the `agy` CLI's stored session; the OAuth client comes from `CCP_AGY_API_CLIENT_ID` / `_SECRET` |
 | `zai`, `minimax`, `deepseek` | the vendor's Anthropic-compatible Messages API | API key file `<name>/api_key`, one key per line |
+| `nvidia`, `token-harbor`, `zro`, `kilo` (`src/providers/openai_vendors/`) | the vendor's OpenAI chat-completions API | API key file `<name>/api_key`; `kilo` needs none |
 
 ## What this fork adds
 
@@ -368,6 +369,33 @@ any of the three.
    - **Live streams** share gemini's keep-alive wrapper (`providers::gemini::stream_translated_response`
    and the `SseTranslator` trait); Cloud Code has no `[DONE]`, so a stream that ends after a frame
    is whole.
+
+19. **OpenAI-compatible free vendors are one table** (`src/providers/openai_vendors/`, served by `GeminiProvider`'s
+    vendor mode, trap 12's translator). Every model in it passed a real Claude Code task (read, edit, run) through
+    the built router on 2026-12-12 (owner's rule: the most requests and tokens per minute for strong models, so a
+    thin provider gets no row). A row is a name, a base URL (`CCP_<NAME>_BASE_URL`), the model ids and whether it is
+    keyless. Ids are `<vendor>/<upstream id>` (for example `nvidia/minimaxai/minimax-m3.1-flash`,
+    `token-harbor/deepseek-v4.1-flash:free`): the first segment names the row, the rest goes upstream unchanged. No
+    reserved prefix is captured (`claude-`, `gemini-`, `glm-`, `minimax-`, `deepseek-`, `kimi`, `grok`, `cursor`, `agy`,
+    `gpt`, `sol`, `luna`, `terra`, `astra`, `fable`, `opus`, `sonnet`, `haiku`). The key is the first line of
+    `<config dir>/<name>/api_key`; a row is listed when that file has a key, or at once when it is keyless (`kilo`:
+    200 requests an hour per address); asking for the id by name still routes. Requests carry a `cc-proxy/<version>`
+    User-Agent: Cloudflare in front of Zro refuses a request with none (error 1010). An upstream 401, 402, 403 or 429
+    becomes a plain 429 with `retry-after`; a 400 or 404 about the model is a 400; a 5xx or a dropped connection is a
+    502. A row's default chain is the row, then `accounts`, then `codex`.
+    Passed, with the task's duration: NVIDIA MiniMax M3.1 Flash (58 s), Nemotron 3 Ultra 550B (91 s), Step 5 Preview
+    (57 s), Nemotron 3.5 Super VL 120B (43 s), Poolside Laguna XS (53 s), Inkling 2 Mini (96 s) and Kimi K3.1 Pro
+    (297 s); Token Harbor `deepseek-v4.1-flash:free` (53 s), `deepseek-v4-flash:free` (60 s) and
+    `mimo-v2.6-flash:free` (72 s); Zro `deepseek-v4.1-flash` (47 s) and `deepseek-v4-flash-0731` (51 s); Kilo
+    `nvidia/nemotron-3.5-lightning:free` (77 s), `nvidia/nemotron-3.5-super-vl:free` (151 s) and
+    `meta/muse-ember-1.1:free` (235 s).
+    Left out after the same gate: NVIDIA GLM 5.3 Flash (170 s to its first byte) and Mistral Large 4 (400), Zro GLM
+    5.3 Flash (no answer in 420 s), Requesty (200 requests a day; one model passed in 390 s, two never answered), OVH
+    (every model answered "temporarily limiting requests" at once), OrcaRouter (its free models refuse until the
+    workspace owner links a GitHub account registered for some time), Groq (8k tokens a minute), AIHubMix (a text
+    refusal "to prevent abuse of free resources" until the account unlocks), Google AI Studio (403) and Hugging Face
+    (402). Zro and Token Harbor also document a Messages endpoint, but their pages show `Authorization: Bearer`, not
+    the `x-api-key` the keyed relay sends, so they go through chat completions.
 
 ## Working on it
 
