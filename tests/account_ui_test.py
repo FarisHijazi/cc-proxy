@@ -217,6 +217,22 @@ def test_max_budget_is_saved_per_account_or_key_and_cleared(tmp_path):
     assert accounts.read_text() == before
 
 
+def test_a_new_budget_amount_is_a_refill_and_an_unchanged_one_is_not(tmp_path, monkeypatch):
+    board, accounts = dashboard(tmp_path)
+    cfg = json.loads(accounts.read_text())
+    accounts.write_text(json.dumps({**cfg, "max_budget_usd": {"a": 20}}))
+    monkeypatch.setattr(ui["time"], "time", lambda: 2_000_000_000)
+    saved = board.update({"disabled": []})
+    assert saved["budget_refilled_at"] == {"a": ui["month_start"]()}, "a budget from before refills counts from the 1st"
+    saved = board.update({"max_budget_usd": {"b": 10}})
+    assert saved["budget_refilled_at"] == {"a": ui["month_start"](), "b": 2_000_000_000}, "setting one is a refill"
+    monkeypatch.setattr(ui["time"], "time", lambda: 2_000_000_500)
+    assert board.update({"max_budget_usd": {"b": 10}})["budget_refilled_at"]["b"] == 2_000_000_000, "unchanged: no refill"
+    assert board.update({"max_budget_usd": {"b": 15}})["budget_refilled_at"]["b"] == 2_000_000_500, "a new amount refills"
+    saved = board.update({"max_budget_usd": {"a": None, "b": None}})
+    assert "budget_refilled_at" not in saved and "budget_refilled_at" not in json.loads(accounts.read_text())
+
+
 def test_spend_is_read_for_subscription_accounts_too(tmp_path):
     board, _ = dashboard(tmp_path)
     cfg = {"traffic_db": str(tmp_path / "missing.sqlite3")}
@@ -232,6 +248,8 @@ def test_spend_is_read_for_subscription_accounts_too(tmp_path):
     db.close()
     assert board.spend("a", {"traffic_db": str(db_path)}) == pytest.approx(4.0), "1M input tokens at opus list price"
     assert board.spend("b", {"traffic_db": str(db_path)}) == 0
+    refilled = {"traffic_db": str(db_path), "budget_refilled_at": {"a": time.time() + 60}}
+    assert board.spend("a", refilled) == 0, "a refill counts only what is spent after it"
     board.fetch = lambda alias, path: {}
     board.last_reply = lambda alias, cfg: ({}, None)
     budgeted = {"traffic_db": str(db_path), "max_budget_usd": {"a": 10}}

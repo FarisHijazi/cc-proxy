@@ -59,7 +59,7 @@ try {
   assert.match(await first.innerText(), /console-key[\s\S]*Console API key priority[\s\S]*api key/);
   assert.equal(await first.locator("[data-key-preference]").inputValue(), "true");
   assert.equal(await first.locator(".handle").count(), 0, "the key card is not draggable");
-  assert.match(await first.innerText(), /84%[\s\S]*\$150\.50 of \$180\.00 this month/, "spend against the budget");
+  assert.match(await first.innerText(), /\$29\.50 left of \$180\.00[\s\S]*16%[\s\S]*\$150\.50 of \$180\.00 spent/, "spend against the budget");
   assert.equal(await page.locator('#accounts .card[data-i] .name').allTextContents().then((n) => n.includes("console-key")), false);
 
   await page.locator("#accounts .card[data-i]").nth(1).locator("[data-up]").click();
@@ -85,7 +85,7 @@ try {
     accounts = accounts.map((a) => a.kind === "api_key" ? {...a, disabled: false, spend_usd: spend} : a);
     await page.reload();
     await page.locator("[data-key-preference]").waitFor();
-    assert.match(await first.innerText(), spend == null ? /Budget unknown: not usable/ : /Budget reached: not usable/);
+    assert.match(await first.innerText(), spend == null ? /Budget unknown: not usable/ : /Budget used up: not usable/);
     assert.match(await first.innerText(), /\$180\.00/, "the cap stays visible even when spend is unknown");
     assert.equal(await first.locator("[data-key-preference]").inputValue(), "true", "preferred is independent of availability");
   }

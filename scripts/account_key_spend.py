@@ -1,4 +1,4 @@
-"""Month-to-date spend of an account or Console API key alias, from the traffic database and official prices.
+"""Spend of an account or Console API key alias, from the traffic database and official prices.
 
 Prices live only in `anthropic_prices.json` (the router reads the same file to estimate a request).
 Spend is what the proxy sent through the key; anything else using the same key is not seen here.
@@ -43,8 +43,8 @@ def month_start(now=None):
     return calendar.timegm((day.tm_year, day.tm_mon, 1, 0, 0, 0))
 
 
-def month_spend(db, alias, now=None):
-    """USD the proxy spent through `alias` since the 1st of the month (UTC). Rows recorded before the cache
+def spend_since(db, alias, since):
+    """USD the proxy spent through `alias` since the unix time `since`. Rows recorded before the cache
     write columns existed are priced from their stored reply."""
     columns = {row[1] for row in db.execute("PRAGMA table_info(flows)")}
     write = "cache_write_tokens" if "cache_write_tokens" in columns else "NULL"
@@ -53,7 +53,7 @@ def month_spend(db, alias, now=None):
         f"SELECT served_by, input_tokens, cache_read_tokens, output_tokens, {write}, {write_1h}, "
         f"CASE WHEN {write} IS NULL THEN response_body END FROM flows WHERE started >= ? AND status = 200 "
         "AND served_by IS NOT NULL AND served_by LIKE ? ESCAPE '\\' AND coalesce(url, '') NOT LIKE '%/v1/messages/count_tokens%'",
-        (month_start(now), alias.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "/%"),
+        (since, alias.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "/%"),
     ).fetchall()
     total = 0.0
     for served_by, inp, read, out, cache_write, cache_write_1h, body in rows:

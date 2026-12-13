@@ -65,8 +65,8 @@ try {
     await page.locator('#accounts .card').first().waitFor({state: "attached"});
     assert.match(await page.locator('#models').innerText(), /Loading/);
     assert.doesNotMatch(await page.locator('#accounts').innerText(), /no usage reported|\$0\.00|router unreachable/);
-    assert.match(await page.locator('#accounts').innerText(), /Loading month-to-date spend/);
-    assert.match(await page.locator('#accounts').innerText(), /Max budget \$180\.00 a month/);
+    assert.match(await page.locator('#accounts').innerText(), /Loading spend/);
+    assert.match(await page.locator('#accounts').innerText(), /Max budget \$180\.00/);
     assert.equal(await page.locator('#accounts input[data-alias="console"]').isEnabled(), true);
     assert(!seen.some(p => ["/api/usage", "/api/sessions", "/api/traffic", "/api/stats"].includes(p)), "hidden views must not scan on startup");
     settle();

@@ -156,7 +156,7 @@ def checked_failover_at(current, change, aliases):
 
 
 def checked_max_budget(current, change, aliases):
-    """Apply {account or key alias: positive USD a month, or None to clear} to "max_budget_usd"."""
+    """Apply {account or key alias: positive USD per refill, or None to clear} to "max_budget_usd"."""
     if not isinstance(change, dict):
         raise TypeError("max_budget_usd maps account aliases to a USD amount or null")
     result = {a: usd for a, usd in current.items() if a in aliases}
@@ -244,7 +244,8 @@ def usage_size(entry):
     return sum(entry["tokens"].values()), entry["requests"]
 
 
-month_spend = runpy.run_path(str(Path(__file__).with_name("account_key_spend.py")))["month_spend"]
+_spend = runpy.run_path(str(Path(__file__).with_name("account_key_spend.py")))
+spend_since, month_start = _spend["spend_since"], _spend["month_start"]
 
 
 def private_write(path, data):
@@ -355,12 +356,13 @@ class Dashboard:
         }
 
     def spend(self, alias, cfg):
-        """USD the proxy spent through the alias this month, as its "max_budget_usd" counts it;
-        None (unknown) without a traffic database. Read only for keys and budgeted accounts: each read
-        is a month-long query."""
+        """USD the proxy spent through the alias since its budget's refill, as "max_budget_usd" counts it, or since
+        the 1st (UTC) without one; None (unknown) without a traffic database. Read only for keys and budgeted
+        accounts: each read can be a month-long query."""
         db = self.database(cfg)
         try:
-            return round(month_spend(db, alias), 4) if db else None
+            since = cfg.get("budget_refilled_at", {}).get(alias, month_start())
+            return round(spend_since(db, alias, since), 4) if db else None
         finally:
             if db:
                 db.close()
@@ -499,6 +501,7 @@ class Dashboard:
             "fallback": cfg.get("fallback", {}),
             "failover_at": cfg.get("failover_at", {}),
             "max_budget_usd": cfg.get("max_budget_usd", {}),
+            "budget_refilled_at": cfg.get("budget_refilled_at", {}),
             "session_models": cfg.get("session_models", {}),
             "api_base": self.api_base,
             "api_keys": [{k: v for k, v in key.items() if k != "sha256"} for key in cfg.get("api_keys", [])],
@@ -765,13 +768,18 @@ class Dashboard:
                 cfg["failover_at"] = failover_at
             else:
                 cfg.pop("failover_at", None)
+        refilled = cfg.pop("budget_refilled_at", {})
         if "max_budget_usd" in change:
-            budgets = checked_max_budget(cfg.get("max_budget_usd", {}), change["max_budget_usd"],
-                                         {*aliases, *cfg.get("api_key_accounts", {})})
+            old = cfg.get("max_budget_usd", {})
+            budgets = checked_max_budget(old, change["max_budget_usd"], {*aliases, *cfg.get("api_key_accounts", {})})
+            refilled.update({a: time.time() for a, usd in budgets.items() if old.get(a) != usd})
             if budgets:
                 cfg["max_budget_usd"] = budgets
             else:
                 cfg.pop("max_budget_usd", None)
+        if cfg.get("max_budget_usd"):
+            # A budget saved before refills existed keeps counting from the 1st, so its standing does not jump.
+            cfg["budget_refilled_at"] = {a: refilled.get(a, month_start()) for a in cfg["max_budget_usd"]}
         if "session_models" in change:
             session_models = checked_session_models(cfg.get("session_models", {}), change["session_models"])
             if session_models:
