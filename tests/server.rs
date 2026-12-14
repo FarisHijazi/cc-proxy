@@ -749,7 +749,7 @@ async fn rejected_request_carries_a_request_id() {
 // return path than a success.
 #[tokio::test]
 async fn provider_failure_response_carries_a_request_id() {
-    let response = messages_response(app(routed_registry()), "kimi-k2.6").await;
+    let response = messages_response(app(routed_registry()), "kimi-k3").await;
 
     assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
     assert!(!request_id(&response).is_empty());
