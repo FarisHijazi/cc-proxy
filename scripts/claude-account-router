@@ -181,11 +181,11 @@ def profile_running(config):
     for record in (config / "sessions").glob("*.json"):
         try:
             pid = int(json.loads(record.read_text())["pid"])
-            if subprocess.run(["ps", "-p", str(pid)], capture_output=True, timeout=10).returncode != 0:
-                continue
+            alive = subprocess.run(["ps", "-p", str(pid)], check=False, capture_output=True, timeout=10).returncode == 0
         except Exception:  # noqa: BLE001 - an unreadable record is not proof that nothing runs
-            pass
-        return True
+            return True
+        if alive:
+            return True
     return False
 
 
