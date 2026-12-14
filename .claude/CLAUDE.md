@@ -81,7 +81,7 @@ changes made on top of it.
   a `retry-after`, or an `anthropic-ratelimit-unified-status: rejected` reply still does. Exhausted capable
   targets return 429; synthetic exhaustion names the document capability constraint, not
   global provider exhaustion. Real upstream errors and retry headers remain unchanged.
-  Gemini/local
+  Gemini/local and the OpenAI vendor table
   move tool-result images into the following user image parts, and so does the Cursor API
   (base64 image parts), while Cursor CLI and agy take text only. agy-api sends them
   as inline data after the function responses. Grok retains its

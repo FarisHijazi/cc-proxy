@@ -11,6 +11,10 @@
 //! pages show `Authorization: Bearer`, not the `x-api-key` the keyed relay
 //! sends, so they go through chat completions.
 
+mod provider;
+
+pub use provider::VendorProvider;
+
 /// One OpenAI chat-completions vendor.
 pub struct Vendor {
     pub name: &'static str,

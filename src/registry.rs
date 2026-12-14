@@ -104,21 +104,12 @@ impl Registry {
         for vendor in crate::providers::openai_vendors::VENDORS {
             models.insert(
                 vendor.name.into(),
-                crate::providers::gemini::GeminiProvider::vendor(vendor).supported_models(),
+                crate::providers::openai_vendors::VendorProvider::new(vendor).supported_models(),
             );
         }
-        #[cfg(feature = "opencode-ai")]
-        models.insert(
-            crate::providers::opencode_ai::NAME.into(),
-            crate::providers::opencode_ai::OpencodeProvider.supported_models(),
-        );
         let mut handlers = BTreeMap::new();
         for (name, entries) in &models {
             let handler: Arc<dyn Provider> = match name.as_str() {
-                #[cfg(feature = "opencode-ai")]
-                crate::providers::opencode_ai::NAME => {
-                    Arc::new(crate::providers::opencode_ai::OpencodeProvider)
-                }
                 "anthropic" => Arc::new(crate::providers::anthropic::AnthropicProvider::new()),
                 "codex" => Arc::new(crate::providers::codex::CodexProvider::new()),
                 "kimi" => Arc::new(crate::providers::kimi::KimiProvider::new()),
@@ -133,9 +124,9 @@ impl Registry {
                     .copied()
                     .find(|vendor| vendor.name == name)
                 {
-                    Some(vendor) => {
-                        Arc::new(crate::providers::gemini::GeminiProvider::vendor(vendor))
-                    }
+                    Some(vendor) => Arc::new(
+                        crate::providers::openai_vendors::VendorProvider::new(vendor),
+                    ),
                     None => match crate::providers::keyed::VENDORS
                         .into_iter()
                         .find(|vendor| vendor.name == name)
@@ -422,13 +413,6 @@ impl Registry {
         // rest goes upstream unchanged. Checked last so no reserved prefix
         // (claude-, gemini-, glm-, minimax-, deepseek-, kimi, grok, cursor,
         // agy, gpt, the codex aliases) can be captured.
-        #[cfg(feature = "opencode-ai")]
-        if normalized.starts_with(crate::providers::opencode_ai::PREFIX) {
-            return self
-                .handlers
-                .get(crate::providers::opencode_ai::NAME)
-                .cloned();
-        }
         if let Some(vendor) = crate::providers::openai_vendors::vendor_for_model(&normalized) {
             return self.handlers.get(vendor.name).cloned();
         }

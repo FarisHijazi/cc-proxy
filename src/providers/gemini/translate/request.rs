@@ -17,7 +17,7 @@ use crate::providers::translate_shared::{
 
 /// Anthropic allows an unbounded reply; OpenAI wants a number. Large enough not
 /// to truncate a real coding answer.
-const DEFAULT_MAX_TOKENS: u32 = 8192;
+pub(crate) const DEFAULT_MAX_TOKENS: u32 = 8192;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GeminiChatRequest {
@@ -258,7 +258,7 @@ fn push_message(out: &mut Vec<GeminiMessage>, role: &str, content: &Value, nativ
 
 /// Anthropic tool results are text, a block array, or arbitrary JSON; OpenAI
 /// wants one string.
-fn tool_result_text(content: &Value, is_error: Option<bool>) -> String {
+pub(crate) fn tool_result_text(content: &Value, is_error: Option<bool>) -> String {
     let body = match content {
         Value::String(text) => text.clone(),
         Value::Array(blocks) => {

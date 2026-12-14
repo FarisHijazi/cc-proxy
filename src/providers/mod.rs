@@ -9,6 +9,4 @@ pub mod grok;
 pub mod keyed;
 pub mod kimi;
 pub mod openai_vendors;
-#[cfg(feature = "opencode-ai")]
-pub mod opencode_ai;
 pub mod translate_shared;

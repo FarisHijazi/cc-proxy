@@ -140,7 +140,7 @@ impl GeminiResponse {
 
 /// Accept `http://host:8100`, `.../v1`, or a trailing slash, and normalize to a
 /// form `endpoint()` can extend.
-fn normalize_base_url(raw: &str) -> String {
+pub(crate) fn normalize_base_url(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.ends_with("/chat/completions") {
         return trimmed

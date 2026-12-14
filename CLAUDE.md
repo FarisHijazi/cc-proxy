@@ -381,8 +381,12 @@ any of the three.
    and the `SseTranslator` trait); Cloud Code has no `[DONE]`, so a stream that ends after a frame
    is whole.
 
-19. **OpenAI-compatible free vendors are one table** (`src/providers/openai_vendors/`, served by `GeminiProvider`'s
-    vendor mode, trap 12's translator). Every model in it passed a real Claude Code task (read, edit, run) through
+19. **OpenAI-compatible free vendors are one table** (`src/providers/openai_vendors/`), served by `VendorProvider`
+    through the `opencode-ai` crate's chat-completions client (pinned `=0.1.1`, no default features; its HTTP goes
+    through a `Transport` over the proxy's own reqwest, so no second reqwest or OS trust store). The proxy keeps
+    the Anthropic side: request shape as trap 12's translator built it (`max_tokens`, default 8192; tool-result images
+    moved into the following user turn; foreign thinking dropped) and the error mapping, which stays
+    `gemini::gemini_provider_error`. Every model in it passed a real Claude Code task (read, edit, run) through
     the built router on 2026-12-12 (owner's rule: the most requests and tokens per minute for strong models, so a
     thin provider gets no row). A row is a name, a base URL (`CCP_<NAME>_BASE_URL`), the model ids and whether it is
     keyless. Ids are `<vendor>/<upstream id>` (for example `nvidia/minimaxai/minimax-m3.1-flash`,
@@ -393,7 +397,8 @@ any of the three.
     200 requests an hour per address); asking for the id by name still routes. Requests carry a `cc-proxy/<version>`
     User-Agent: Cloudflare in front of Zro refuses a request with none (error 1010). An upstream 401, 402, 403 or 429
     becomes a plain 429 with `retry-after`; a 400 or 404 about the model is a 400; a 5xx or a dropped connection is a
-    502. A row's default chain is the row, then `accounts`, then `codex`.
+    502. An in-band error chunk is mapped the same way; on a live stream it, and a stream cut before its
+    `finish_reason`, end in an `error` event instead of a completed message. A row's default chain is the row, then `accounts`, then `codex`.
     In a chain a vendor is one target, its name (`nvidia`), like `kimi`: each tier's `models` cell for it holds
     the full `<vendor>/<model>` id it runs (the dashboard validates the prefix), so the Accounts view shows one
     card per vendor login, not one per model. An explicit `<vendor>/<model>` target still runs that model.

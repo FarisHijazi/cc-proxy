@@ -51,7 +51,7 @@ jiff = { version = "0.2", default-features = false, features = ["std", "tz-syste
 tiktoken-rs = { version = "0.12", default-features = false }
 hyper = { version = "1", features = ["http1"] }
 sync_wrapper = { version = "1", features = ["futures"] }
-opencode-ai = { version = "0.1.1", default-features = false, features = ["rustls-ring", "openai-compatible"], optional = true }
+opencode-ai = { version = "=0.1.1", default-features = false, features = ["openai-compatible"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
@@ -60,6 +60,3 @@ assert_cmd = "2"
 predicates = "3"
 hex = "0.4"
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
-
-[features]
-opencode-ai = ["dep:opencode-ai"]
