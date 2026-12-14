@@ -9,7 +9,10 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::{
-    model_allowlist::{ALLOWED_MODELS, FAMILY_ALIASES, MODEL_ALIASES, ResolvedModel},
+    model_allowlist::{
+        ALLOWED_MODELS, FAMILY_ALIASES, MODEL_ALIASES, ResolvedModel, ULTRAFAST_MODELS,
+        service_tier_for_model, strip_tier_suffix,
+    },
     request::ServiceTier,
 };
 use crate::providers::codex::auth::{
@@ -49,10 +52,7 @@ impl ModelCatalog {
 
     pub(super) fn resolve(&self, model: &str) -> ResolvedModel {
         let normalized = crate::registry::normalize_incoming_model(model);
-        let (base, fast) = normalized
-            .strip_suffix("-fast")
-            .map(|base| (base, true))
-            .unwrap_or((&normalized, false));
+        let (base, tier) = strip_tier_suffix(&normalized);
         let alias = MODEL_ALIASES
             .iter()
             .find(|(alias, _)| *alias == base)
@@ -72,14 +72,17 @@ impl ModelCatalog {
             })
             .flatten();
         let target = latest.unwrap_or(alias);
-        let recognized = self.contains(target);
+        let recognized = self.contains(target)
+            && (tier != Some(ServiceTier::Ultrafast) || ULTRAFAST_MODELS.contains(&target));
         ResolvedModel {
             model: if recognized {
                 target.to_string()
             } else {
-                normalized
+                normalized.clone()
             },
-            service_tier: (fast && recognized).then_some(ServiceTier::Priority),
+            service_tier: tier
+                .filter(|_| recognized)
+                .map(|tier| service_tier_for_model(target, tier)),
         }
     }
 
@@ -92,6 +95,12 @@ impl ModelCatalog {
                 .map(|s| (*s).to_string()),
         );
         models.extend(models.clone().iter().map(|m| format!("{m}-fast")));
+        models.extend(
+            ULTRAFAST_MODELS
+                .iter()
+                .filter(|m| self.contains(m))
+                .map(|m| format!("{m}-ultrafast")),
+        );
         models.sort_unstable();
         models
     }
@@ -476,11 +485,11 @@ mod tests {
     fn discovery_uses_authenticated_get_and_native_schema_without_refreshing() {
         let (url, task) = mock_models(
             "200 OK",
-            r#"{"models":[{"slug":"gpt-6.2-astra","visibility":"list","supported_in_api":true},{"slug":"gpt-6.2-sol","visibility":"list","supported_in_api":true}]}"#,
+            r#"{"models":[{"slug":"gpt-6.4-astra","visibility":"list","supported_in_api":true},{"slug":"gpt-6.4-sol","visibility":"list","supported_in_api":true}]}"#,
         );
         assert_eq!(
             discover_models(&url, &toy_auth(), "0.172.0").unwrap(),
-            ["gpt-6.2-astra", "gpt-6.2-sol"]
+            ["gpt-6.4-astra", "gpt-6.4-sol"]
         );
         let request = task.join().unwrap().to_ascii_lowercase();
         assert!(request.starts_with("get /models?client_version=0.172.0 http/1.1"));
@@ -518,17 +527,17 @@ mod tests {
             );
             Some(vec!["gpt-6-astra".into()])
         });
-        assert_eq!(first.resolve("astra").model, "gpt-6-astra");
+        assert_eq!(first.resolve("astra").model, "gpt-6.2-astra");
         toy_cli(&cli, "echo codex-cli 0.172.0");
         let cached = cached_catalog(&mut cache, auth.clone(), &path, now + TTL / 2, || {
             panic!("cached catalog must not launch a version subprocess")
         });
-        assert_eq!(cached.resolve("astra").model, "gpt-6-astra");
+        assert_eq!(cached.resolve("astra").model, "gpt-6.2-astra");
         let updated = cached_catalog(&mut cache, auth, &path, now + TTL, || {
             let version = installed_client_version(&cli, VERSION_TIMEOUT).unwrap();
             let (url, task) = mock_models(
                 "200 OK",
-                r#"{"models":[{"slug":"gpt-6.2-astra","visibility":"list","supported_in_api":true}]}"#,
+                r#"{"models":[{"slug":"gpt-6.4-astra","visibility":"list","supported_in_api":true}]}"#,
             );
             let models = discover_models(&url, &toy_auth(), &version);
             assert!(
@@ -538,11 +547,11 @@ mod tests {
             );
             models
         });
-        assert_eq!(updated.resolve("astra").model, "gpt-6.2-astra");
+        assert_eq!(updated.resolve("astra").model, "gpt-6.4-astra");
         assert!(
             updated
                 .selectable_models()
-                .contains(&"gpt-6.2-astra".to_string())
+                .contains(&"gpt-6.4-astra".to_string())
         );
     }
 
@@ -563,7 +572,7 @@ mod tests {
         });
         assert_eq!(
             catalog.resolve("astra").model,
-            "gpt-6-astra",
+            "gpt-6.2-astra",
             "provider wins over stale disk cache"
         );
         let catalog = cached_catalog(
@@ -573,15 +582,15 @@ mod tests {
             now + TTL - Duration::from_secs(1),
             || panic!("must not fetch before TTL"),
         );
-        assert_eq!(catalog.resolve("astra").model, "gpt-6-astra");
+        assert_eq!(catalog.resolve("astra").model, "gpt-6.2-astra");
         let catalog = cached_catalog(&mut cache, auth_path.clone(), &path, now + TTL, || {
-            Some(vec!["gpt-6.1-astra".into()])
+            Some(vec!["gpt-6.3-astra".into()])
         });
-        assert_eq!(catalog.resolve("astra-fast[1m]").model, "gpt-6.1-astra");
+        assert_eq!(catalog.resolve("astra-fast[1m]").model, "gpt-6.3-astra");
         assert_eq!(catalog.resolve("gpt-6-astra").model, "gpt-6-astra");
         std::fs::write(&path, "malformed").unwrap();
         let catalog = cached_catalog(&mut cache, auth_path.clone(), &path, now + TTL * 2, || None);
-        assert_eq!(catalog.resolve("astra").model, "gpt-6.1-astra");
+        assert_eq!(catalog.resolve("astra").model, "gpt-6.3-astra");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "malformed");
         assert_eq!(
             std::fs::read_to_string(&auth_path).unwrap(),
@@ -612,9 +621,9 @@ mod tests {
         let now = Instant::now();
         let mut cache = None;
         let first = cached_catalog(&mut cache, auth_path.clone(), &path, now, || {
-            Some(vec!["gpt-6.1-astra".into()])
+            Some(vec!["gpt-6.3-astra".into()])
         });
-        assert_eq!(first.resolve("astra").model, "gpt-6.1-astra");
+        assert_eq!(first.resolve("astra").model, "gpt-6.3-astra");
         let replacement = r#"{"tokens":{"account_id":"account-b","access_token":"token-b"}}"#;
         std::fs::write(&auth_path, replacement).unwrap();
         let mut fetched = false;
@@ -629,9 +638,9 @@ mod tests {
             },
         );
         assert!(fetched, "replacement must invalidate the still-fresh cache");
-        assert_eq!(second.resolve("astra").model, "gpt-6-astra");
+        assert_eq!(second.resolve("astra").model, "gpt-6.2-astra");
         let later = cached_catalog(&mut cache, auth_path.clone(), &path, now + TTL * 2, || None);
-        assert_eq!(later.resolve("astra").model, "gpt-6-astra");
+        assert_eq!(later.resolve("astra").model, "gpt-6.2-astra");
         assert_eq!(std::fs::read_to_string(&auth_path).unwrap(), replacement);
     }
 
@@ -649,7 +658,7 @@ mod tests {
             Instant::now(),
             || None,
         );
-        assert_eq!(catalog.resolve("astra").model, "gpt-6-astra");
+        assert_eq!(catalog.resolve("astra").model, "gpt-6.2-astra");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
     }
 
@@ -695,7 +704,7 @@ mod tests {
         let metadata = Router::new().route("/models", get(move || {
             let captured = captured.clone();
             async move {
-                let model = if captured.fetch_add(1, Ordering::SeqCst) == 0 { "gpt-6.1-astra" } else { "gpt-6.10-astra" };
+                let model = if captured.fetch_add(1, Ordering::SeqCst) == 0 { "gpt-6.3-astra" } else { "gpt-6.10-astra" };
                 Json(serde_json::json!({"models":[{"slug":model,"visibility":"list","supported_in_api":true}]}))
             }
         }));
@@ -726,7 +735,7 @@ mod tests {
             "native Anthropic must not discover Codex"
         );
         let router = app(Arc::new(Registry::new(AliasProvider::Codex)));
-        for (index, expected) in ["gpt-6.1-astra", "gpt-6.10-astra"].into_iter().enumerate() {
+        for (index, expected) in ["gpt-6.3-astra", "gpt-6.10-astra"].into_iter().enumerate() {
             if index == 1 {
                 CACHE.lock().unwrap().as_mut().unwrap().checked = Instant::now() - TTL;
             }
@@ -749,8 +758,8 @@ mod tests {
             assert!(decode_models(raw).is_none());
         }
         let catalog = ModelCatalog::default();
-        assert_eq!(catalog.resolve("astra[1m]").model, "gpt-6-astra");
-        assert_eq!(catalog.resolve("terra").model, "gpt-5.6-terra");
+        assert_eq!(catalog.resolve("astra[1m]").model, "gpt-6.2-astra");
+        assert_eq!(catalog.resolve("terra").model, "gpt-6.1-terra");
         assert_eq!(
             catalog.resolve("gpt-7-astra-fast").model,
             "gpt-7-astra-fast"

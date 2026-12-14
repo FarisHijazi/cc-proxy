@@ -19,25 +19,58 @@ pub const ALLOWED_MODELS: &[&str] = &[
     "gpt-6-sol",
     "gpt-6-astra",
     "gpt-6.1-sol",
+    "gpt-6.1-terra",
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
 ];
+
+/// Models that offer the `ultrafast` service tier in Codex.
+/// Every other model offers `priority` at most, so it gets no `-ultrafast` form.
+pub const ULTRAFAST_MODELS: &[&str] = &["gpt-6-astra", "gpt-6.1-sol"];
+
+/// Splits a local `-fast` or `-ultrafast` suffix off a model name.
+pub fn strip_tier_suffix(model: &str) -> (&str, Option<ServiceTier>) {
+    if let Some(base) = model.strip_suffix("-ultrafast") {
+        (base, Some(ServiceTier::Ultrafast))
+    } else if let Some(base) = model.strip_suffix("-fast") {
+        (base, Some(ServiceTier::Priority))
+    } else {
+        (model, None)
+    }
+}
+
+/// Narrows a requested tier to one `model` offers. The backend serves an
+/// unlisted tier at standard speed without an error, so ultrafast on a model
+/// outside [`ULTRAFAST_MODELS`] falls back to priority, the fastest tier there.
+pub fn service_tier_for_model(model: &str, tier: ServiceTier) -> ServiceTier {
+    match tier {
+        ServiceTier::Ultrafast if !ULTRAFAST_MODELS.contains(&model) => ServiceTier::Priority,
+        tier => tier,
+    }
+}
+
+pub fn allowed_models_display() -> String {
+    selectable_models().join(", ")
+}
 
 pub fn selectable_models() -> Vec<String> {
     catalog().selectable_models()
 }
 
 pub const MODEL_ALIASES: &[(&str, &str)] = &[
-    ("haiku", "gpt-5.6-luna"),
-    ("claude-haiku-4-5", "gpt-5.6-luna"),
-    ("claude-haiku-4-5-20251001", "gpt-5.6-luna"),
+    ("haiku", "gpt-6-luna"),
+    ("claude-haiku-4-5", "gpt-6-luna"),
+    ("claude-haiku-4-5-20251001", "gpt-6-luna"),
     ("sonnet", "gpt-5.6-terra"),
     ("claude-sonnet-4-6", "gpt-5.6-terra"),
     ("claude-sonnet-5", "gpt-5.6-terra"),
-    ("opus", "gpt-5.6-sol"),
-    ("claude-opus-4-7", "gpt-5.6-sol"),
-    ("claude-opus-4-8", "gpt-5.6-sol"),
-    ("claude-opus-5", "gpt-5.6-sol"),
-    ("fable", "gpt-5.6-sol"),
-    ("claude-fable-5", "gpt-5.6-sol"),
+    ("opus", "gpt-6-sol"),
+    ("claude-opus-4-7", "gpt-6-sol"),
+    ("claude-opus-4-8", "gpt-6-sol"),
+    ("claude-opus-5", "gpt-6-sol"),
+    ("claude-opus-5-5", "gpt-6-sol"),
+    ("fable", "gpt-6-sol"),
+    ("claude-fable-5", "gpt-6-sol"),
 ];
 
 #[derive(Debug, Clone)]
@@ -49,7 +82,7 @@ pub struct ResolvedModel {
 pub async fn prepare_model_catalog(model: Option<&str>) {
     let needs_discovery = |model: &str| {
         let normalized = crate::registry::normalize_incoming_model(model);
-        let base = normalized.strip_suffix("-fast").unwrap_or(&normalized);
+        let base = strip_tier_suffix(&normalized).0;
         FAMILY_ALIASES.contains(&base)
             || (base.starts_with("gpt-") && !ALLOWED_MODELS.contains(&base))
     };
@@ -65,7 +98,7 @@ pub async fn prepare_model_catalog(model: Option<&str>) {
 
 fn resolve_selection(model: &str) -> ResolvedModel {
     let normalized = crate::registry::normalize_incoming_model(model);
-    let base = normalized.strip_suffix("-fast").unwrap_or(&normalized);
+    let base = strip_tier_suffix(&normalized).0;
     if ALLOWED_MODELS.contains(&base) || MODEL_ALIASES.iter().any(|(alias, _)| *alias == base) {
         ModelCatalog::default().resolve(model)
     } else {
@@ -88,15 +121,13 @@ pub fn resolve_model_request_with_config_override(
         _ => requested.clone(),
     };
 
+    let service_tier = resolved
+        .service_tier
+        .or(requested.service_tier)
+        .map(|tier| service_tier_for_model(&resolved.model, tier));
     ResolvedModel {
         model: resolved.model,
-        service_tier: if requested.service_tier == Some(ServiceTier::Priority)
-            || resolved.service_tier == Some(ServiceTier::Priority)
-        {
-            Some(ServiceTier::Priority)
-        } else {
-            resolved.service_tier
-        },
+        service_tier,
     }
 }
 
@@ -126,7 +157,27 @@ pub fn assert_allowed_model(model: &str) -> Result<(), ModelNotAllowedError> {
 }
 
 pub fn uses_responses_lite(model: &str) -> bool {
-    matches!(model, "gpt-5.6-luna" | "gpt-5.6-sol" | "gpt-5.6-terra")
+    matches!(
+        model,
+        "gpt-5.6-luna"
+            | "gpt-5.6-sol"
+            | "gpt-5.6-terra"
+            | "gpt-6-astra"
+            | "gpt-6-luna"
+            | "gpt-6-sol"
+            | "gpt-6.1-sol"
+            | "gpt-6.1-terra"
+            | "gpt-6.2-astra"
+            | "gpt-6.2-sol"
+    )
+}
+
+/// Opt known full-lane models out of Lite.
+pub fn uses_responses_lite_with_full_lane(model: &str, full_lane: bool) -> bool {
+    if full_lane && uses_responses_lite(model) && !model.contains("luna") {
+        return false;
+    }
+    uses_responses_lite(model)
 }
 
 /// `gpt-5.6-luna` exists only behind the Responses Lite lane; the full
@@ -134,16 +185,19 @@ pub fn uses_responses_lite(model: &str) -> bool {
 /// found gpt-5.6-luna-free-...). Hosted web_search requests must run on the
 /// full lane, so luna is upgraded to its nearest full-lane sibling.
 pub fn full_lane_web_search_model(model: &str) -> &str {
-    if model == "gpt-5.6-luna" {
-        "gpt-5.6-sol"
-    } else {
-        model
+    match model {
+        "gpt-5.6-luna" => "gpt-5.6-sol",
+        "gpt-6-luna" => "gpt-6-sol",
+        _ => model,
     }
 }
 
 pub fn is_valid_model_for_codex(model: &str) -> bool {
     let normalized = crate::registry::normalize_incoming_model(model);
-    let base = normalized.strip_suffix("-fast").unwrap_or(&normalized);
+    let (base, tier) = strip_tier_suffix(&normalized);
+    if tier == Some(ServiceTier::Ultrafast) && !ULTRAFAST_MODELS.contains(&base) {
+        return false;
+    }
     if ALLOWED_MODELS.contains(&base) || MODEL_ALIASES.iter().any(|(alias, _)| *alias == base) {
         return true;
     }
@@ -161,7 +215,7 @@ mod tests {
     #[test]
     fn haiku_resolves_to_luna() {
         let r = resolve_model_request("haiku");
-        assert_eq!(r.model, "gpt-5.6-luna");
+        assert_eq!(r.model, "gpt-6-luna");
     }
 
     #[test]
@@ -187,14 +241,14 @@ mod tests {
     #[test]
     fn opus_resolves_to_sol() {
         let r = resolve_model_request("opus");
-        assert_eq!(r.model, "gpt-5.6-sol");
+        assert_eq!(r.model, "gpt-6-sol");
     }
 
     #[test]
     fn opus_aliases_resolve_to_sol() {
         for model in ["claude-opus-4-8", "claude-opus-5"] {
             let r = resolve_model_request(model);
-            assert_eq!(r.model, "gpt-5.6-sol");
+            assert_eq!(r.model, "gpt-6-sol");
         }
     }
 
@@ -202,7 +256,7 @@ mod tests {
     fn fable_5_resolves_to_sol() {
         for model in ["fable", "claude-fable-5"] {
             let r = resolve_model_request(model);
-            assert_eq!(r.model, "gpt-5.6-sol");
+            assert_eq!(r.model, "gpt-6-sol");
         }
     }
 
@@ -211,13 +265,6 @@ mod tests {
         let r = resolve_model_request("gpt-6.1-sol-fast");
         assert_eq!(r.model, "gpt-6.1-sol");
         assert_eq!(r.service_tier, Some(ServiceTier::Priority));
-    }
-
-    #[test]
-    fn new_gpt_6_models_use_the_full_responses_lane() {
-        for model in ["gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"] {
-            assert!(!uses_responses_lite(model), "{model}");
-        }
     }
 
     #[test]

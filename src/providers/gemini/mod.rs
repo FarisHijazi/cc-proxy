@@ -1063,6 +1063,7 @@ mod tests {
             messages: vec![],
             stream: false,
             bypass_provider_model_override: false,
+            bypass_provider_effort_override: false,
             extra: serde_json::Map::new(),
         };
         let ctx = RequestContext {
@@ -1098,6 +1099,7 @@ mod tests {
             messages: vec![],
             stream: false,
             bypass_provider_model_override: false,
+            bypass_provider_effort_override: false,
             extra: serde_json::Map::new(),
         };
         let ctx = RequestContext {

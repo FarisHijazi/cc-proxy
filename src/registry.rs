@@ -21,6 +21,7 @@ pub const ANTHROPIC_STYLE_ALIASES: &[&str] = &[
     "claude-opus-4-7",
     "claude-opus-4-8",
     "claude-opus-5",
+    "claude-opus-5-5",
     "fable",
     "claude-fable-5",
 ];
@@ -39,10 +40,12 @@ const CURSOR_LEGACY_MODELS: &[&str] = &[
 ];
 
 pub(crate) use crate::providers::gemini::models::GEMINI_MODELS;
-pub(crate) const GROK_MODELS: &[&str] = &["grok-composer-2.5-fast", "grok-4.5"];
+pub(crate) const GROK_MODELS: &[&str] =
+    &["grok-composer-2.5-fast", "grok-4.5", "grok-4.6", "grok-4.7"];
 
 pub struct Registry {
     alias_provider: AliasProvider,
+    dynamic_codex: bool,
     models: BTreeMap<String, Vec<String>>,
     handlers: BTreeMap<String, Arc<dyn Provider>>,
     pub(crate) cooldowns: crate::fallback::Cooldowns,
@@ -143,6 +146,7 @@ impl Registry {
 
         Self {
             alias_provider,
+            dynamic_codex: true,
             models,
             handlers,
             cooldowns: crate::fallback::Cooldowns::default(),
@@ -167,6 +171,7 @@ impl Registry {
         }
         Self {
             alias_provider,
+            dynamic_codex: false,
             models,
             handlers,
             cooldowns: crate::fallback::Cooldowns::default(),
@@ -415,6 +420,15 @@ impl Registry {
         // agy, gpt, the codex aliases) can be captured.
         if let Some(vendor) = crate::providers::openai_vendors::vendor_for_model(&normalized) {
             return self.handlers.get(vendor.name).cloned();
+        }
+
+        // Hidden catalog models are accepted explicitly without being advertised.
+        if self.dynamic_codex
+            && crate::providers::codex::translate::model_allowlist::is_valid_model_for_codex(
+                &normalized,
+            )
+        {
+            return self.handlers.get("codex").cloned();
         }
 
         None
@@ -760,6 +774,31 @@ mod tests {
     fn normalize_model_trims_hint() {
         assert_eq!(normalize_incoming_model("gpt-5.4-fast[1m]"), "gpt-5.4-fast");
         assert_eq!(normalize_incoming_model("gpt-5.4-fast"), "gpt-5.4-fast");
+        assert_eq!(
+            normalize_incoming_model("gpt-6-astra-ultrafast[1m]"),
+            "gpt-6-astra-ultrafast"
+        );
+    }
+
+    #[test]
+    fn ultrafast_variant_routes_to_codex_only_where_offered() {
+        let registry = Registry::new(AliasProvider::Codex);
+        for model in [
+            "gpt-6-astra-ultrafast",
+            "gpt-6-astra-ultrafast[1m]",
+            "gpt-6.1-sol-ultrafast",
+        ] {
+            assert_eq!(
+                registry.provider_for_model(model, None).unwrap().name(),
+                "codex"
+            );
+        }
+        for model in ["gpt-6-sol-ultrafast", "gpt-6-luna-ultrafast"] {
+            assert!(
+                registry.provider_for_model(model, None).is_none(),
+                "{model}"
+            );
+        }
     }
 
     #[test]
@@ -807,6 +846,7 @@ mod tests {
         for model in [
             "claude-sonnet-5",
             "claude-opus-5",
+            "claude-opus-5-5",
             "fable",
             "claude-fable-5",
         ] {
@@ -884,5 +924,40 @@ mod tests {
                 .name(),
             "cursor"
         );
+    }
+
+    #[test]
+    fn grok_4_7_routes_to_grok() {
+        let registry = Registry::new(AliasProvider::Codex);
+        assert_eq!(
+            registry
+                .provider_for_model("grok-4.7", None)
+                .unwrap()
+                .name(),
+            "grok"
+        );
+    }
+
+    #[test]
+    fn gpt_6_models_route_to_codex() {
+        let registry = Registry::new(AliasProvider::Codex);
+        for model in [
+            "gpt-6-sol",
+            "gpt-6-sol-fast",
+            "gpt-6-luna",
+            "gpt-6.1-sol",
+            "gpt-6.1-sol-fast",
+            "gpt-6.1-terra",
+            "gpt-6.1-terra-fast",
+            "gpt-6.2-astra",
+            "gpt-6.2-astra-fast",
+            "gpt-6.2-sol",
+            "gpt-6.2-sol-fast",
+        ] {
+            assert_eq!(
+                registry.provider_for_model(model, None).unwrap().name(),
+                "codex"
+            );
+        }
     }
 }
