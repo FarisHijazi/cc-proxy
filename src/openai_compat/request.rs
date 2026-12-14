@@ -39,6 +39,9 @@ const RESPONSES_FIELDS: &[&str] = &[
     "parallel_tool_calls",
     "reasoning",
     "store",
+    "include",
+    "prompt_cache_key",
+    "client_metadata",
 ];
 
 #[derive(Debug, Clone)]
@@ -309,7 +312,7 @@ fn parse_effort(
             let reasoning = reasoning.as_object().ok_or_else(|| {
                 OpenAiError::invalid("'reasoning' must be an object", Some("reasoning"))
             })?;
-            reject_fields(reasoning, &["effort"])?;
+            reject_fields(reasoning, &["effort", "summary"])?;
             reasoning.get("effort")
         }
     };
@@ -563,6 +566,18 @@ fn parse_responses_input(
                     json!({"type":"tool_result", "tool_use_id":id, "content":content}),
                 );
             }
+            "reasoning" => reject_nested_fields(
+                object,
+                &[
+                    "type",
+                    "id",
+                    "summary",
+                    "content",
+                    "encrypted_content",
+                    "status",
+                ],
+                &param,
+            )?,
             _ => return Err(OpenAiError::unsupported(format!("{param}.type"))),
         }
     }
@@ -669,7 +684,11 @@ fn parse_tools(value: Option<&Value>, surface: OpenAiSurface) -> Result<Vec<Valu
         let object = tool
             .as_object()
             .ok_or_else(|| OpenAiError::invalid("Tools must be objects", Some(&param)))?;
-        if object.get("type").and_then(Value::as_str) != Some("function") {
+        let kind = object.get("type").and_then(Value::as_str);
+        if surface == OpenAiSurface::Responses && matches!(kind, Some("web_search" | "namespace")) {
+            continue;
+        }
+        if kind != Some("function") {
             return Err(OpenAiError::unsupported(format!("{param}.type")));
         }
         let function = match surface {
@@ -696,7 +715,10 @@ fn parse_tools(value: Option<&Value>, surface: OpenAiSurface) -> Result<Vec<Valu
             &["type", "name", "description", "parameters", "strict"],
             &function_param,
         )?;
-        if function.get("strict").is_some_and(|value| !value.is_null()) {
+        if function
+            .get("strict")
+            .is_some_and(|value| !matches!(value, Value::Null | Value::Bool(false)))
+        {
             return Err(OpenAiError::unsupported(format!("{function_param}.strict")));
         }
         let name = required_string(function, "name", &format!("{function_param}.name"))?;
@@ -1300,6 +1322,111 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(cursor.param.as_deref(), Some("stream"));
+    }
+
+    fn codex_cli_request() -> Value {
+        json!({
+            "model":"openrouter/nvidia/nemotron-3.5-super-vl:free",
+            "stream":true,
+            "input":[
+                {"type":"message","id":"msg_1","role":"developer","content":[{"type":"input_text","text":"You are a coding agent running in the Codex CLI."}]},
+                {"type":"message","id":"msg_2","role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <cwd>/work</cwd>\n</environment_context>"}]},
+                {"type":"message","id":"msg_3","role":"user","content":[{"type":"input_text","text":"Run cat note.txt"}]}
+            ],
+            "tools":[
+                {"type":"function","name":"exec_command","description":"Runs a command","strict":false,"parameters":{"type":"object","properties":{"cmd":{"type":"string"}},"required":["cmd"]}},
+                {"type":"namespace","name":"multi_agent_v1","description":"Tools for spawning and managing sub-agents.","tools":[
+                    {"type":"function","name":"close_agent","description":"Close an agent","strict":false,"parameters":{"type":"object","properties":{"target":{"type":"string"}}}}
+                ]},
+                {"type":"web_search","external_web_access":false}
+            ],
+            "tool_choice":"auto",
+            "parallel_tool_calls":true,
+            "reasoning":{"summary":"auto"},
+            "store":false,
+            "include":["reasoning.encrypted_content"],
+            "prompt_cache_key":"00000000-0000-0000-0000-000000000000",
+            "client_metadata":{"x-codex-window-id":"00000000-0000-0000-0000-000000000000:0","turn_id":"00000000-0000-0000-0000-000000000001"}
+        })
+    }
+
+    #[test]
+    fn responses_accepts_codex_cli_request() {
+        let parsed = parse_request(
+            OpenAiSurface::Responses,
+            codex_cli_request(),
+            "openrouter",
+            Some("session"),
+        )
+        .unwrap();
+        let tools = parsed.messages.extra["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "exec_command");
+        assert!(tools[0].get("strict").is_none());
+        assert_eq!(parsed.response_metadata.tools.len(), 3);
+        assert!(parsed.messages.extra.get("output_config").is_none());
+        assert_eq!(parsed.messages.messages.len(), 2);
+        assert!(
+            parsed.messages.extra["system"][0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("You are a coding agent")
+        );
+    }
+
+    #[test]
+    fn responses_drops_codex_cli_reasoning_items_from_history() {
+        let mut body = codex_cli_request();
+        let input = body["input"].as_array_mut().unwrap();
+        input.push(json!({"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"private plan"}],"content":null,"encrypted_content":null}));
+        input.push(json!({"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"cat note.txt\"}","call_id":"call_1"}));
+        input.push(json!({"type":"function_call_output","call_id":"call_1","output":"hello"}));
+        let parsed = parse_request(
+            OpenAiSurface::Responses,
+            body,
+            "openrouter",
+            Some("session"),
+        )
+        .unwrap();
+        let history = serde_json::to_string(&parsed.messages.messages).unwrap();
+        assert!(!history.contains("private plan"));
+        assert_eq!(parsed.messages.messages[2].content[0]["type"], "tool_use");
+        assert_eq!(
+            parsed.messages.messages[3].content[0]["type"],
+            "tool_result"
+        );
+    }
+
+    #[test]
+    fn responses_still_rejects_meaningful_unknowns() {
+        let cases = [
+            ("/temperature", json!(0.5), "temperature"),
+            ("/tools/0/strict", json!(true), "tools[0].strict"),
+            ("/tools/2/type", json!("file_search"), "tools[2].type"),
+            (
+                "/reasoning/generate_summary",
+                json!("auto"),
+                "generate_summary",
+            ),
+        ];
+        for (pointer, value, param) in cases {
+            let mut body = codex_cli_request();
+            let (parent, key) = pointer.rsplit_once('/').unwrap();
+            body.pointer_mut(parent).unwrap()[key] = value;
+            let error =
+                parse_request(OpenAiSurface::Responses, body, "openrouter", None).unwrap_err();
+            assert_eq!(error.param.as_deref(), Some(param));
+            assert_eq!(error.code.as_deref(), Some("unsupported_parameter"));
+        }
+
+        let error = parse_request(
+            OpenAiSurface::ChatCompletions,
+            json!({"model":"kimi-k2.6","messages":[{"role":"user","content":"x"}],"tools":[{"type":"web_search"}]}),
+            "kimi",
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error.param.as_deref(), Some("tools[0].type"));
     }
 
     #[test]
