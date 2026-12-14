@@ -3,7 +3,8 @@
 Off by default. With `CCP_GRANTS_DSN` unset, `account_inject.py` serves logins exactly as before:
 cswap slots through `slot_token`, renewal through `renew`. With it set, every alias in the accounts
 file is served from the `ccp_grants` table instead, so a primary and a standby proxy share ONE login
-per account. The Codex CLI login can join the same table (below). Account affinity is a separate
+per account, and no request, refresh or launch imports claude-swap: the refresh POST is
+`account_grants.default_refresh`. The Codex CLI login can join the same table (below). Account affinity is a separate
 opt-in (`docs/postgres-affinity.md`, plain path).
 
 Invariant: in this mode an account's refresh token lives only in PostgreSQL (plus this host's
@@ -25,6 +26,7 @@ on G. OAuth refresh tokens rotate on every use, so two holders of one grant burn
 
    ```sh
    scripts/account_grants_seed.py <slot> <alias>
+   scripts/account_grants_seed.py --dir <login folder> <alias>   # only its claudeAiOauth key; MCP logins stay
    ```
 
    It encrypts the slot's login into the table and deletes nothing. It refuses the live login and an
@@ -43,17 +45,18 @@ on G. OAuth refresh tokens rotate on every use, so two holders of one grant burn
    The namespace follows the affinity rules. Keep the password in `PGPASSFILE`, never in the DSN.
 
 Setup-tokens (`claude setup-token`: no refresh grant, no expiry) never rotate, so any number of hosts
-may hold a copy. In this mode an alias whose cswap slot holds one stays on cswap (`AccountInject.copyable`)
-and is never seeded or renewed; only rotating logins come from the table. A host's live login can be
+may hold a copy. In this mode they are seeded into the table like any login and served as they are: never
+POSTed, and a 401 never retires one (a login without a refresh token is never refreshed). A setup-token alias left in a cswap slot is NOT served in this
+mode; seed it before turning it on. A host's live login can be
 seeded with `scripts/account_grants_seed.py --file ~/.claude/.credentials.json <alias>`; then move that
 file aside and drop `oauthAccount` from `~/.claude.json` before the proxy restarts.
 
-When an alias is this host's live default Claude login (cswap's current slot, or the `~/.claude.json`
-email), the proxy adopts it instead of refusing to start (`adopt_live_login`). Claude Code refreshes that
+When an alias is this host's live default Claude login (the `~/.claude.json` email; aliases are emails), the
+proxy adopts it instead of refusing to start (`adopt_live_login`). Claude Code refreshes that
 login itself, outside any lease. Adoption stores the `claudeAiOauth` login as a new generation only when
 it expires later than the stored one (`seed(..., newer_only=True)`). It removes that key from
 `~/.claude/.credentials.json` and keeps the MCP logins in the same file. It drops `oauthAccount` and keeps a
-0600 copy under `~/.local/state/ccp-adopted/`. If adoption fails, the proxy logs it and serves anyway.
+0600 copy under `~/.local/state/ccp-adopted/`. A live setup-token is left alone. If adoption fails, the proxy logs it and serves anyway.
 Why: on 2026-11-16 a real login reappeared on ftower exactly one token lifetime after the cutover.
 The old refusal then kept the proxy down after the failover drill.
 
@@ -125,13 +128,14 @@ where a non-shared proxy reads it, and prints only the account, generation and d
 ```sh
 cswap import <file>                                   # only if the slot was removed
 scripts/account_grants_export.py <alias> <slot>       # cswap's own locked backup write
+scripts/account_grants_export.py --dir <alias> <login folder>   # sets only claudeAiOauth in <folder>/.credentials.json
 scripts/account_grants_export.py --codex work ~/.codex/auth.json   # full file, refresh token included
 ```
 
 - An `exported` row answers the sanitized 503 (`was exported`) and is never leased or POSTed; a
   journal does not write it back. Then turn shared mode off for the account.
-- The cswap slot must exist and must not be the live login. The Codex file is written atomically at
-  mode 0600 and never over an existing file without `--force`.
+- The cswap slot must exist and must not be the live login. The Codex file and a login folder's
+  `.credentials.json` are written atomically at mode 0600 and never over an existing file without `--force`.
 - If the write fails, the row stays out of service; run the export again (an exported row can be
   exported again).
 - `account_grants_seed.py <slot> <alias> --replace` puts it back in service as a new generation.

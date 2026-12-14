@@ -47,6 +47,11 @@ CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 CODEX_TOKEN_ENDPOINT = "https://auth.openai.com/oauth/token"
 # Codex answers a spent refresh token with one of these codes, or plain OAuth invalid_grant.
 CODEX_DEAD_CODES = {"invalid_grant", "refresh_token_expired", "refresh_token_reused", "refresh_token_invalidated"}
+# Claude Code's OAuth client and token endpoint.
+CLAUDE_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+CLAUDE_TOKEN_ENDPOINT = "https://platform.claude.com/v1/oauth/token"
+# A refresh reply without a usable expires_in still carries the rotated grant; its token is trusted this long.
+DEFAULT_EXPIRES_IN_S = 3600
 
 Login = namedtuple("Login", "access refresh expires")
 Outcome = namedtuple("Outcome", "credentials error")
@@ -88,17 +93,63 @@ def unseal(key, namespace, account, generation, blob):
         raise GrantsUnavailable(f"shared login for {account} failed its integrity check") from None
 
 
+def setup_token(oauth):
+    """A `claude setup-token` login: no expiry and no refresh grant, so it never rotates and every host may read it."""
+    return isinstance(oauth, dict) and bool(oauth.get("accessToken")) and not oauth.get("expiresAt") \
+        and not oauth.get("refreshToken")
+
+
 def claude_login(credentials):
     oauth = json.loads(credentials).get("claudeAiOauth")
+    if setup_token(oauth):
+        return Login(oauth["accessToken"], None, time.time() * 1000 + 2 * MARGIN_MS)
     if not isinstance(oauth, dict) or not oauth.get("accessToken") or not oauth.get("expiresAt"):
         raise GrantsUnavailable("shared login has no access token and expiry")
     return Login(oauth["accessToken"], oauth.get("refreshToken"), oauth["expiresAt"])
 
 
-def default_refresh(credentials):
-    from claude_swap import oauth
+def claude_post(body):
+    return token_post(CLAUDE_TOKEN_ENDPOINT, json.dumps(body).encode(),
+                      {"content-type": "application/json", "user-agent": "cc-proxy"})
 
-    return oauth.try_refresh_oauth_credentials(credentials, timeout_s=POST_TIMEOUT_S)
+
+def default_refresh(credentials, post=claude_post):
+    """Spend a Claude login's refresh token once; the outcome holds the new credentials, unowned fields kept."""
+    try:
+        doc = json.loads(credentials)
+        oauth = doc.get("claudeAiOauth")
+    except (ValueError, AttributeError):
+        return Outcome(None, "malformed_credentials")
+    if not isinstance(oauth, dict) or not oauth.get("refreshToken"):
+        return Outcome(None, "no_refresh_token")
+    try:
+        status, body = post({
+            "grant_type": "refresh_token", "refresh_token": oauth["refreshToken"], "client_id": CLAUDE_CLIENT_ID,
+        })
+    except OSError:
+        return Outcome(None, "network")
+    if status != 200:
+        error = body.get("error") if isinstance(body, dict) else None
+        dead = status in (400, 401, 403) and error in ("invalid_grant", "invalid_client")
+        return Outcome(None, error if dead else f"http_{status}")
+    if not isinstance(body, dict) or not body.get("access_token"):
+        return Outcome(None, "malformed_response")
+    expires_in = body.get("expires_in")
+    if isinstance(expires_in, bool) or not isinstance(expires_in, (int, float)):
+        if not body.get("refresh_token"):
+            return Outcome(None, "malformed_response")
+        expires_in = DEFAULT_EXPIRES_IN_S
+    oauth = {**oauth, "accessToken": body["access_token"], "expiresAt": int(time.time() * 1000 + expires_in * 1000)}
+    if body.get("refresh_token"):
+        oauth["refreshToken"] = body["refresh_token"]
+    if body.get("scope"):
+        oauth["scopes"] = body["scope"].split()
+    account, organization = body.get("account"), body.get("organization")
+    if isinstance(account, dict) and isinstance(account.get("uuid"), str):
+        oauth["accountUuid"] = account["uuid"]
+    if isinstance(organization, dict) and isinstance(organization.get("uuid"), str):
+        oauth["organizationUuid"] = organization["uuid"]
+    return Outcome(json.dumps({**doc, "claudeAiOauth": oauth}), None)
 
 
 def jwt_exp_ms(token):
@@ -121,12 +172,9 @@ def codex_login(credentials):
     return Login(access, tokens.get("refresh_token"), expires)
 
 
-def codex_post(form):
-    """(status, JSON body or None) from the Codex token endpoint; never raises on an HTTP status."""
-    request = urllib.request.Request(
-        CODEX_TOKEN_ENDPOINT, data=urllib.parse.urlencode(form).encode(),
-        headers={"content-type": "application/x-www-form-urlencoded"},
-    )
+def token_post(url, data, headers):
+    """(status, JSON body or None) from a token endpoint; never raises on an HTTP status."""
+    request = urllib.request.Request(url, data=data, headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=POST_TIMEOUT_S) as response:
             status, raw = response.status, response.read()
@@ -136,6 +184,11 @@ def codex_post(form):
         return status, json.loads(raw)
     except ValueError:
         return status, None
+
+
+def codex_post(form):
+    return token_post(CODEX_TOKEN_ENDPOINT, urllib.parse.urlencode(form).encode(),
+                      {"content-type": "application/x-www-form-urlencoded"})
 
 
 def codex_refresh(credentials, post=codex_post):
@@ -266,7 +319,7 @@ class PostgresGrants:
                 raise GrantsUnavailable(f"shared login for {account} {OUT_OF_SERVICE[state]}")
             credentials = unseal(self.key, self.namespace, account, generation, ciphertext)
             login = self.parse(credentials)
-            if login.expires - MARGIN_MS > time.time() * 1000 and login.access != stale:
+            if not login.refresh or login.expires - MARGIN_MS > time.time() * 1000 and login.access != stale:
                 return credentials
             if not leased:
                 fresh = self.refresh_generation(account, generation)
@@ -407,8 +460,8 @@ class PostgresGrants:
         With newer_only, a login that expires no later than the stored one is not stored (returns None).
         """
         login = self.parse(credentials)
-        if not login.refresh:
-            raise GrantsUnavailable("a shared login needs a refresh token")
+        if not login.refresh and not setup_token(json.loads(credentials).get("claudeAiOauth")):
+            raise GrantsUnavailable("a shared login needs a refresh token or must be a setup-token")
         (rows, _), = self.transaction([(
             "SELECT generation, lease_until > now() FROM ccp_grants WHERE namespace = %s AND account = %s",
             (self.namespace, account),

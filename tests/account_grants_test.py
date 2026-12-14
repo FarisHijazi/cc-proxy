@@ -736,3 +736,41 @@ def test_a_refresh_that_raises_releases_the_lease(db):
     with pytest.raises(module.GrantsUnavailable, match="could not be renewed"):
         a.token("a")
     assert row(namespace)[1:] == (1, "ok", None), "transient: lease released, still in service"
+
+
+def test_seed_from_and_export_to_a_login_folder(db, monkeypatch, tmp_path, capsys):
+    host, provider, namespace, dsn = db
+    monkeypatch.setenv("CCP_GRANTS_DSN", dsn)
+    monkeypatch.setenv("CCP_GRANTS_NAMESPACE", namespace)
+    monkeypatch.setenv("CCP_GRANTS_KEY_FILE", str(key_file(tmp_path)))
+    monkeypatch.setitem(sys.modules, "claude_swap", None)
+    source = tmp_path / "login"
+    source.mkdir()
+    mcp = {"mcpOAuth": {"server": {"accessToken": "mcp-token"}}}
+    (source / ".credentials.json").write_text(json.dumps({**json.loads(provider.issue(1)), **mcp}))
+    run_script("account_grants_seed.py", monkeypatch, str(source), "a", "--dir")
+    out = capsys.readouterr().out
+    assert "refresh-" not in out and "delete only the claudeAiOauth key" in out and row(namespace)[1:3] == (1, "ok")
+    a = host("a")
+    assert a.token("a")[0] == "access-new1"
+    assert "mcpOAuth" not in json.loads(a.current("a")), "only the Claude login is shared"
+    back = tmp_path / "back"
+    back.mkdir()
+    (back / ".credentials.json").write_text(json.dumps(mcp))
+    run_script("account_grants_export.py", monkeypatch, "a", str(back), "--dir")
+    assert "refresh-" not in capsys.readouterr().out and row(namespace)[1:3] == (2, "exported")
+    exported = json.loads((back / ".credentials.json").read_text())
+    assert exported["claudeAiOauth"]["refreshToken"] == "refresh-new1" and exported["mcpOAuth"] == mcp["mcpOAuth"]
+    assert (back / ".credentials.json").stat().st_mode & 0o077 == 0
+    with pytest.raises(SystemExit, match="already holds a Claude login"):
+        run_script("account_grants_export.py", monkeypatch, "a", str(back), "--dir")
+
+
+def test_a_rejected_setup_token_is_served_as_it_is_never_refreshed_or_retired(db):
+    host, _, namespace, _ = db
+    posts = []
+    a = host("a", refresh=lambda credentials: module._grants["default_refresh"](credentials, post=posts.append))
+    a.seed("a", json.dumps({"claudeAiOauth": {"accessToken": "setup"}}))
+    assert a.token("a")[0] == "setup"
+    assert a.token("a", stale="setup")[0] == "setup"
+    assert row(namespace)[1:4] == (1, "ok", None) and posts == []
