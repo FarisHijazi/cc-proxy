@@ -233,9 +233,10 @@ fn image_inputs_are_pixels_or_an_explicit_capability_error() {
             req.messages[2].content = content;
             match translate(destination, &req) {
                 Ok(payload) if destination == "cursor" => assert!(
-                    payload
-                        .to_string()
-                        .contains(r#""data":"QUJD","mime_type":"image/png","type":"image""#),
+                    contains(
+                        &payload,
+                        &json!({"type":"image","data":"QUJD","mime_type":"image/png"})
+                    ),
                     "{destination}: {payload}"
                 ),
                 Ok(payload) if destination == "agy-api" => assert_eq!(
@@ -397,4 +398,13 @@ fn anthropic_advisor_is_never_offered_and_its_history_stays_public() {
             "{destination}: {payload}"
         );
     }
+}
+
+fn contains(haystack: &Value, needle: &Value) -> bool {
+    haystack == needle
+        || match haystack {
+            Value::Array(items) => items.iter().any(|item| contains(item, needle)),
+            Value::Object(map) => map.values().any(|item| contains(item, needle)),
+            _ => false,
+        }
 }
