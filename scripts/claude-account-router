@@ -176,15 +176,35 @@ NEVER_SHARED = {".credentials.json", ".claude.json", "sessions", "ide", "statsig
 HISTORY_ITEMS = ("projects", "history.jsonl")
 
 
-def merge_history(source, item):
-    """Move a profile's own history into ~/.claude: missing transcripts move, new history lines append."""
+def profile_running(config):
+    """A Claude Code session record in the profile whose pid is alive, or one that cannot be read."""
+    for record in (config / "sessions").glob("*.json"):
+        try:
+            pid = int(json.loads(record.read_text())["pid"])
+            if subprocess.run(["ps", "-p", str(pid)], capture_output=True, timeout=10).returncode != 0:
+                continue
+        except Exception:  # noqa: BLE001 - an unreadable record is not proof that nothing runs
+            pass
+        return True
+    return False
+
+
+def merge_history(source, item, aside):
+    """Move a profile's own history into ~/.claude: missing transcripts move, new history lines append.
+
+    A transcript ~/.claude already has is set aside, never deleted."""
     if item.is_dir():
-        for path in sorted(item.rglob("*")):
+        for path in sorted(item.rglob("*"), reverse=True):
+            if path.is_dir():
+                path.rmdir()
+                continue
             target = source / path.relative_to(item)
-            if path.is_file() and not target.exists():
-                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                shutil.move(path, target)
-        shutil.rmtree(item)
+            if target.exists():
+                aside.mkdir(mode=0o700, exist_ok=True)
+                target = aside / item.name / path.relative_to(item)
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            shutil.move(path, target)
+        item.rmdir()
         return
     seen = set(source.read_text().splitlines()) if source.exists() else set()
     lines = [line for line in item.read_text().splitlines() if line and line not in seen]
@@ -194,36 +214,55 @@ def merge_history(source, item):
     item.unlink()
 
 
-def share_user_config(config):
-    """Link every ~/.claude entry but the per-profile ones into the client profile.
+def share_item(source, item, aside, running):
+    if item.exists() and not item.is_symlink():
+        if item.name not in HISTORY_ITEMS:
+            aside.mkdir(mode=0o700, exist_ok=True)
+            item.rename(aside / item.name)
+        elif running:
+            print(f"Profile sharing: {item.name} stays unshared until no session runs in {item.parent}",
+                  file=sys.stderr)
+            return
+        else:
+            merge_history(source, item, aside)
+    if item.name in HISTORY_ITEMS and not source.exists():
+        source.touch(mode=0o600) if item.name.endswith(".jsonl") else source.mkdir(mode=0o700)
+    if not source.exists():
+        return
+    target = source.resolve() if source.is_symlink() else source
+    if item.is_symlink():
+        if item.readlink() == target:
+            return
+        item.unlink()
+    item.symlink_to(target)
 
-    Copies Claude made in the profile before sharing are set aside; its own history is merged."""
+
+def share_user_config(config):
+    """Link every ~/.claude entry but the per-profile ones into the client profile; an error skips, never stops.
+
+    Copies Claude made in the profile before sharing are set aside; its own history is merged once no
+    session runs in it."""
     home = Path.home() / ".claude"
     aside = config.parent / f"pre-share-{int(time.time())}"
-    home.mkdir(mode=0o700, exist_ok=True)
-    for name in dict.fromkeys([*sorted(os.listdir(home)), *HISTORY_ITEMS]):
+    try:
+        home.mkdir(mode=0o700, exist_ok=True)
+        names, running = sorted(os.listdir(home)), profile_running(config)
+    except OSError as error:
+        print(f"Profile sharing skipped: {error}", file=sys.stderr)
+        return
+    for name in dict.fromkeys([*names, *HISTORY_ITEMS]):
         if name in NEVER_SHARED or name.startswith(".cswap-"):
             continue
-        source, item = home / name, config / name
-        if item.exists() and not item.is_symlink():
-            if name in HISTORY_ITEMS:
-                merge_history(source, item)
-            else:
-                aside.mkdir(mode=0o700, exist_ok=True)
-                item.rename(aside / name)
-        if name in HISTORY_ITEMS and not source.exists():
-            source.touch(mode=0o600) if name.endswith(".jsonl") else source.mkdir(mode=0o700)
-        if not source.exists():
-            continue
-        target = source.resolve() if source.is_symlink() else source
-        if item.is_symlink():
-            if item.readlink() == target:
-                continue
-            item.unlink()
-        item.symlink_to(target)
-    for item in config.iterdir():
-        if item.is_symlink() and not item.exists():
-            item.unlink()
+        try:
+            share_item(home / name, config / name, aside, running)
+        except OSError as error:
+            print(f"Profile sharing: {name} not shared ({error})", file=sys.stderr)
+    try:
+        for item in config.iterdir():
+            if item.is_symlink() and not item.exists():
+                item.unlink()
+    except OSError as error:
+        print(f"Profile sharing: dangling links kept ({error})", file=sys.stderr)
 
 
 def write_access_token(destination, oauth):

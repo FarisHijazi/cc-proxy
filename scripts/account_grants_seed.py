@@ -8,6 +8,7 @@ account from PostgreSQL, or two holders spend the same refresh grant.
 """
 
 import argparse
+import json
 import runpy
 import sys
 from pathlib import Path
@@ -42,7 +43,8 @@ def main():
     account = grants["CODEX_PREFIX"] + args.alias if args.codex else args.alias
     try:
         if args.dir:
-            credentials = (Path(args.source) / ".credentials.json").read_text()
+            oauth = json.loads((Path(args.source) / ".credentials.json").read_text()).get("claudeAiOauth")
+            credentials = json.dumps({"claudeAiOauth": oauth})
         else:
             credentials = Path(args.source).read_text() if args.codex or args.file else claude_login(args.source)
         store = grants["store_from_env"](grants["codex_login"] if args.codex else grants["claude_login"])
@@ -56,7 +58,8 @@ def main():
     if args.codex:
         print(f"  rm {args.source}   # a Codex CLI on that host must not keep this login")
     elif args.dir:
-        print(f"  rm {Path(args.source) / '.credentials.json'}   # nothing may keep refreshing this login")
+        print(f"  delete only the claudeAiOauth key from {Path(args.source) / '.credentials.json'}"
+              "   # keep the rest (MCP logins); nothing may keep refreshing this login")
     elif args.file:
         print(f"  move {args.source} aside and drop oauthAccount from ~/.claude.json   # Claude Code must not keep it")
     else:

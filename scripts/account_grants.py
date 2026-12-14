@@ -46,10 +46,12 @@ KEEP_EVERY_S = 60
 CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 CODEX_TOKEN_ENDPOINT = "https://auth.openai.com/oauth/token"
 # Codex answers a spent refresh token with one of these codes, or plain OAuth invalid_grant.
+CODEX_DEAD_CODES = {"invalid_grant", "refresh_token_expired", "refresh_token_reused", "refresh_token_invalidated"}
 # Claude Code's OAuth client and token endpoint.
 CLAUDE_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 CLAUDE_TOKEN_ENDPOINT = "https://platform.claude.com/v1/oauth/token"
-CODEX_DEAD_CODES = {"invalid_grant", "refresh_token_expired", "refresh_token_reused", "refresh_token_invalidated"}
+# A refresh reply without a usable expires_in still carries the rotated grant; its token is trusted this long.
+DEFAULT_EXPIRES_IN_S = 3600
 
 Login = namedtuple("Login", "access refresh expires")
 Outcome = namedtuple("Outcome", "credentials error")
@@ -130,9 +132,14 @@ def default_refresh(credentials, post=claude_post):
         error = body.get("error") if isinstance(body, dict) else None
         dead = status in (400, 401, 403) and error in ("invalid_grant", "invalid_client")
         return Outcome(None, error if dead else f"http_{status}")
-    if not isinstance(body, dict) or not body.get("access_token") or not isinstance(body.get("expires_in"), int):
+    if not isinstance(body, dict) or not body.get("access_token"):
         return Outcome(None, "malformed_response")
-    oauth = {**oauth, "accessToken": body["access_token"], "expiresAt": int(time.time() * 1000) + body["expires_in"] * 1000}
+    expires_in = body.get("expires_in")
+    if isinstance(expires_in, bool) or not isinstance(expires_in, (int, float)):
+        if not body.get("refresh_token"):
+            return Outcome(None, "malformed_response")
+        expires_in = DEFAULT_EXPIRES_IN_S
+    oauth = {**oauth, "accessToken": body["access_token"], "expiresAt": int(time.time() * 1000 + expires_in * 1000)}
     if body.get("refresh_token"):
         oauth["refreshToken"] = body["refresh_token"]
     if body.get("scope"):
@@ -312,7 +319,7 @@ class PostgresGrants:
                 raise GrantsUnavailable(f"shared login for {account} {OUT_OF_SERVICE[state]}")
             credentials = unseal(self.key, self.namespace, account, generation, ciphertext)
             login = self.parse(credentials)
-            if login.expires - MARGIN_MS > time.time() * 1000 and login.access != stale:
+            if not login.refresh or login.expires - MARGIN_MS > time.time() * 1000 and login.access != stale:
                 return credentials
             if not leased:
                 fresh = self.refresh_generation(account, generation)

@@ -26,7 +26,7 @@ on G. OAuth refresh tokens rotate on every use, so two holders of one grant burn
 
    ```sh
    scripts/account_grants_seed.py <slot> <alias>
-   scripts/account_grants_seed.py --dir <login folder> <alias>   # a CLAUDE_CONFIG_DIR with .credentials.json
+   scripts/account_grants_seed.py --dir <login folder> <alias>   # only its claudeAiOauth key; MCP logins stay
    ```
 
    It encrypts the slot's login into the table and deletes nothing. It refuses the live login and an
@@ -45,8 +45,8 @@ on G. OAuth refresh tokens rotate on every use, so two holders of one grant burn
    The namespace follows the affinity rules. Keep the password in `PGPASSFILE`, never in the DSN.
 
 Setup-tokens (`claude setup-token`: no refresh grant, no expiry) never rotate, so any number of hosts
-may hold a copy. In this mode they are seeded into the table like any login and never POSTed: one that
-Anthropic rejects is marked `needs-reconcile`. A setup-token alias left in a cswap slot is NOT served in this
+may hold a copy. In this mode they are seeded into the table like any login and served as they are: never
+POSTed, and a 401 never retires one (a login without a refresh token is never refreshed). A setup-token alias left in a cswap slot is NOT served in this
 mode; seed it before turning it on. A host's live login can be
 seeded with `scripts/account_grants_seed.py --file ~/.claude/.credentials.json <alias>`; then move that
 file aside and drop `oauthAccount` from `~/.claude.json` before the proxy restarts.
@@ -128,7 +128,7 @@ where a non-shared proxy reads it, and prints only the account, generation and d
 ```sh
 cswap import <file>                                   # only if the slot was removed
 scripts/account_grants_export.py <alias> <slot>       # cswap's own locked backup write
-scripts/account_grants_export.py --dir <alias> <login folder>   # writes <folder>/.credentials.json
+scripts/account_grants_export.py --dir <alias> <login folder>   # sets only claudeAiOauth in <folder>/.credentials.json
 scripts/account_grants_export.py --codex work ~/.codex/auth.json   # full file, refresh token included
 ```
 

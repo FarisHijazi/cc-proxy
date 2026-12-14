@@ -746,26 +746,31 @@ def test_seed_from_and_export_to_a_login_folder(db, monkeypatch, tmp_path, capsy
     monkeypatch.setitem(sys.modules, "claude_swap", None)
     source = tmp_path / "login"
     source.mkdir()
-    (source / ".credentials.json").write_text(provider.issue(1))
+    mcp = {"mcpOAuth": {"server": {"accessToken": "mcp-token"}}}
+    (source / ".credentials.json").write_text(json.dumps({**json.loads(provider.issue(1)), **mcp}))
     run_script("account_grants_seed.py", monkeypatch, str(source), "a", "--dir")
-    assert "refresh-" not in capsys.readouterr().out and row(namespace)[1:3] == (1, "ok")
+    out = capsys.readouterr().out
+    assert "refresh-" not in out and "delete only the claudeAiOauth key" in out and row(namespace)[1:3] == (1, "ok")
     a = host("a")
     assert a.token("a")[0] == "access-new1"
-    out = tmp_path / "back"
-    run_script("account_grants_export.py", monkeypatch, "a", str(out), "--dir")
+    assert "mcpOAuth" not in json.loads(a.current("a")), "only the Claude login is shared"
+    back = tmp_path / "back"
+    back.mkdir()
+    (back / ".credentials.json").write_text(json.dumps(mcp))
+    run_script("account_grants_export.py", monkeypatch, "a", str(back), "--dir")
     assert "refresh-" not in capsys.readouterr().out and row(namespace)[1:3] == (2, "exported")
-    exported = json.loads((out / ".credentials.json").read_text())["claudeAiOauth"]
-    assert exported["refreshToken"] == "refresh-new1" and (out / ".credentials.json").stat().st_mode & 0o077 == 0
-    with pytest.raises(SystemExit, match="exists"):
-        run_script("account_grants_export.py", monkeypatch, "a", str(out), "--dir")
+    exported = json.loads((back / ".credentials.json").read_text())
+    assert exported["claudeAiOauth"]["refreshToken"] == "refresh-new1" and exported["mcpOAuth"] == mcp["mcpOAuth"]
+    assert (back / ".credentials.json").stat().st_mode & 0o077 == 0
+    with pytest.raises(SystemExit, match="already holds a Claude login"):
+        run_script("account_grants_export.py", monkeypatch, "a", str(back), "--dir")
 
 
-def test_a_setup_token_is_seeded_served_and_dead_once_rejected(db):
+def test_a_rejected_setup_token_is_served_as_it_is_never_refreshed_or_retired(db):
     host, _, namespace, _ = db
     posts = []
     a = host("a", refresh=lambda credentials: module._grants["default_refresh"](credentials, post=posts.append))
     a.seed("a", json.dumps({"claudeAiOauth": {"accessToken": "setup"}}))
     assert a.token("a")[0] == "setup"
-    with pytest.raises(module.GrantsUnavailable, match="needs a new login"):
-        a.token("a", stale="setup")
-    assert row(namespace)[2] == "needs-reconcile" and posts == []
+    assert a.token("a", stale="setup")[0] == "setup"
+    assert row(namespace)[1:4] == (1, "ok", None) and posts == []

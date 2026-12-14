@@ -174,6 +174,26 @@ def live_login():
     return None, account.get("emailAddress")
 
 
+def local_uuid(alias, slot):
+    """An alias's account uuid from this host's files: ~/.claude.json for its live login, else cswap's sequence.json."""
+    try:
+        account = json.loads((Path.home() / ".claude.json").read_text()).get("oauthAccount") or {}
+        if str(account.get("emailAddress", "")).lower() == alias.lower() and account.get("accountUuid"):
+            return account["accountUuid"]
+    except (OSError, ValueError, AttributeError):
+        pass
+    try:
+        return cswap_uuid(slot)
+    except (ImportError, OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def cswap_uuid(slot):
+    from claude_swap.paths import get_backup_root
+
+    return json.loads((get_backup_root() / "sequence.json").read_text())["accounts"][slot]["uuid"]
+
+
 def adopt_live_login(grants, alias, home=None):
     """Take a shared alias's live login on this host away from Claude Code, which refreshes it outside any lease.
 
@@ -187,10 +207,14 @@ def adopt_live_login(grants, alias, home=None):
     live = doc.get("claudeAiOauth")
     if _grants["setup_token"](live):
         return
+    config = home / ".claude.json"
+    data = json.loads(config.read_text()) if config.exists() else {}
     if live:
         generation = None
         if live.get("refreshToken"):
-            generation = grants.seed(alias, json.dumps({"claudeAiOauth": live}), replace=True, newer_only=True)
+            uuid = (data.get("oauthAccount") or {}).get("accountUuid")
+            seeded = {"accountUuid": uuid, **live} if uuid else live
+            generation = grants.seed(alias, json.dumps({"claudeAiOauth": seeded}), replace=True, newer_only=True)
         aside = home / ".local" / "state" / "ccp-adopted"
         aside.mkdir(mode=0o700, parents=True, exist_ok=True)
         write_private_json(aside / f"{alias}-{time.strftime('%Y%m%dT%H%M%S')}.json", {"claudeAiOauth": live})
@@ -198,8 +222,6 @@ def adopt_live_login(grants, alias, home=None):
         write_private_json(credentials, doc)
         logging.warning(f"{alias}: took the live Claude login off this host"
                         + (f", stored as generation {generation}" if generation else ", the shared one was newer"))
-    config = home / ".claude.json"
-    data = json.loads(config.read_text()) if config.exists() else {}
     if data.pop("oauthAccount", None) is not None:
         write_private_json(config, data)
 
@@ -832,12 +854,8 @@ class AccountInject:
     def identity(self, alias):
         if self.grants is not None:
             self.token(alias)
-            return str(UUID(self.uuids[alias]))
-        from claude_swap.paths import get_backup_root
-
-        data = json.loads((get_backup_root() / "sequence.json").read_text())
-        account = data["accounts"][self.accounts[alias]]
-        return str(UUID(account["uuid"]))
+            return str(UUID(self.uuids.get(alias) or local_uuid(alias, self.accounts[alias])))
+        return str(UUID(cswap_uuid(self.accounts[alias])))
 
     def chrome_label(self, alias, device, fallback):
         try:

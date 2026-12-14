@@ -587,7 +587,7 @@ renewing 30 minutes early is impossible. Outages: `docs/devlog/claude_20261109-r
 `docs/devlog/claude_20261110-renew-expiring-live-login.md` (plain paths).
 With `CCP_GRANTS_DSN` set (opt-in, for primary + standby proxies), PostgreSQL owns every Claude login instead
 of cswap, setup-tokens included, and nothing on the request path imports claude-swap (its own refresh POST is
-`account_grants.default_refresh`; the Chrome identity is the login's `accountUuid`): a committed lease on generation G before any refresh POST, an encrypted local journal of G+1, and
+`account_grants.default_refresh`; the Chrome identity is the login's `accountUuid`, else `~/.claude.json` or cswap's `sequence.json`): a committed lease on generation G before any refresh POST, an encrypted local journal of G+1, and
 adoption of the host's live login into the table (`adopt_live_login`, run off the event loop on reloads).
 `CCP_AFFINITY_DSN` (separate opt-in) shares session-to-account affinity across proxies; see
 `docs/postgres-affinity.md` (plain path). In every mode a login fetch runs on `FETCHER`, never on the event
@@ -603,7 +603,8 @@ computer-use approvals terminal-only are in
 `docs/devlog/claude_20261018-personal-full-login-live-checks.md` (plain path).
 
 The main client profile links every `~/.claude` entry except `NEVER_SHARED` (`share_user_config`, the same
-items cswap's share-all linked; no claude-swap import) and mirrors `~/.claude.json` preferences, `mcpServers`
+items cswap's share-all linked; no claude-swap import; profile history merges only while no session runs
+in it, a duplicate transcript is set aside, and a sharing error is printed, never fatal) and mirrors `~/.claude.json` preferences, `mcpServers`
 included (`update_account_metadata`; account caches stay per profile); hooks run.
 See `docs/devlog/claude_20261019-launcher-shares-user-config.md` (plain path).
 
