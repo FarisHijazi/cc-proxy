@@ -585,8 +585,9 @@ its own locks. Nothing else on the proxy host renews it. cswap's `_fetch_active_
 whose lineage the stale slot backup cannot vouch for, and Claude Code refreshes only within 5 minutes of expiry, so
 renewing 30 minutes early is impossible. Outages: `docs/devlog/claude_20261109-renew-rejected-login.md` and
 `docs/devlog/claude_20261110-renew-expiring-live-login.md` (plain paths).
-With `CCP_GRANTS_DSN` set (opt-in, for primary + standby proxies), PostgreSQL owns every Claude grant instead
-of cswap: a committed lease on generation G before any refresh POST, an encrypted local journal of G+1, and
+With `CCP_GRANTS_DSN` set (opt-in, for primary + standby proxies), PostgreSQL owns every Claude login instead
+of cswap, setup-tokens included, and nothing on the request path imports claude-swap (its own refresh POST is
+`account_grants.default_refresh`; the Chrome identity is the login's `accountUuid`): a committed lease on generation G before any refresh POST, an encrypted local journal of G+1, and
 adoption of the host's live login into the table (`adopt_live_login`, run off the event loop on reloads).
 `CCP_AFFINITY_DSN` (separate opt-in) shares session-to-account affinity across proxies; see
 `docs/postgres-affinity.md` (plain path). In every mode a login fetch runs on `FETCHER`, never on the event
@@ -601,8 +602,9 @@ Live computer-use and real two-account Chrome checks, the `computer-use` flag ga
 computer-use approvals terminal-only are in
 `docs/devlog/claude_20261018-personal-full-login-live-checks.md` (plain path).
 
-The main client profile shares `~/.claude` through cswap's share-all mirroring and
-mirrors `~/.claude.json` preferences (account caches stay per profile); hooks run.
+The main client profile links every `~/.claude` entry except `NEVER_SHARED` (`share_user_config`, the same
+items cswap's share-all linked; no claude-swap import) and mirrors `~/.claude.json` preferences, `mcpServers`
+included (`update_account_metadata`; account caches stay per profile); hooks run.
 See `docs/devlog/claude_20261019-launcher-shares-user-config.md` (plain path).
 
 `--serve` runs the proxy for other machines with logins injected from that box's cswap
@@ -711,7 +713,7 @@ on `account_ui.py`). Remote Control traffic never carries the Claude session id,
 measured wrong live; the exact key is the reply `msg_…` id that a worker event relays and the inference response
 recorded.
 cswap slots may hold `claude setup-token`s (no `expiresAt`, no refresh, inference scope only): `slot_token()` uses them
-as-is for both the active login and backup slots; they cannot answer usage/profile, so the dashboard reads their usage
+as-is for both the active login and backup slots (in grants mode they live in the table instead); they cannot answer usage/profile, so the dashboard reads their usage
 from recorded reply headers. Active/backup parity and the overnight fallback diagnosis are recorded in
 `docs/devlog/claude_20261029-overnight-fallback-forensics.md` (plain path).
 

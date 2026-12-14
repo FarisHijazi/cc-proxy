@@ -736,3 +736,36 @@ def test_a_refresh_that_raises_releases_the_lease(db):
     with pytest.raises(module.GrantsUnavailable, match="could not be renewed"):
         a.token("a")
     assert row(namespace)[1:] == (1, "ok", None), "transient: lease released, still in service"
+
+
+def test_seed_from_and_export_to_a_login_folder(db, monkeypatch, tmp_path, capsys):
+    host, provider, namespace, dsn = db
+    monkeypatch.setenv("CCP_GRANTS_DSN", dsn)
+    monkeypatch.setenv("CCP_GRANTS_NAMESPACE", namespace)
+    monkeypatch.setenv("CCP_GRANTS_KEY_FILE", str(key_file(tmp_path)))
+    monkeypatch.setitem(sys.modules, "claude_swap", None)
+    source = tmp_path / "login"
+    source.mkdir()
+    (source / ".credentials.json").write_text(provider.issue(1))
+    run_script("account_grants_seed.py", monkeypatch, str(source), "a", "--dir")
+    assert "refresh-" not in capsys.readouterr().out and row(namespace)[1:3] == (1, "ok")
+    a = host("a")
+    assert a.token("a")[0] == "access-new1"
+    out = tmp_path / "back"
+    run_script("account_grants_export.py", monkeypatch, "a", str(out), "--dir")
+    assert "refresh-" not in capsys.readouterr().out and row(namespace)[1:3] == (2, "exported")
+    exported = json.loads((out / ".credentials.json").read_text())["claudeAiOauth"]
+    assert exported["refreshToken"] == "refresh-new1" and (out / ".credentials.json").stat().st_mode & 0o077 == 0
+    with pytest.raises(SystemExit, match="exists"):
+        run_script("account_grants_export.py", monkeypatch, "a", str(out), "--dir")
+
+
+def test_a_setup_token_is_seeded_served_and_dead_once_rejected(db):
+    host, _, namespace, _ = db
+    posts = []
+    a = host("a", refresh=lambda credentials: module._grants["default_refresh"](credentials, post=posts.append))
+    a.seed("a", json.dumps({"claudeAiOauth": {"accessToken": "setup"}}))
+    assert a.token("a")[0] == "setup"
+    with pytest.raises(module.GrantsUnavailable, match="needs a new login"):
+        a.token("a", stale="setup")
+    assert row(namespace)[2] == "needs-reconcile" and posts == []

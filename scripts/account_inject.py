@@ -2,9 +2,9 @@
 
 Clients carry `Bearer proxy-account-<alias>`; this proxy holds the logins. A
 real token passes through untouched, so a client's own login still works.
-cswap owns every grant: the live default login is renewed by running Claude Code
-itself (`renew_live_login`), any other slot through cswap's `consume_backup_grant`.
-With `CCP_GRANTS_DSN` set, PostgreSQL owns every grant instead (account_grants.py).
+Without `CCP_GRANTS_DSN`, cswap owns every grant: the live default login is renewed by running
+Claude Code itself (`renew_live_login`), any other slot through cswap's `consume_backup_grant`.
+With it set, PostgreSQL owns every login instead (account_grants.py) and nothing here imports cswap.
 """
 
 import asyncio
@@ -164,31 +164,14 @@ def renew(slot, stale):
 
 
 def live_login():
-    """(slot, email) of this host's live default Claude login, read from ~/.claude.json, never its token."""
-    from claude_swap.switcher import ClaudeAccountSwitcher
+    """(None, email) of this host's live default Claude login, read from ~/.claude.json, never its token.
 
-    switcher = ClaudeAccountSwitcher()
-    identity = switcher._get_current_account()
-    return switcher.current_account_number(), identity[0] if identity else None
-
-
-def setup_token_slot(slot):
-    """A `claude setup-token` login has no refresh grant, so every host may hold a copy of it."""
-    from claude_swap import oauth
-    from claude_swap.switcher import ClaudeAccountSwitcher
-
-    switcher = ClaudeAccountSwitcher()
-    email = switcher._get_sequence_data()["accounts"][slot]["email"]
-    raw, _ = switcher._read_account_credentials_ex(slot, email)
-    token = oauth.extract_oauth_data(raw) or {}
-    return bool(token.get("accessToken")) and "expiresAt" not in token and not token.get("refreshToken")
-
-
-def copyable(slot):
+    The slot is None: shared mode has no cswap; aliases are emails."""
     try:
-        return setup_token_slot(slot)
-    except Exception:  # noqa: BLE001 - an unreadable slot is treated as a rotating grant
-        return False
+        account = json.loads((Path.home() / ".claude.json").read_text()).get("oauthAccount") or {}
+    except (OSError, ValueError):
+        account = {}
+    return None, account.get("emailAddress")
 
 
 def adopt_live_login(grants, alias, home=None):
@@ -202,6 +185,8 @@ def adopt_live_login(grants, alias, home=None):
     credentials = home / ".claude" / ".credentials.json"
     doc = json.loads(credentials.read_text()) if credentials.exists() else {}
     live = doc.get("claudeAiOauth")
+    if _grants["setup_token"](live):
+        return
     if live:
         generation = None
         if live.get("refreshToken"):
@@ -409,7 +394,7 @@ class AccountInject:
             self.affinity_slots = threading.BoundedSemaphore(AFFINITY_MAX_PENDING)
             self.affinity_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="account-affinity")
             self.requestheaders = self.shared_requestheaders
-        self.grants, self.stale, self.copyable = None, {}, set()
+        self.grants, self.stale, self.uuids = None, {}, {}
         grants = [os.environ.get(n) for n in ("CCP_GRANTS_DSN", "CCP_GRANTS_NAMESPACE", "CCP_GRANTS_KEY_FILE")]
         if any(v is not None for v in grants):
             dsn, namespace, key_file = grants
@@ -457,12 +442,8 @@ class AccountInject:
         data = json.loads(path.read_text())
         accounts = {a: str(s) for a, s in data["accounts"].items()}
         if self.grants is not None:
-            # Setup-tokens never rotate: they stay in cswap; only rotating grants are shared.
-            self.copyable = {alias for alias, account_slot in accounts.items() if copyable(account_slot)}
             slot, email = live_login()
             for alias, account_slot in accounts.items():
-                if alias in self.copyable:
-                    continue
                 if account_slot == slot or email and alias.lower() == email.lower():
                     try:
                         adopt_live_login(self.grants, alias)
@@ -627,10 +608,10 @@ class AccountInject:
             raise StillFetching(f"login for {alias} is still being fetched")
         if future is not None and future.exception() is not None and time.time() < future.failed_at + FETCH_RETRY_S:
             raise error(f"login for {alias} is unavailable")
-        if self.grants is None or alias in self.copyable:
+        if self.grants is None:
             future = self.fetching[alias] = FETCHER.submit(slot_token, self.accounts[alias])
         else:
-            future = self.fetching[alias] = FETCHER.submit(self.grants.token, alias, self.stale.pop(alias, None))
+            future = self.fetching[alias] = FETCHER.submit(self.shared_token, alias, self.stale.pop(alias, None))
         future.failed_at = float("inf")
         epoch = self.epoch.get(alias, 0)
 
@@ -832,8 +813,6 @@ class AccountInject:
 
     def renew(self, alias, stale):
         if self.grants is not None:
-            if alias in self.copyable:
-                return  # a setup-token has nothing to renew
             # The next fetch refreshes under the shared lease; expiry needs no hint.
             if stale and time.time() - self.renewed.get(alias, 0) >= RENEW_EVERY_S:
                 self.renewed[alias], self.stale[alias] = time.time(), stale
@@ -844,7 +823,16 @@ class AccountInject:
         self.renewed[alias] = now
         threading.Thread(target=renew_in_background, args=(self.accounts[alias], stale), daemon=True).start()
 
+    def shared_token(self, alias, stale):
+        credentials = self.grants.current(alias, stale)
+        self.uuids[alias] = json.loads(credentials)["claudeAiOauth"].get("accountUuid")
+        login = self.grants.parse(credentials)
+        return login.access, login.expires
+
     def identity(self, alias):
+        if self.grants is not None:
+            self.token(alias)
+            return str(UUID(self.uuids[alias]))
         from claude_swap.paths import get_backup_root
 
         data = json.loads((get_backup_root() / "sequence.json").read_text())

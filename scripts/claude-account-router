@@ -171,22 +171,59 @@ def update_account_metadata(path, source):
     os.replace(handle.name, path)
 
 
-def share_user_config(config):
-    """Link ~/.claude into the client profile exactly as `cswap env` does."""
-    from claude_swap.session import HISTORY_ITEMS, SessionManager, share_all_items
-    from claude_swap.switcher import ClaudeAccountSwitcher
+# Per profile by nature: the login, the config Claude rewrites atomically, per-instance and telemetry state.
+NEVER_SHARED = {".credentials.json", ".claude.json", "sessions", "ide", "statsig", "backups", ".DS_Store"}
+HISTORY_ITEMS = ("projects", "history.jsonl")
 
-    # cswap never replaces a real entry; this profile is ours, so set aside the
-    # copies Claude made before sharing (cswap merges history itself).
+
+def merge_history(source, item):
+    """Move a profile's own history into ~/.claude: missing transcripts move, new history lines append."""
+    if item.is_dir():
+        for path in sorted(item.rglob("*")):
+            target = source / path.relative_to(item)
+            if path.is_file() and not target.exists():
+                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                shutil.move(path, target)
+        shutil.rmtree(item)
+        return
+    seen = set(source.read_text().splitlines()) if source.exists() else set()
+    lines = [line for line in item.read_text().splitlines() if line and line not in seen]
+    if lines:
+        with os.fdopen(os.open(source, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600), "a") as handle:
+            handle.write("\n".join(lines) + "\n")
+    item.unlink()
+
+
+def share_user_config(config):
+    """Link every ~/.claude entry but the per-profile ones into the client profile.
+
+    Copies Claude made in the profile before sharing are set aside; its own history is merged."""
+    home = Path.home() / ".claude"
     aside = config.parent / f"pre-share-{int(time.time())}"
-    for name in share_all_items(Path.home() / ".claude"):
-        item = config / name
-        if name not in HISTORY_ITEMS and item.exists() and not item.is_symlink():
-            aside.mkdir(mode=0o700, exist_ok=True)
-            item.rename(aside / name)
-    SessionManager(ClaudeAccountSwitcher())._sync_sharing(
-        config, share=True, share_all=True
-    )
+    home.mkdir(mode=0o700, exist_ok=True)
+    for name in dict.fromkeys([*sorted(os.listdir(home)), *HISTORY_ITEMS]):
+        if name in NEVER_SHARED or name.startswith(".cswap-"):
+            continue
+        source, item = home / name, config / name
+        if item.exists() and not item.is_symlink():
+            if name in HISTORY_ITEMS:
+                merge_history(source, item)
+            else:
+                aside.mkdir(mode=0o700, exist_ok=True)
+                item.rename(aside / name)
+        if name in HISTORY_ITEMS and not source.exists():
+            source.touch(mode=0o600) if name.endswith(".jsonl") else source.mkdir(mode=0o700)
+        if not source.exists():
+            continue
+        target = source.resolve() if source.is_symlink() else source
+        if item.is_symlink():
+            if item.readlink() == target:
+                continue
+            item.unlink()
+        item.symlink_to(target)
+    for item in config.iterdir():
+        if item.is_symlink() and not item.exists():
+            item.unlink()
 
 
 def write_access_token(destination, oauth):
