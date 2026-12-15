@@ -82,6 +82,21 @@ first non-engine chunk; tool time between steps is excluded; subagents ignored).
 Do not consume the inference stream, change prompts/transcripts, or add another
 metadata listener/registry/poller. Read the Mod README for correlation boundaries.
 
+## Glue router (`glue/`, strangler replacement for the Rust router)
+
+`glue/` is a Go drop-in for `claude-codex serve` (same `serve --no-monitor --port N`, pool/policy/session-model
+headers, `x-claude-codex-served-by`, `/healthz`). It starts the Rust router (`CCP_GLUE_RUST_BIN`, default
+`claude-codex-fork`) on a loopback port, supervises it, and forwards every request it does not serve itself, byte
+for byte. `CCP_GLUE_NATIVE` (comma list, default empty = pure forwarder) names the backends it serves: `anthropic`
+(byte-exact passthrough), `codex` and the OpenAI vendor rows (through an unmodified CLIProxyAPI, pinned in
+`glue/go.mod`, on its own loopback port), `zai`/`minimax`/`deepseek` (own small relay keeping the `ccp:<vendor>:v1:`
+markers). A request is native only when every target of its chain is native; anything else (Console keys and
+budgets, `on_refusal`, thread deltas, documents, session-model overrides, Codex ids CLIProxyAPI does not list,
+unknown chain targets, inbound auth or auto-review configured) goes to Rust whole. Rollback of one backend = drop
+it from `CCP_GLUE_NATIVE`. The three CLIProxyAPI internals it relies on are listed at the top of `glue/cpa.go`;
+startup fails if they break. CLIProxyAPI still makes two version lookups at start (antigravity, Grok CLI on npm).
+Build and test: `cd glue && go vet ./... && go test ./...` (CI job `glue`). Delete Rust code only after a backend's cutover.
+
 ## The constraint that drives everything
 
 **No paid API keys.** Every backend runs on a login that already exists: the
