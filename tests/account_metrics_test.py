@@ -125,6 +125,22 @@ def test_live_gauges_and_stale_snapshot_is_unknown(db):
     assert value(stale, "cc_proxy_inflight", account="a@example.com", model="claude-opus-5-5") is None
 
 
+def test_recorder_lag_queue_drops_and_wal_size(tmp_path):
+    db = sqlite3.connect(tmp_path / "traffic.sqlite3", isolation_level=None)
+    db.execute("PRAGMA journal_mode=WAL")
+    db.executescript(traffic["SCHEMA"])
+    flow(db, "late", 30)  # rowid order is end order: a later row can have started earlier
+    flow(db, "1", 90)
+    db.execute("INSERT OR REPLACE INTO live VALUES ('now', ?, ?)",
+               (NOW - 2, json.dumps({"connections": [], "inflight": [], "dropped": 7, "queued": 5000})))
+    m = samples(Metrics().scrape(db, NOW))
+    assert value(m, "cc_proxy_recorder_newest_flow_timestamp_seconds") == NOW - 30
+    assert value(m, "cc_proxy_recorder_queued") == 5000
+    assert value(m, "cc_proxy_recorder_dropped_total") == 7
+    wal = (tmp_path / "traffic.sqlite3-wal").stat().st_size
+    assert wal > 0 and value(m, "cc_proxy_traffic_wal_bytes") == wal
+
+
 def test_idle_pairs_read_zero_in_flight(db):
     flow(db, "1", 60)
     live(db, NOW)

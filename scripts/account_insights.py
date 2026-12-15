@@ -45,7 +45,7 @@ def live_snapshot(db, now):
     if not row or now - row[0] > LIVE_STALE_S:
         return None
     return {"at": row[0], "connections": body.get("connections", []), "inflight": body.get("inflight", []),
-            "dropped": body.get("dropped")}
+            "dropped": body.get("dropped"), "queued": body.get("queued")}
 
 
 def empty():
