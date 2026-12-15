@@ -49,7 +49,6 @@ async function open(browser, size, { defaults = DEFAULTS, failFirst = false, sta
       return json(state());
     }
     if (url.pathname === "/api/state") { if (stall) return; if (failures-- > 0) return json({ error: "boom" }, 500); return json(state()); }
-    if (url.pathname === "/api/stats") return json({ total: 0, errors: 0, series: {}, by_account: {}, by_host: {}, by_model: {} });
     if (url.pathname === "/api/sessions") return json({ days: 7, limit: 50, traffic_db: false, sessions: [] });
     return json({ rows: [] });
   });
@@ -68,12 +67,12 @@ try {
     assert.match(await page.locator('#accounts').innerText(), /Loading spend/);
     assert.match(await page.locator('#accounts').innerText(), /Max budget \$180\.00/);
     assert.equal(await page.locator('#accounts input[data-alias="console"]').isEnabled(), true);
-    assert(!seen.some(p => ["/api/usage", "/api/sessions", "/api/traffic", "/api/stats"].includes(p)), "hidden views must not scan on startup");
+    assert(!seen.some(p => ["/api/usage", "/api/sessions", "/api/traffic"].includes(p)), "hidden views must not scan on startup");
     settle();
     await page.locator('#refresh').click();
     await page.locator('#models article').first().waitFor();
     assert.match(await page.locator('#accounts').innerText(), /\$12\.50/);
-    assert(!seen.some(p => ["/api/usage", "/api/sessions", "/api/traffic", "/api/stats"].includes(p)), "refresh only loads the selected view");
+    assert(!seen.some(p => ["/api/usage", "/api/sessions", "/api/traffic"].includes(p)), "refresh only loads the selected view");
     await close(); console.log("ok progressive controls and lazy views");
   }
   { // desktop: views, keyboard, editing
@@ -82,7 +81,7 @@ try {
     assert.equal(await page.locator("#models article").count(), 2, "starts from the full effective groups");
     assert.equal(await page.locator('[data-view]:not([hidden])').count(), 1, "exactly one view shows");
     assert.equal(await page.locator('.side a[aria-current="page"]').innerText(), "Models");
-    for (const [name, selector] of [["Overview", "#stats"], ["Accounts", "#accounts"], ["Routing", "#chains"], ["Sessions", "#sessions"], ["Requests", "#traffic"], ["Models", "#models"]]) {
+    for (const [name, selector] of [["Usage", "#usage-total"], ["Accounts", "#accounts"], ["Routing", "#chains"], ["Sessions", "#sessions"], ["Requests", "#traffic"], ["Models", "#models"]]) {
       await page.locator(".side a", { hasText: name }).click();
       await page.locator(selector).waitFor({ state: "visible" });
       assert.equal(await page.locator("[data-view]:not([hidden])").count(), 1);
@@ -93,7 +92,7 @@ try {
     await page.locator("#chains").waitFor({ state: "visible" });
     assert.match(page.url(), /#routing$/, "keyboard activation navigates");
     await page.goto("http://dash.test/#nonsense"); await page.reload();
-    assert.equal(await page.locator("#view-title").innerText(), "Overview", "unknown hash falls back to Overview");
+    assert.equal(await page.locator("#view-title").innerText(), "Accounts", "unknown hash falls back to Accounts");
     await page.goto("http://dash.test/#models"); await page.reload();
     await page.locator("#models article").first().waitFor();
 
@@ -182,7 +181,7 @@ try {
     await page.locator(".side a", { hasText: "Accounts" }).click();
     await page.locator("#accounts").waitFor({ state: "visible" });
     assert.equal(await page.locator("#nav-list").isVisible(), false, "choosing a view closes the menu");
-    for (const v of ["overview", "routing", "models", "sessions", "requests"]) {
+    for (const v of ["accounts", "routing", "models", "sessions", "requests"]) {
       await page.goto(`http://dash.test/#${v}`); await page.reload();
       assert.equal(await noPageScroll(page), true, `${v}: no horizontal page scroll`);
     }

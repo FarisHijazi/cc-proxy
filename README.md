@@ -291,7 +291,8 @@ dashboard cookies, and never retries actions. It streams SSE as it arrives. Omit
 caller-selected upstreams and redirects are not followed. Authorization discovery's
 redirect is passed to the client so it can fetch the issuer's metadata directly.
 
-The sidebar separates Overview, Accounts, Routing, Models, Sessions, and Requests.
+The sidebar separates Accounts, Routing, Models, Usage, API keys, Sessions, and Requests. Live load, speed
+and per-model health are in the Grafana dashboard built on `/metrics`.
 It uses locally bundled Pico CSS, with no frontend build or CDN requirement. The mobile menu
 keeps the same views available. Models edits the equivalent-model groups used by fallback
 and session-provider selection. Unsaved edits survive refresh and rejected saves.
