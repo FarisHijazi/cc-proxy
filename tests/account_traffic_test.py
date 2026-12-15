@@ -264,7 +264,6 @@ def test_each_flow_commits_once_without_fsync_and_a_failed_row_leaves_no_blobs(t
     def tokens(body):
         if fail.pop():
             raise ValueError("bad reply")
-        return None
 
     monkeypatch.setattr(module, "reply_tokens", tokens)
     for text in ("dropped", "kept"):
