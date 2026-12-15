@@ -628,7 +628,11 @@ plain data into a bounded queue; its writer thread owns SQLite and drops rows wh
 one 256-row rowid batch per flow or idle tick, with fixed sweep cutoff/upper bounds and autocommit
 between batches; never scan whole retention tables before recording the first flow. Writing inline
 stalled Remote Control for every machine once the DB reached 18 GB
-(`docs/devlog/claude_20261112-traffic-writer-off-event-loop.md`, plain path).
+(`docs/devlog/claude_20261112-traffic-writer-off-event-loop.md`, plain path). Each writer job is ONE
+transaction on a `synchronous=NORMAL` connection: autocommit with the default FULL fsynced every blob upsert
+(~76 per flow), and on ftower's VM disk the writer fell to 0.17 flows/s and dropped most flows (2026-12-15).
+`/metrics` exposes `cc_proxy_recorder_newest_flow_timestamp_seconds`, `_queued`, `_dropped_total` and
+`cc_proxy_traffic_wal_bytes`; `cc_proxy_recorder_up` stays 1 while the recorder drops.
 Each model-call row also stores `input_tokens` (cache writes included)/`cache_read_tokens`/`output_tokens`/`cache_write_tokens`/`cache_write_1h_tokens` from the reply (parser:
 `account_providers.reply_tokens`; NULL = the reply reported none, never zero). `claude-traffic backfill-tokens`
 fills older rows. `account_providers.reply_stop` records only structured `stop_reason` and, for refusals, `stop_details.category`;

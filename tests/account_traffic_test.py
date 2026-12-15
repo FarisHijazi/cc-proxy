@@ -257,6 +257,34 @@ def test_repeated_conversation_parts_are_stored_once_and_restored(tmp_path):
     assert reader["restored"](db, stored)["system"] == SYSTEM
 
 
+def test_each_flow_commits_once_without_fsync_and_a_failed_row_leaves_no_blobs(tmp_path, monkeypatch):
+    traffic = recorder(tmp_path)
+    fail = [True]
+
+    def tokens(body):
+        if fail.pop():
+            raise ValueError("bad reply")
+        return None
+
+    monkeypatch.setattr(module, "reply_tokens", tokens)
+    for text in ("dropped", "kept"):
+        flow = inference_flow()
+        flow.request.content = json.dumps({"model": "m", "system": SYSTEM,
+                                           "messages": [{"role": "user", "content": text}]}).encode()
+        traffic.requestheaders(flow)
+        flow.response = http.Response.make(200, b"{}")
+        traffic.response(flow)
+        traffic.flush()
+        fail.append(False)
+    synchronous = []
+    traffic.enqueue(traffic.path, lambda: synchronous.append(traffic.db.execute("PRAGMA synchronous").fetchone()[0]))
+    traffic.flush()
+    assert synchronous == [1]  # NORMAL: WAL commits skip fsync
+    db = sqlite3.connect(tmp_path / "traffic.sqlite3")
+    assert db.execute("SELECT count(*) FROM flows").fetchone()[0] == 1
+    assert db.execute("SELECT count(*) FROM blobs").fetchone()[0] == 2  # system + "kept"; "dropped" rolled back
+
+
 def test_rows_and_unused_blobs_older_than_traffic_days_are_dropped(tmp_path, monkeypatch):
     traffic = module.TrafficDB(lambda: str(tmp_path / "traffic.sqlite3"), lambda: 30)
     now = [1_000_000_000.0]
