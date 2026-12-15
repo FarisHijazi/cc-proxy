@@ -92,6 +92,43 @@ func backendOf(model string) string {
 	return ""
 }
 
+// Rust-only model ids, mirrored from registry.rs so the glue can name the backend a chain target runs on.
+var (
+	kimiModels = []string{"kimi-for-coding", "kimi-for-coding-highspeed", "k3", "k3-256k", "k3.1-pro", "k3.1-pro-highspeed",
+		"kimi-k3", "kimi-k3-256k", "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed"}
+	grokModels  = []string{"grok-composer-2.5-fast", "grok-4.5", "grok-4.6", "grok-4.7"}
+	codexFamily = []string{"astra", "sol", "luna", "terra"}
+)
+
+// familyOf is registry::provider_for_model's answer by name: the backend (Rust's provider name) a routed
+// id runs on, or "" when the glue cannot tell, which leaves the whole request to Rust.
+func familyOf(model string) string {
+	if b := backendOf(model); b != "" {
+		return b
+	}
+	base, _, _ := strings.Cut(model, "-")
+	switch {
+	case strings.HasPrefix(model, "cursor"):
+		return "cursor"
+	case model == "agy-api" || strings.HasPrefix(model, "agy-api:"):
+		return "agy-api"
+	case model == "agy" || model == "agy-agent" || strings.HasPrefix(model, "agy:") || strings.HasPrefix(model, "agy-agent:"):
+		return "agy"
+	case strings.HasPrefix(model, "gpt-") || slices.Contains(codexFamily, base):
+		return "codex"
+	case slices.Contains(kimiModels, model):
+		return "kimi"
+	case slices.Contains(grokModels, model):
+		return "grok"
+	case strings.HasPrefix(model, "gemini-"):
+		return "gemini"
+	}
+	if name, _, ok := strings.Cut(model, "/"); ok && slices.ContainsFunc(openAIVendors, func(v openAIVendor) bool { return v.name == name }) {
+		return name
+	}
+	return ""
+}
+
 type tier struct {
 	Name   string            `json:"name"`
 	Match  []string          `json:"match"`
@@ -215,8 +252,8 @@ var defaultChains = map[string][]string{
 }
 
 // providerTargets are fallback::provider_targets: names that mean "this tier on that backend".
-// Backend names that are also model ids (agy, agy-api, grok, local, cursor-cli) are not understood here.
-var providerTargets = []string{"anthropic", "codex", "cursor", "kimi", "gemini", "zai", "minimax", "deepseek",
+// Backend names that are also model ids (agy, agy-api, cursor-cli) are literal targets, as in Rust.
+var providerTargets = []string{"anthropic", "codex", "cursor", "gemini", "grok", "kimi", "local", "zai", "minimax", "deepseek",
 	"nvidia", "token-harbor", "zro", "kilo", "openrouter"}
 
 func accountCount(target string, accounts int) (int, bool) {
@@ -234,8 +271,9 @@ func accountCount(target string, accounts int) (int, bool) {
 	return n, true
 }
 
-// buildChain is fallback::chain. ok is false when a target is something only the Rust router understands.
-func buildChain(provider, model string, accounts int, p policy) (steps []step, ok bool) {
+// buildChain is fallback::chain. A literal target the glue cannot place is still a step: Rust serves it,
+// or skips it as unroutable, when the walk reaches it.
+func buildChain(provider, model string, accounts int, p policy) (steps []step) {
 	family := provider
 	if provider == "anthropic" {
 		family = "claude"
@@ -282,8 +320,6 @@ func buildChain(provider, model string, accounts int, p policy) (steps []step, o
 			continue
 		case slices.Contains(providerTargets, target):
 			continue
-		case backendOf(target) == "":
-			return nil, false
 		default:
 			substitute = target
 		}
@@ -295,7 +331,7 @@ func buildChain(provider, model string, accounts int, p policy) (steps []step, o
 			steps = append(steps, step{account: -1, model: substitute})
 		}
 	}
-	return steps, true
+	return steps
 }
 
 func hasKey(m map[string]string, k string) bool { _, ok := m[k]; return ok }

@@ -57,7 +57,9 @@ func okSSE(w http.ResponseWriter, _ *http.Request, _ []byte) {
 }
 
 func newGlue(t *testing.T, rust http.Handler, native ...string) *httptest.Server {
-	g := &glue{rust: rust, client: http.DefaultClient, native: map[string]bool{}, codex: func(string) bool { return false }}
+	rs := httptest.NewServer(rust)
+	t.Cleanup(rs.Close)
+	g := &glue{rust: rust, rustURL: rs.URL, client: http.DefaultClient, native: map[string]bool{}, codex: func(string) bool { return false }}
 	for _, n := range native {
 		g.native[n] = true
 	}
@@ -152,18 +154,18 @@ func TestChainCoolsAndFallsThrough(t *testing.T) {
 	}
 }
 
-func TestForwardToRustIsUnchanged(t *testing.T) {
+func TestWholeForwardToRustIsUnchanged(t *testing.T) {
 	rust := newRecorder(t, okSSE)
 	g := newGlue(t, rust.Config.Handler, "anthropic")
-	// kimi is not native; a Claude chain naming a Cursor model is not plannable; a Console key stays on Rust
-	cases := []struct{ body, pool, policy string }{
-		{`{"model":"kimi-k3.1-pro","messages":[]}`, pool("a1"), ""},
-		{`{"model":"claude-sonnet-4-6","messages":[]}`, pool("a1"), `{"chains":{"claude":["accounts","cursor:claude-opus-5"]}}`},
-		{`{"model":"claude-sonnet-4-6","messages":[]}`, `[{"alias":"k","api_key":"sk"}]`, ""},
-		{`{"model":"claude-sonnet-4-6","messages":[]}`, pool("a1"), `{"on_refusal":["gpt-5.5"]}`},
+	// kimi alone (no pool), a native document, a session model override and a model the glue cannot place stay whole on Rust
+	cases := []struct{ body, pool, extra string }{
+		{`{"model":"kimi-k3.1-pro","messages":[]}`, "", ""},
+		{`{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":[{"type":"document","source":{}}]}]}`, pool("a1"), ""},
+		{`{"model":"claude-sonnet-4-6","messages":[]}`, pool("a1"), "gpt-5.5"},
+		{`{"model":"mystery-model","messages":[]}`, pool("a1"), ""},
 	}
 	for i, c := range cases {
-		post(t, g.URL, c.body, map[string]string{poolHeader: c.pool, policyHeader: c.policy, "Authorization": "Bearer x"})
+		post(t, g.URL, c.body, map[string]string{poolHeader: c.pool, sessionModel: c.extra, "Authorization": "Bearer x"})
 		r := rust.seen[i]
 		if got := rust.bodies()[i]; got != c.body || r.Header.Get(poolHeader) != c.pool || r.Header.Get("Authorization") != "Bearer x" {
 			t.Fatalf("case %d: Rust got %q headers %v", i, got, r.Header)
@@ -173,6 +175,198 @@ func TestForwardToRustIsUnchanged(t *testing.T) {
 	post(t, g.URL, `{"model":"kimi-k3","messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"t","signature":"gAAAAx"},{"type":"text","text":"y"}]}]}`, nil)
 	if got := rust.bodies()[len(cases)]; strings.Contains(got, "gAAAA") {
 		t.Fatalf("forwarded body kept a CLIProxyAPI signature: %s", got)
+	}
+}
+
+// fakeRust answers a one-target forward the way fallback::dispatch does: answer(target, alias) gives the status,
+// 0 meaning Rust skipped the target (its synthetic 429, no served-by); a 2xx carries Rust's served-by.
+func fakeRust(t *testing.T, answer func(target, alias string) int) *recorder {
+	return newRecorder(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+		var pol struct{ Chains map[string][]string }
+		var members []poolAccount
+		_ = json.Unmarshal([]byte(r.Header.Get(policyHeader)), &pol)
+		_ = json.Unmarshal([]byte(r.Header.Get(poolHeader)), &members)
+		var target string
+		for _, c := range pol.Chains {
+			target = c[0]
+		}
+		alias := ""
+		if len(members) > 0 && members[0].Alias != "glue-sentinel" {
+			alias = members[0].Alias
+		}
+		status := answer(target, alias)
+		if status == 0 {
+			writeError(w, 429, "rate_limit_error", exhausted, nil)
+			return
+		}
+		if status < 300 {
+			who := target
+			if alias != "" {
+				who = alias
+			}
+			w.Header().Set(servedBy, who+"/"+target)
+			okSSE(w, r, body)
+			return
+		}
+		w.Header().Set("Retry-After", "120")
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"rate_limit_error","message":"upstream"}}`)
+	})
+}
+
+func anthropicUp(t *testing.T, failing ...string) *recorder {
+	up := newRecorder(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		for _, a := range failing {
+			if r.Header.Get("Authorization") == "Bearer tok-"+a {
+				w.Header().Set("Retry-After", "120")
+				w.WriteHeader(429)
+				_, _ = io.WriteString(w, `{"type":"error","error":{"type":"rate_limit_error","message":"limit"}}`)
+				return
+			}
+		}
+		okSSE(w, r, nil)
+	})
+	t.Setenv("CCP_ANTHROPIC_BASE_URL", up.URL)
+	return up
+}
+
+func TestForwardedTargetFailsThenNativeServes(t *testing.T) {
+	up := anthropicUp(t)
+	rust := fakeRust(t, func(string, string) int { return 429 })
+	g := newGlue(t, rust.Config.Handler, "anthropic")
+	h := map[string]string{poolHeader: pool("a1"), policyHeader: `{"chains":{"kimi":["kimi","accounts"]}}`}
+	body := `{"model":"kimi-k3.1-pro","messages":[]}`
+	for range 2 {
+		if resp := post(t, g.URL, body, h); resp.StatusCode != 200 || resp.Header.Get(servedBy) != "a1/claude-fable-5-1" {
+			t.Fatalf("status %d served-by %q", resp.StatusCode, resp.Header.Get(servedBy))
+		}
+	}
+	// Rust saw Kimi once, alone, with the sentinel after it; the glue then cooled Kimi and never asked again
+	if len(rust.seen) != 1 || len(up.seen) != 2 {
+		t.Fatalf("rust saw %d, anthropic %d", len(rust.seen), len(up.seen))
+	}
+	r := rust.seen[0]
+	if r.Header.Get(policyHeader) != `{"chains":{"kimi-k3.1-pro":["kimi","claude-opus-5-5"]},"on":{"rate_limit":true,"auth":true,"server_error":false,"model_unavailable":true}}` ||
+		r.Header.Get(poolHeader) != `[{"alias":"glue-sentinel","authorization":"\n"}]` || rust.bodies()[0] != body {
+		t.Fatalf("forward headers %v body %s", r.Header, rust.bodies()[0])
+	}
+}
+
+func TestNativeTargetFailsThenForwardedServes(t *testing.T) {
+	anthropicUp(t, "a1")
+	rust := fakeRust(t, func(string, string) int { return 200 })
+	g := newGlue(t, rust.Config.Handler, "anthropic")
+	h := map[string]string{poolHeader: pool("a1"), policyHeader: `{"chains":{"claude":["accounts","kimi-k3"]}}`}
+	resp := post(t, g.URL, `{"model":"claude-sonnet-4-6","messages":[]}`, h)
+	if resp.StatusCode != 200 || resp.Header.Get(servedBy) != "kimi-k3/kimi-k3" {
+		t.Fatalf("status %d served-by %q", resp.StatusCode, resp.Header.Get(servedBy))
+	}
+	// the last target goes alone: no sentinel, so Rust may wait out its provider's own retries as it would
+	if got := rust.seen[0].Header.Get(poolHeader); got != `[]` {
+		t.Fatalf("pool %s", got)
+	}
+}
+
+func TestRustCooldownIsASkip(t *testing.T) {
+	anthropicUp(t)
+	rust := fakeRust(t, func(string, string) int { return 0 })
+	g := newGlue(t, rust.Config.Handler, "anthropic")
+	h := map[string]string{poolHeader: pool("a1"), policyHeader: `{"chains":{"kimi":["kimi","accounts"]}}`}
+	for range 2 {
+		if resp := post(t, g.URL, `{"model":"kimi-k3.1-pro","messages":[]}`, h); resp.StatusCode != 200 || resp.Header.Get(servedBy) != "a1/claude-fable-5-1" {
+			t.Fatalf("status %d served-by %q", resp.StatusCode, resp.Header.Get(servedBy))
+		}
+	}
+	// Rust's own cooldown is never copied into the glue's: Kimi is asked again, and Rust decides again
+	if len(rust.seen) != 2 {
+		t.Fatalf("rust saw %d", len(rust.seen))
+	}
+}
+
+func TestExhaustedChainParity(t *testing.T) {
+	anthropicUp(t, "a1", "a2")
+	// every target refuses: the first quota answer wins over a later lack of model access, as in Rust
+	rust := fakeRust(t, func(string, string) int { return 400 })
+	g := newGlue(t, rust.Config.Handler, "anthropic")
+	h := map[string]string{poolHeader: pool("a1", "a2"), policyHeader: `{"chains":{"claude":["kimi-k3","accounts","glm-5.4"]}}`}
+	resp := post(t, g.URL, `{"model":"claude-sonnet-4-6","messages":[]}`, h)
+	out, _ := io.ReadAll(resp.Body)
+	// a weak answer from the last target is served, as Rust serves it
+	if resp.StatusCode != 400 || resp.Header.Get(servedBy) != "zai/glm-5.4" {
+		t.Fatalf("last weak: %d %q %s", resp.StatusCode, resp.Header.Get(servedBy), out)
+	}
+	// now every target is cooling or skipped: Rust's own exhaustion error
+	rust2 := fakeRust(t, func(string, string) int { return 0 })
+	g2 := newGlue(t, rust2.Config.Handler, "anthropic")
+	resp = post(t, g2.URL, `{"model":"claude-sonnet-4-6","messages":[]}`, map[string]string{poolHeader: pool("a1"), policyHeader: `{"chains":{"claude":["accounts","kimi-k3"]}}`})
+	out, _ = io.ReadAll(resp.Body)
+	if resp.StatusCode != 429 || resp.Header.Get("Retry-After") != "120" {
+		t.Fatalf("quota first: %d %v %s", resp.StatusCode, resp.Header, out)
+	}
+}
+
+func TestThreadDeltaStaysWithItsAccount(t *testing.T) {
+	anthropicUp(t, "a1")
+	rust := fakeRust(t, func(string, string) int { return 200 })
+	g := newGlue(t, rust.Config.Handler, "anthropic")
+	h := map[string]string{poolHeader: pool("a1", "a2"), policyHeader: accountsOnly}
+	resp := post(t, g.URL, `{"model":"claude-sonnet-4-6","thread":{"type":"continue"},"messages":[]}`, h)
+	out, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 400 || !strings.Contains(string(out), "thread_unsupported_request") || len(rust.seen) != 0 {
+		t.Fatalf("thread: %d %s", resp.StatusCode, out)
+	}
+}
+
+func TestConsoleKeyAndRefusalGoToRustPerTarget(t *testing.T) {
+	anthropicUp(t)
+	rust := fakeRust(t, func(_, alias string) int {
+		if alias == "k" {
+			return 429
+		}
+		return 200
+	})
+	g := newGlue(t, rust.Config.Handler, "anthropic")
+	keyed := `[{"alias":"k","api_key":"sk","primary":true},{"alias":"a1","authorization":"Bearer tok-a1"}]`
+	resp := post(t, g.URL, `{"model":"claude-sonnet-4-6","messages":[]}`, map[string]string{poolHeader: keyed, policyHeader: accountsOnly})
+	if resp.StatusCode != 200 || resp.Header.Get(servedBy) != "a1/claude-sonnet-4-6" {
+		t.Fatalf("status %d served-by %q", resp.StatusCode, resp.Header.Get(servedBy))
+	}
+	if got := rust.seen[0].Header.Get(poolHeader); got != `[{"alias":"k","api_key":"sk","primary":true},{"alias":"glue-sentinel","authorization":"\n"}]` {
+		t.Fatalf("key forward pool %s", got)
+	}
+	// on_refusal: each account goes to Rust alone, with the refusal models
+	post(t, g.URL, `{"model":"claude-sonnet-4-6","messages":[]}`, map[string]string{poolHeader: pool("a1"), policyHeader: `{"chains":{"claude":["accounts"]},"on_refusal":["glm-5.4"]}`})
+	if got := rust.seen[1].Header.Get(policyHeader); !strings.Contains(got, `"on_refusal":["glm-5.4"]`) || !strings.Contains(got, `["claude-sonnet-4-6"]`) {
+		t.Fatalf("refusal forward policy %s", got)
+	}
+	stats, _ := http.Get(g.URL + "/glue/stats")
+	b, _ := io.ReadAll(stats.Body)
+	if !strings.Contains(string(b), `"anthropic rust(console key)":1`) || !strings.Contains(string(b), `"anthropic rust(on_refusal)":1`) {
+		t.Fatalf("stats %s", b)
+	}
+}
+
+func TestVendorErrorMatchesRust(t *testing.T) {
+	for _, c := range []struct {
+		status          int
+		body, retry     string
+		want            int
+		wantRetry, kind string
+	}{
+		{402, `{"error":{"message":"Insufficient credits"}}`, "", 429, "60", "rate_limit_error"},
+		{429, `{}`, "7", 429, "7", "rate_limit_error"},
+		{404, `{"error":{"message":"No endpoints found for model x"}}`, "", 400, "", "invalid_request_error"},
+		{503, `{}`, "", 502, "", "api_error"},
+	} {
+		h := http.Header{}
+		if c.retry != "" {
+			h.Set("Retry-After", c.retry)
+		}
+		got := vendorError(&http.Response{StatusCode: c.status, Header: h, Body: io.NopCloser(strings.NewReader(c.body))})
+		b, _ := io.ReadAll(got.Body)
+		if got.StatusCode != c.want || got.Header.Get("Retry-After") != c.wantRetry || !strings.Contains(string(b), c.kind) {
+			t.Errorf("%d -> %d %q %s", c.status, got.StatusCode, got.Header.Get("Retry-After"), b)
+		}
 	}
 }
 
