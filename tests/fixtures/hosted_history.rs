@@ -58,9 +58,14 @@ pub fn emitted_histories() -> Vec<(&'static str, Value)> {
         json!({"type":"response.output_text.done"}),
     ];
     grok_events.extend(tool_events());
-    let grok =
-        grok::translate::accumulate::accumulate_response(&sse(grok_events), "msg_grok", "grok-4.5")
-            .unwrap();
+    let grok = grok::translate::accumulate::accumulate_response_with_options(
+        &sse(grok_events),
+        "msg_grok",
+        "grok-4.5",
+        None,
+        claude_codex::config::GrokSearchBlocks::Native,
+    )
+    .unwrap();
     for response in [&codex, &grok] {
         let content = response["content"].as_array().unwrap();
         assert!(

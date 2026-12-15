@@ -57,14 +57,6 @@ const WEBSOCKET_CONNECT_FORBIDDEN_COOLDOWN: Duration = Duration::from_secs(3);
 const WEBSOCKET_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const WEBSOCKET_KEEPALIVE_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
-// Terminal WebSocket event types that signal the request is done
-const TERMINAL_EVENTS: &[&str] = &[
-    "response.completed",
-    "response.incomplete",
-    "response.failed",
-    "error",
-];
-
 pub type CodexWebSocketEventReceiver =
     tokio::sync::mpsc::Receiver<Result<serde_json::Value, CodexError>>;
 
@@ -218,6 +210,7 @@ impl WebSocketProxyConfig {
             message: error.message,
             detail: None,
             retry_after: None,
+            usage_limit: None,
             origin: CodexErrorOrigin::WebSocketHandshake,
         })?;
         if !http_url.starts_with("https://") {
@@ -347,7 +340,7 @@ static WS_CONNECT_GATE: once_cell::sync::Lazy<WebSocketConnectGate> =
 #[allow(deprecated)] // Keep compatibility with the compiler pinned by flake.lock.
 fn next_monotonic_nonzero(sequence: &AtomicU64, label: &str) -> u64 {
     let previous = sequence
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
             value.checked_add(1)
         })
         .unwrap_or_else(|_| panic!("{label} sequence exhausted"));
@@ -688,10 +681,7 @@ fn encode_sse(text: &str) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 pub(super) fn is_terminal_event(payload: &serde_json::Value) -> bool {
-    match payload.get("type").and_then(|v| v.as_str()) {
-        Some(t) => TERMINAL_EVENTS.contains(&t),
-        None => false,
-    }
+    super::events::event_is_terminal(payload)
 }
 
 fn is_response_event(payload: &serde_json::Value) -> bool {
@@ -761,6 +751,7 @@ pub(super) async fn codex_websocket_request(
         message: e.message,
         detail: None,
         retry_after: None,
+        usage_limit: None,
         origin: CodexErrorOrigin::WebSocketHandshake,
     })?;
     let body_json = serde_json::to_string(body_value).unwrap_or_default();
@@ -848,6 +839,7 @@ pub(super) async fn codex_websocket_request(
                 message: format!("WebSocket send error: {error}"),
                 detail: None,
                 retry_after: None,
+                usage_limit: None,
                 origin: CodexErrorOrigin::WebSocket,
             }
         })?;
@@ -886,6 +878,7 @@ pub(super) async fn codex_websocket_request(
             message: "Previous response not found".to_string(),
             detail: Some("previous_response_not_found".to_string()),
             retry_after: None,
+            usage_limit: None,
             origin: CodexErrorOrigin::WebSocket,
         });
     }
@@ -986,6 +979,7 @@ pub(super) async fn prepare_codex_websocket(
         message: error.message,
         detail: None,
         retry_after: None,
+        usage_limit: None,
         origin: CodexErrorOrigin::WebSocketHandshake,
     })?;
     let requires_origin = continuation
@@ -1037,6 +1031,7 @@ fn pooled_validation_error(detail: String) -> CodexError {
         message: format!("WebSocket pooled connection validation failed: {detail}"),
         detail: None,
         retry_after: None,
+        usage_limit: None,
         origin: CodexErrorOrigin::WebSocketHandshake,
     }
 }
@@ -1074,7 +1069,19 @@ pub(super) fn start_codex_websocket_events(
             idle_timeout_ms,
         } = ready;
         let pool_owner = reservation_pool_owner(reservation.as_ref());
-        if let Err(error) = guard.send(Message::Text(body_json)).await {
+        let send_result = tokio::select! {
+            biased;
+            _ = tx.closed() => {
+                drop(guard);
+                if let Some(owner) = pool_owner {
+                    pool_remove_entry(owner, &entry);
+                }
+                socket_id_publisher.publish(None);
+                return;
+            }
+            result = guard.send(Message::Text(body_json)) => result,
+        };
+        if let Err(error) = send_result {
             drop(guard);
             if let Some(owner) = pool_owner {
                 pool_remove_entry(owner, &entry);
@@ -1086,6 +1093,7 @@ pub(super) fn start_codex_websocket_events(
                     message: format!("WebSocket send error: {error}"),
                     detail: None,
                     retry_after: None,
+                    usage_limit: None,
                     origin: CodexErrorOrigin::WebSocket,
                 }))
                 .await;
@@ -1135,6 +1143,7 @@ pub(super) async fn codex_websocket_event_stream(
         message: "Failed to serialize WebSocket request".to_string(),
         detail: Some(error.to_string()),
         retry_after: None,
+        usage_limit: None,
         origin: CodexErrorOrigin::WebSocketHandshake,
     })?;
     let ready = prepare_codex_websocket(
@@ -1163,16 +1172,35 @@ fn continuation_socket_missing_error() -> CodexError {
         message: "Previous response socket is no longer available".to_string(),
         detail: Some(WEBSOCKET_CONTINUATION_SOCKET_MISSING_DETAIL.to_string()),
         retry_after: None,
+        usage_limit: None,
         origin: CodexErrorOrigin::WebSocketHandshake,
     }
 }
 
 fn missing_terminal_error() -> CodexError {
+    missing_terminal_error_with_close(None)
+}
+
+fn missing_terminal_error_with_close(
+    close_frame: Option<&tokio_tungstenite::tungstenite::protocol::CloseFrame>,
+) -> CodexError {
+    let mut message =
+        "WebSocket connection closed before terminal Codex response event".to_string();
+    if let Some(frame) = close_frame {
+        let code: u16 = frame.code.into();
+        let reason = frame.reason.trim();
+        if reason.is_empty() {
+            message.push_str(&format!(" (code {code})"));
+        } else {
+            message.push_str(&format!(" (code {code}: {reason})"));
+        }
+    }
     CodexError {
         status: 0,
-        message: "WebSocket connection closed before terminal Codex response event".to_string(),
+        message,
         detail: Some(WEBSOCKET_MISSING_TERMINAL_DETAIL.to_string()),
         retry_after: None,
+        usage_limit: None,
         origin: CodexErrorOrigin::WebSocket,
     }
 }
@@ -1183,6 +1211,7 @@ fn response_start_timeout_error(timeout_ms: u64) -> CodexError {
         message: format!("WebSocket response start timeout after {timeout_ms}ms"),
         detail: Some(WEBSOCKET_RESPONSE_START_TIMEOUT_DETAIL.to_string()),
         retry_after: None,
+        usage_limit: None,
         origin: CodexErrorOrigin::WebSocket,
     }
 }
@@ -1300,6 +1329,7 @@ fn websocket_protocol_error(message: &str) -> CodexError {
         message: message.to_string(),
         detail: None,
         retry_after: None,
+        usage_limit: None,
         origin: CodexErrorOrigin::WebSocketHandshake,
     }
 }
@@ -1432,6 +1462,7 @@ fn reqwest_handshake_error(error: reqwest::Error) -> CodexError {
         message: message.to_string(),
         detail: proxy_tunnel_rejected.then(|| WEBSOCKET_PROXY_TUNNEL_REJECTED_DETAIL.to_string()),
         retry_after: None,
+        usage_limit: None,
         origin: CodexErrorOrigin::WebSocketHandshake,
     }
 }
@@ -1528,6 +1559,7 @@ fn tunnel_error(status: u16, retry_after: Option<String>) -> CodexError {
             Some(WEBSOCKET_PROXY_TUNNEL_REJECTED_DETAIL.to_string())
         },
         retry_after,
+        usage_limit: None,
         origin: CodexErrorOrigin::WebSocketHandshake,
     }
 }
@@ -1538,6 +1570,7 @@ fn invalid_tunnel_response(message: &str) -> CodexError {
         message: message.to_string(),
         detail: Some(WEBSOCKET_PROXY_TUNNEL_REJECTED_DETAIL.to_string()),
         retry_after: None,
+        usage_limit: None,
         origin: CodexErrorOrigin::WebSocketHandshake,
     }
 }
@@ -1603,6 +1636,7 @@ async fn establish_connect_tunnel(
         message: "WebSocket proxy tunnel request failed".to_string(),
         detail: None,
         retry_after: None,
+        usage_limit: None,
         origin: CodexErrorOrigin::WebSocketHandshake,
     })?;
 
@@ -1661,6 +1695,7 @@ async fn tls_connect(
             message: format!("WebSocket TLS connection to {peer} failed"),
             detail: None,
             retry_after: None,
+            usage_limit: None,
             origin: CodexErrorOrigin::WebSocketHandshake,
         })?;
     Ok(Box::new(stream))
@@ -1687,6 +1722,7 @@ async fn connect_to_http_proxy(
             message: "WebSocket proxy connection failed".to_string(),
             detail: None,
             retry_after: None,
+            usage_limit: None,
             origin: CodexErrorOrigin::WebSocketHandshake,
         })?;
     let stream: BoxedWebSocketIo = Box::new(stream);
@@ -1731,6 +1767,7 @@ fn tungstenite_handshake_error(error: tokio_tungstenite::tungstenite::Error) -> 
             message: format!("WebSocket upgrade rejected with status {status}"),
             detail: Some(GENERIC_HANDSHAKE_ERROR_DETAIL.to_string()),
             retry_after,
+            usage_limit: None,
             origin: CodexErrorOrigin::WebSocketHandshake,
         };
     }
@@ -1739,6 +1776,7 @@ fn tungstenite_handshake_error(error: tokio_tungstenite::tungstenite::Error) -> 
         message: "WebSocket upgrade request failed".to_string(),
         detail: None,
         retry_after: None,
+        usage_limit: None,
         origin: CodexErrorOrigin::WebSocketHandshake,
     }
 }
@@ -1812,6 +1850,7 @@ async fn connect_via_http_upgrade(
         message: error.message,
         detail: None,
         retry_after: None,
+        usage_limit: None,
         origin: CodexErrorOrigin::WebSocketHandshake,
     })?;
     let websocket_key = generate_key();
@@ -1850,6 +1889,7 @@ async fn connect_via_http_upgrade(
             message: format!("WebSocket upgrade rejected with status {status}"),
             detail: Some(detail),
             retry_after,
+            usage_limit: None,
             origin: CodexErrorOrigin::WebSocketHandshake,
         });
     }
@@ -2058,6 +2098,7 @@ where
                         message: format!("WebSocket idle timeout after {idle_timeout_ms}ms"),
                         detail: None,
                         retry_after: None,
+                        usage_limit: None,
                         origin: CodexErrorOrigin::WebSocket,
                     });
                 }
@@ -2082,6 +2123,7 @@ where
                         message: format!("WebSocket idle timeout after {idle_timeout_ms}ms"),
                         detail: None,
                         retry_after: None,
+                        usage_limit: None,
                         origin: CodexErrorOrigin::WebSocket,
                     }
                 } else {
@@ -2095,6 +2137,7 @@ where
                     message: format!("WebSocket keepalive error: {error}"),
                     detail: Some(WEBSOCKET_KEEPALIVE_FAILURE_DETAIL.to_string()),
                     retry_after: None,
+                    usage_limit: None,
                     origin: CodexErrorOrigin::WebSocket,
                 });
             }
@@ -2153,6 +2196,7 @@ where
                     message: "WebSocket binary frames not supported".to_string(),
                     detail: None,
                     retry_after: None,
+                    usage_limit: None,
                     origin: CodexErrorOrigin::WebSocket,
                 });
             }
@@ -2168,9 +2212,12 @@ where
                 // Raw frame passthrough - continue
                 continue;
             }
-            Some(Ok(Message::Close(_))) => {
+            Some(Ok(Message::Close(frame))) => {
                 // Connection closed - invalidate pool
                 invalidate_pool_owner(pool_owner, pool_entry);
+                if frame.is_some() {
+                    return Err(missing_terminal_error_with_close(frame.as_ref()));
+                }
                 break;
             }
             Some(Err(e)) => {
@@ -2181,6 +2228,7 @@ where
                     message: format!("WebSocket stream error: {e}"),
                     detail: None,
                     retry_after: None,
+                    usage_limit: None,
                     origin: CodexErrorOrigin::WebSocket,
                 });
             }
@@ -2230,6 +2278,7 @@ where
                             message: format!("WebSocket idle timeout after {idle_timeout_ms}ms"),
                             detail: None,
                             retry_after: None,
+                            usage_limit: None,
                             origin: CodexErrorOrigin::WebSocket,
                         }
                     } else {
@@ -2255,6 +2304,7 @@ where
                             message: format!("WebSocket idle timeout after {idle_timeout_ms}ms"),
                             detail: None,
                             retry_after: None,
+                            usage_limit: None,
                             origin: CodexErrorOrigin::WebSocket,
                         }
                     } else {
@@ -2268,6 +2318,7 @@ where
                         message: format!("WebSocket keepalive error: {error}"),
                         detail: None,
                         retry_after: None,
+                        usage_limit: None,
                         origin: CodexErrorOrigin::WebSocket,
                     }));
                     break;
@@ -2314,6 +2365,7 @@ where
                             message: "Previous response not found".to_string(),
                             detail: Some("previous_response_not_found".to_string()),
                             retry_after: None,
+                            usage_limit: None,
                             origin: CodexErrorOrigin::WebSocket,
                         }));
                     } else {
@@ -2334,6 +2386,7 @@ where
                     message: "WebSocket binary frames not supported".to_string(),
                     detail: None,
                     retry_after: None,
+                    usage_limit: None,
                     origin: CodexErrorOrigin::WebSocket,
                 }));
                 break;
@@ -2342,7 +2395,11 @@ where
                 let _ = ws.send(Message::Pong(data)).await;
             }
             Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {}
-            Some(Ok(Message::Close(_))) | None => {
+            Some(Ok(Message::Close(frame))) => {
+                terminal_item = Some(Err(missing_terminal_error_with_close(frame.as_ref())));
+                break;
+            }
+            None => {
                 terminal_item = Some(Err(missing_terminal_error()));
                 break;
             }
@@ -2352,6 +2409,7 @@ where
                     message: format!("WebSocket stream error: {error}"),
                     detail: None,
                     retry_after: None,
+                    usage_limit: None,
                     origin: CodexErrorOrigin::WebSocket,
                 }));
                 break;
@@ -2478,6 +2536,7 @@ mod tests {
             message: format!("handshake failed with status {status}"),
             detail: None,
             retry_after: None,
+            usage_limit: None,
             origin: CodexErrorOrigin::WebSocketHandshake,
         }
     }
@@ -2764,6 +2823,7 @@ mod tests {
                             message: "second forbidden".to_string(),
                             detail: Some("second-detail".to_string()),
                             retry_after: Some("7".to_string()),
+                            usage_limit: None,
                             origin: CodexErrorOrigin::WebSocketHandshake,
                         }))
                     }
@@ -3145,11 +3205,20 @@ mod tests {
         let completed = serde_json::json!({"type": "response.completed"});
         assert!(is_terminal_event(&completed));
 
+        let done = serde_json::json!({"type": "response.done"});
+        assert!(is_terminal_event(&done));
+
         let delta = serde_json::json!({"type": "response.output_text.delta"});
         assert!(!is_terminal_event(&delta));
 
         let error = serde_json::json!({"type": "error", "error": {"message": "fail"}});
         assert!(is_terminal_event(&error));
+
+        let response_error = serde_json::json!({
+            "type": "response.error",
+            "response": {"error": {"message": "fail"}}
+        });
+        assert!(is_terminal_event(&response_error));
     }
 
     #[test]
@@ -4303,5 +4372,172 @@ mod tests {
                 GENERIC_HANDSHAKE_ERROR_DETAIL
             );
         }
+    }
+
+    #[tokio::test]
+    async fn close_frame_before_terminal_includes_code_and_reason_in_error() {
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let mut client = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let mut server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+        let server_task = tokio::spawn(async move {
+            server
+                .close(Some(CloseFrame {
+                    code: CloseCode::Away,
+                    reason: "going away".into(),
+                }))
+                .await
+                .unwrap();
+        });
+        let err = match collect_ws_events(&mut client, 1_000, None, None, None).await {
+            Ok(_) => panic!("expected missing terminal error"),
+            Err(err) => err,
+        };
+        server_task.await.unwrap();
+        assert!(
+            err.message
+                .starts_with("WebSocket connection closed before terminal Codex response event"),
+            "unexpected prefix: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("1001"),
+            "missing code: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("going away"),
+            "missing reason: {}",
+            err.message
+        );
+        assert_eq!(
+            err.detail.as_deref(),
+            Some(WEBSOCKET_MISSING_TERMINAL_DETAIL)
+        );
+
+        let (stream_client_io, stream_server_io) = tokio::io::duplex(4096);
+        let mut stream_client =
+            WebSocketStream::from_raw_socket(stream_client_io, Role::Client, None).await;
+        let mut stream_server =
+            WebSocketStream::from_raw_socket(stream_server_io, Role::Server, None).await;
+        let stream_server_task = tokio::spawn(async move {
+            stream_server
+                .close(Some(CloseFrame {
+                    code: CloseCode::Protocol,
+                    reason: "bad frame".into(),
+                }))
+                .await
+                .unwrap();
+        });
+        let (tx, mut rx) = mpsc::channel(8);
+        let (reusable, terminal) = stream_ws_events(&mut stream_client, 1_000, None, &tx).await;
+        stream_server_task.await.unwrap();
+        assert!(!reusable);
+        assert!(rx.try_recv().is_err());
+        let stream_err = terminal
+            .expect("expected terminal close error")
+            .unwrap_err();
+        assert!(
+            stream_err
+                .message
+                .starts_with("WebSocket connection closed before terminal Codex response event"),
+            "unexpected stream prefix: {}",
+            stream_err.message
+        );
+        assert!(stream_err.message.contains("1002"));
+        assert!(stream_err.message.contains("bad frame"));
+        assert_eq!(
+            stream_err.detail.as_deref(),
+            Some(WEBSOCKET_MISSING_TERMINAL_DETAIL)
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_receiver_during_websocket_send_closes_upstream_socket() {
+        let _registry_guard =
+            super::super::continuation::lock_continuation_registry_for_async_tests().await;
+        let _pool_test_guard = lock_codex_websocket_pool_for_tests().await;
+        clear_codex_websocket_pool_for_tests();
+        let owner = main_owner("send-abort-session");
+        super::super::continuation::clear_continuation_for_owner(Some(&owner));
+        let reservation = super::super::continuation::continuation_candidate_for_owner(
+            Some(&owner),
+            &continuation_request(),
+            true,
+        );
+        let cleanup_reservation = reservation.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let server_task = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let _ = accepted_tx.send(());
+            let _ = release_rx.await;
+            drop(ws);
+        });
+
+        let ws_client = test_websocket_client();
+        let ws = connect_with_timeout(
+            &ws_client,
+            &WebSocketProxyConfig::direct(),
+            &format!("ws://{addr}/"),
+            &HeaderMap::new(),
+            1_000,
+        )
+        .await
+        .unwrap();
+        let entry = Arc::new(PoolEntry::new(ws));
+        let guard = entry.ws.clone().lock_owned().await;
+        {
+            let mut pool = WS_POOL.lock().unwrap();
+            pool.insert(owner.clone(), entry.clone());
+        }
+
+        let ready = ReadyWebSocket {
+            ws_url: format!("ws://{addr}/"),
+            guard,
+            entry: entry.clone(),
+            used_pooled: false,
+            reservation: Some(reservation),
+            traffic: None,
+            idle_timeout_ms: 5_000,
+        };
+        let huge_payload = "x".repeat(32 * 1024 * 1024);
+        let stream = start_codex_websocket_events(
+            ready,
+            &serde_json::json!({"big": true}),
+            format!(r#"{{"payload":"{huge_payload}"}}"#),
+            &HeaderMap::new(),
+            None,
+        );
+        tokio::time::timeout(Duration::from_secs(2), accepted_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(stream);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            let unlocked = entry.ws.try_lock().is_ok();
+            let evicted = !WS_POOL.lock().unwrap().contains_key(&owner);
+            if unlocked && evicted {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "dropping receiver did not cancel guard.send and release pool/socket (unlocked={unlocked}, evicted={evicted})"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let _ = release_tx.send(());
+        server_task.await.unwrap();
+        super::super::continuation::abort_continuation_for_owner(&cleanup_reservation);
     }
 }

@@ -46,7 +46,7 @@ async fn slow_cold_discovery_does_not_block_timers_or_health_and_is_shared() {
         assert!(String::from_utf8(head).unwrap().starts_with("GET /models?"));
         std::thread::sleep(Duration::from_millis(500));
         let body =
-            r#"{"models":[{"slug":"gpt-6.1-astra","visibility":"list","supported_in_api":true}]}"#;
+            r#"{"models":[{"slug":"gpt-6.3-astra","visibility":"list","supported_in_api":true}]}"#;
         write!(
             stream,
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -88,7 +88,7 @@ async fn slow_cold_discovery_does_not_block_timers_or_health_and_is_shared() {
     for call in calls {
         assert_eq!(call.await.unwrap().status(), StatusCode::OK);
     }
-    assert_eq!(resolve_model_request("astra").model, "gpt-6.1-astra");
+    assert_eq!(resolve_model_request("astra").model, "gpt-6.3-astra");
     assert_eq!(requests.load(Ordering::SeqCst), 1);
     upstream.join().unwrap();
     unsafe {

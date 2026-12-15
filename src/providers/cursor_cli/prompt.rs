@@ -129,6 +129,7 @@ mod tests {
             messages,
             stream: false,
             bypass_provider_model_override: false,
+            bypass_provider_effort_override: false,
             extra,
         }
     }

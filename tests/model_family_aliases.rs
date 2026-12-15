@@ -18,7 +18,7 @@ async fn provider_cache_drives_aliases_validation_and_registry_without_rewriting
     std::fs::write(
         home.path().join("models_cache.json"),
         json!({"models":[
-            {"slug":"gpt-6.1-astra","supported_in_api":true,"visibility":"list"},
+            {"slug":"gpt-6.3-astra","supported_in_api":true,"visibility":"list"},
             {"slug":"gpt-6.9-sol","supported_in_api":true,"visibility":"list"},
             {"slug":"gpt-6.10-sol","supported_in_api":true,"visibility":"list"},
             {"slug":"gpt-6.1-terra","supported_in_api":true,"visibility":"list"},
@@ -31,7 +31,7 @@ async fn provider_cache_drives_aliases_validation_and_registry_without_rewriting
     .unwrap();
     let registry = Registry::new(AliasProvider::Anthropic);
     for (alias, target) in [
-        ("astra", "gpt-6.1-astra"),
+        ("astra", "gpt-6.3-astra"),
         ("sol", "gpt-6.10-sol"),
         ("luna", "gpt-6-luna"),
         ("terra", "gpt-6.1-terra"),
@@ -61,7 +61,7 @@ async fn provider_cache_drives_aliases_validation_and_registry_without_rewriting
         assert_eq!(resolve_model_request(model).model, model);
     }
     let listed = selectable_models();
-    for model in ["astra", "astra-fast", "gpt-6.1-astra", "gpt-6.1-astra-fast"] {
+    for model in ["astra", "astra-fast", "gpt-6.3-astra", "gpt-6.3-astra-fast"] {
         assert!(listed.iter().any(|v| v == model));
         assert!(
             registry

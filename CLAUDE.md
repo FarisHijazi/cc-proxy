@@ -734,6 +734,11 @@ arguments default to `[1m]`, a client context hint rather than an upstream capac
 verification: `docs/devlog/claude_20261029-model-family-aliases.md` (plain path).
 The new catalog and live context verification are in
 `docs/devlog/claude_20261024-codex-6-models.md` (plain path).
+Since the upstream v0.1.51 merge, `gpt-6*` ids run on upstream's Responses Lite lane (tools in a developer
+`additional_tools` item, `originator`/`User-Agent` `codex_cli_rs`, `x-openai-internal-codex-responses-lite`);
+`codex.fullLane` / `CCP_CODEX_FULL_LANE=1` puts them back on the full lane. The Codex transport defaults to
+`auto` (WebSocket, then HTTP when the WebSocket fails before the request was sent), no longer WebSocket only; `codex.transport` /
+`CCP_CODEX_TRANSPORT` pins one.
 Folder trust
 accepted in any account profile carries to every sibling profile. Record: HQ repo
 `docs/devlog/claude_20261023-native-ui-and-rc-protocol.md`. The account
