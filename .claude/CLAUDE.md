@@ -115,6 +115,8 @@ future cleanup:
   `legacy_config_dir` as the migration hook if this is ever changed on purpose.
 - The Codex `ORIGINATOR` and `User-Agent` in `providers/codex`. These go to the
   ChatGPT backend, so keep them stable to avoid changing what the server sees.
+  The Responses Lite lane (`gpt-6*` unless `codex.fullLane`) sends upstream's
+  `RESPONSES_LITE_ORIGINATOR` (`codex_cli_rs`) instead, by upstream design.
 
 Two install paths ship. crates.io via `cargo install claude-codex`, and prebuilt
 binaries from the `v*`-tag release workflow in `.github/workflows/release.yml`.
