@@ -23,6 +23,26 @@ jobs:
       - name: Run full checks
         run: just check-ci
 
+  glue:
+    name: Go glue router
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: glue
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: glue/go.mod
+          cache-dependency-path: glue/go.sum
+      - name: Format
+        run: test -z "$(gofmt -l .)"
+      - name: Vet
+        run: go vet ./...
+      - name: Build and test
+        run: go build ./... && go test ./...
+
   fleet-checks:
     name: Fleet MCP and ACP
     runs-on: ubuntu-latest
