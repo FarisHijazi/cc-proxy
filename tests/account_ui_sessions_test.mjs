@@ -56,7 +56,6 @@ try {
       await sessionsGate;
       return json({ days: 7, limit: 50, traffic_db: true, remote_links: { error: null }, sessions: SESSIONS.map((s) => ({ ...s, forced_model: forced[s.session_id] ?? null })) });
     }
-    if (url.pathname === "/api/stats") return json({ total: 0, errors: 0, series: {}, by_account: {}, by_host: {}, by_model: {} });
     return json({ rows: [] });
   });
   await page.goto("http://dash.test/#sessions");

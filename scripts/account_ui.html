@@ -94,11 +94,6 @@
   .switch input:checked + span::after { transform: translateX(14px); }
   .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
   .big { font-size: 28px; font-weight: 650; letter-spacing: -0.02em; }
-  .bars div { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; font-size: 12px; margin-bottom: 7px; }
-  .bars .track { grid-column: 1 / -1; height: 5px; }
-  .bars .fill { background: var(--accent); }
-  .spark { display: flex; align-items: flex-end; gap: 2px; height: 34px; margin-top: 8px; }
-  .spark i { flex: 1; background: var(--accent); opacity: .7; border-radius: 2px 2px 0 0; min-height: 1px; }
   table { width: 100%; border-collapse: collapse; font-size: 12px; }
   th { text-align: left; color: var(--muted); font-weight: 500; padding: 6px 8px; border-bottom: 1px solid var(--line);
        position: sticky; top: 0; background: var(--panel); }
@@ -125,10 +120,6 @@
         white-space: pre-wrap; word-break: break-word; max-height: 50vh; overflow: auto; }
   details summary { cursor: pointer; color: var(--muted); margin: 10px 0 6px; }
   a { color: var(--accent); }
-  .providers { display: flex; gap: 8px; flex-wrap: wrap; }
-  .provider { display: inline-flex; align-items: center; gap: 7px; padding: 6px 12px; border-radius: 10px;
-              border: 1px solid var(--line); background: var(--panel); font-size: 13px; }
-  .provider.off { opacity: .5; }
   .failover { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 12px; }
   @media (max-width: 820px) { .failover { grid-template-columns: minmax(0, 1fr); } }
   .chain { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 10px; align-items: start;
@@ -163,38 +154,6 @@
   .tiles { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 2fr); gap: 8px; }
   .tiles div { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
   .tiles strong { font-size: 15px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-  .insight-tiles { grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
-  .insight-tiles .big { font-size: 24px; font-variant-numeric: tabular-nums; }
-  .insight-tiles .unit { font-size: 13px; font-weight: 500; color: var(--muted); margin-left: 3px; }
-  .insights td, .insights th { text-align: right; font-variant-numeric: tabular-nums; }
-  .insights td:first-child, .insights th:first-child { text-align: left; }
-  .insights th[data-sort] { cursor: pointer; user-select: none; } .insights th[data-sort]:hover { color: var(--text); }
-  .insights th.sorted { color: var(--accent); }
-  .insights tbody tr { cursor: default; }
-  .insight-filters { margin: 16px 0; } .insight-filters label { max-width: 100%; }
-  .insight-filters select { max-width: 100%; margin: 4px 0; }
-  .history-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); }
-  .history-chart { --series: #2a78d6; min-width: 0; }
-  @media (prefers-color-scheme: dark) { .history-chart { --series: #3987e5; } }
-  .history-chart svg { width: 100%; height: auto; display: block; overflow: visible; }
-  .history-chart .series { stroke: var(--series); fill: none; stroke-width: 2; }
-  .history-chart .mark { fill: var(--series); stroke: var(--panel); stroke-width: 2; }
-  .history-chart .crosshair { stroke: var(--muted); stroke-dasharray: 3 3; pointer-events: none; }
-  .history-chart .hit { fill: transparent; cursor: crosshair; }
-  .history-chart text { fill: var(--muted); font: 12px system-ui; }
-  .history-chart .gridline { stroke: var(--line); stroke-width: 1; }
-  .history-tooltip { min-height: 42px; color: var(--text); }
-  #insights-health { grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); }
-  .health-state { display: flex; align-items: center; gap: 8px; font-weight: 650; }
-  .health-state::before { content: ""; width: 10px; height: 10px; border-radius: 50%; background: var(--muted); }
-  .health-state.healthy::before { background: var(--ok); } .health-state.degraded::before { background: var(--warn); }
-  .health-state.slow::before { background: var(--bad); }
-  .health-meter { height: 8px; background: var(--track); margin: 10px 0; border-radius: 4px; overflow: hidden; }
-  .health-meter span { display: block; height: 100%; background: var(--muted); }
-  .health-meter.healthy span { background: var(--ok); } .health-meter.degraded span { background: var(--warn); }
-  .health-meter.slow span { background: var(--bad); }
-  @media (forced-colors: active) { .history-chart .series, .history-chart .mark { stroke: CanvasText; } }
-  @media (max-width: 450px) { #insights-range { flex-wrap: wrap; } }
 
 </style>
 </head>
@@ -204,8 +163,6 @@
   <strong>cc-proxy</strong>
   <button id="menu-toggle" class="secondary" aria-expanded="false" aria-controls="nav-list">Menu</button>
   <ul id="nav-list">
-    <li><a href="#overview">Overview</a></li>
-    <li><a href="#insights">Insights</a></li>
     <li><a href="#accounts">Accounts</a></li>
     <li><a href="#routing">Routing</a></li>
     <li><a href="#models">Models</a></li>
@@ -217,7 +174,7 @@
 </nav>
 <main>
   <header>
-    <h1 id="view-title">Overview</h1>
+    <h1 id="view-title">Accounts</h1>
     <span class="pill" id="proxy"><span class="dot"></span>checking proxy…</span>
     <span class="pill" id="db">database…</span>
     <span class="spacer"></span>
@@ -226,40 +183,8 @@
   </header>
   <div id="error"></div>
 
-  <section data-view="overview">
-  <h2>Right now <a href="#insights" style="text-transform:none;letter-spacing:0">per account and model</a></h2>
-  <div class="stats insight-tiles" id="now"><div class="panel skeleton">Loading live insights…</div></div>
-  <h2>Providers</h2>
-  <div class="providers" id="providers"><div class="skeleton">Asking the router which backends are signed in…</div></div>
 
-  <h2>Activity</h2>
-  <div class="row" style="margin-bottom:10px">
-    <div class="seg" id="range"><button data-h="1">1h</button><button data-h="24" class="on">24h</button><button data-h="168">7d</button></div>
-  </div>
-  <div class="stats" id="stats"><div class="panel skeleton">Loading activity…</div></div>
-  </section>
-
-  <section data-view="insights" hidden>
-  <div class="row" style="margin-bottom:10px">
-    <div class="seg" id="insights-range"><button data-h="0.016666666666666666">1m</button><button data-h="0.08333333333333333">5m</button><button data-h="0.25">15m</button><button data-h="1" class="on">1h</button><button data-h="6">6h</button><button data-h="24">24h</button></div>
-    <span class="small muted" id="insights-note"></span>
-  </div>
-  <div class="row insight-filters"><label>Account <select id="insights-account"><option value="">All accounts</option></select></label><label>Model <select id="insights-model"><option value="">All models</option></select></label><span class="small muted" id="insights-loading" role="status"></span></div>
-  <h2>Speed health · relative to each model's own history</h2>
-  <div id="insights-health" class="stats insight-tiles"><div class="panel skeleton">Loading speed health…</div></div>
-  <p class="small muted">Healthy ≥80% of baseline; degraded 50–80%; slow &lt;50%. TTFT is inverted (lower is better). Baseline = earlier part of the selected window, at least 5 samples; recent = last quarter, capped at 5 minutes. A relative comparison, not a universal speed target.</p>
-  <div class="stats history-grid" id="insights-history"><div class="panel skeleton">Loading speed history…</div></div>
-  <p class="small muted">Output TPS = reported output tokens ÷ observed time from first token to completion. Delivery may be buffered or bursty; this is not verified backend generation speed. TTFT uses the first streamed content delta. Gaps mean no samples; charts show medians by request start time.</p>
-  <div class="stats insight-tiles" id="insights-total"><div class="panel skeleton">Loading insights…</div></div>
-  <h2>By account <span class="muted" style="text-transform:none;letter-spacing:0">who answered; click a column to sort</span></h2>
-  <div class="panel scroll insights" style="padding:0" id="insights-accounts"><div class="skeleton">Loading accounts…</div></div>
-  <h2>By model <span class="muted" style="text-transform:none;letter-spacing:0">the model that answered</span></h2>
-  <div class="panel scroll insights" style="padding:0" id="insights-models"><div class="skeleton">Loading models…</div></div>
-  <h2>Replies by status</h2>
-  <div class="stats" id="insights-status"><div class="panel skeleton">Loading statuses…</div></div>
-  </section>
-
-  <section data-view="accounts" hidden>
+  <section data-view="accounts">
   <h2>Accounts &amp; providers</h2>
   <div class="subhead">One failover order for every model. A request starts on its own provider (a Claude model on its session's account, or the preferred one), then walks this list from the top. Drag a card or use the arrows. Switch a provider off to never use it as a fallback; it still serves its own models. A model family can override this order in Routing.</div>
   <div class="grid" id="accounts"><div class="skeleton">Loading accounts, providers and live usage…</div></div>
@@ -330,7 +255,7 @@
 const $ = (id) => document.getElementById(id);
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 const WINDOW = {five_hour: "5 hours", seven_day: "7 days", seven_day_opus: "7d Opus", seven_day_sonnet: "7d Sonnet"};
-let state = null, hours = 24, saving = false, sessions = null, hasLoaded = false, draft = null, dirty = false;
+let state = null, saving = false, sessions = null, hasLoaded = false, draft = null, dirty = false;
 
 const requests = new Map();
 async function api(path, body) {
@@ -680,26 +605,6 @@ function renderAccounts() {
   });
 }
 
-function bars(title, counts) {
-  const items = Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 6);
-  const max = Math.max(1, ...items.map((x) => x[1]));
-  return `<div class="panel bars"><div class="small muted" style="margin-bottom:8px">${title}</div>
-    ${items.length ? items.map(([k, v]) => `<div><span>${esc(k)}</span><span class="muted">${v}</span>
-      <div class="track"><div class="fill" style="width:${v / max * 100}%"></div></div></div>`).join("") : `<div class="small muted">none</div>`}</div>`;
-}
-
-async function loadStats() {
-  try {
-    const s = await api(`/api/stats?hours=${hours}`);
-    const series = Object.values(s.series).reduce((sum, row) => sum.map((v, i) => v + row[i]), Array(24).fill(0));
-    const peak = Math.max(1, ...series);
-    $("stats").innerHTML = `
-      <div class="panel"><div class="small muted">Model calls</div><div class="big">${s.total.toLocaleString()}</div>
-        <div class="small ${s.errors ? "status-bad" : "muted"}">${s.errors} failed</div>
-        <div class="spark">${series.map((v) => `<i style="height:${v / peak * 100}%"></i>`).join("")}</div></div>
-      ${bars("Answered by", s.by_account)}${bars("Machine", s.by_host)}${bars("Model", s.by_model)}`;
-  } catch (e) { showError(e); }
-}
 
 async function loadTraffic() {
   try {
@@ -789,19 +694,6 @@ function targetLabel(target, family) {
   return Object.hasOwn(PROVIDER, target) && !state.providers.catalog?.[target]?.models.includes(target) ? `${PROVIDER[target]} · no equivalent, skipped` : target;
 }
 function saveFailover(edit) { const f = failover(); edit(f); save({fallback: f}); }
-
-function renderProviders() {
-  const p = state.providers;
-  if (p.loading) { $("providers").innerHTML = `<span class="muted">Loading backend availability…</span>`; return; }
-  // Unreachable is not "unavailable": say so once instead of greying out every backend.
-  if (!p.reachable) {
-    $("providers").innerHTML = `<span class="provider"><span class="dot bad"></span>router unreachable: backend availability unknown</span>`;
-    return;
-  }
-  $("providers").innerHTML = Object.entries(p.models).map(([name, ids]) => `<span class="provider ${ids.length ? "" : "off"}" title="${esc(ids.join("\n") || "not signed in on the proxy host")}">
-      <span class="dot ${ids.length ? "ok" : ""}"></span><strong>${esc(PROVIDER[name] || name)}</strong>
-      <span class="small muted">${ids.length ? `${ids.length} model${ids.length === 1 ? "" : "s"}` : "unavailable"}</span></span>`).join("");
-}
 
 // Why a backend's card has no quota reading: no reader exists, or its reader found no login.
 const QUOTA = {codex: "no Codex CLI login found on the dashboard host",
@@ -1159,154 +1051,20 @@ $("key-form").onsubmit = async (event) => {
   $("key-name").value = "";
 };
 
-let insightsData = null, insightsHours = 1, insightsRequest = 0;
-const insightSort = {"insights-accounts": ["inflight", -1], "insights-models": ["inflight", -1]};
-const UNKNOWN = `<span class="muted" title="no samples in this window">unknown</span>`;
-const known = (v, f) => v === null || v === undefined ? UNKNOWN : f(v);
 const secs = (v) => v < 1 ? `${Math.round(v * 1000)} ms` : `${v.toFixed(v < 10 ? 2 : 1)} s`;
-const pct = (v) => `${(v * 100).toFixed(v && v < 0.1 ? 1 : 0)}%`;
 const rate = (v) => v.toFixed(v < 10 ? 1 : 0);
-const windowName = (h) => h < 1 ? `last ${Math.round(h * 60)} min` : h === 1 ? "last hour" : `last ${h}h`;
-function tile(label, value, unit, detail) {
-  return `<div class="panel"><div class="small muted">${label}</div><div class="big">${value}${unit ? `<span class="unit">${unit}</span>` : ""}</div><div class="small muted">${detail}</div></div>`;
-}
-function insightTiles(d) {
-  const t = d.total, live = d.live, w = windowName(d.hours);
-  const liveNote = `<span class="muted" title="the recorder has not reported open connections in the last 30 seconds">unknown</span>`;
-  const tokens = t.tokens;
-  return [
-    tile(`Active sessions <span class="muted">${Math.min(15, d.hours * 60)} min</span>`, t.active_sessions, "",
-      `${t.sessions} in the ${w} · ${t.active_machines} of ${t.machines} machines active`),
-    tile("Open connections (all accounts)", live ? live.connections : liveNote, "",
-      live ? `${live.inflight} model calls in flight · ${live.client_ips} client IPs` : "recorder not reporting live counts"),
-    tile(`Observed output TPS <span class="muted">${Math.min(5, d.hours * 60)} min</span>`, known(t.speed.now, rate), t.speed.now === null ? "" : "tok/s",
-      `per request · ${w}: p50 ${known(t.speed.p50, rate)} · slowest 5% ${known(t.speed.p5, rate)} · all calls ${known(t.throughput_now, rate)} tok/s now`),
-    tile(`Time to first token <span class="muted">${Math.min(5, d.hours * 60)} min</span>`, known(t.ttft.now, secs), "",
-      `${w}: p50 ${known(t.ttft.p50, secs)} · p95 ${known(t.ttft.p95, secs)} · ${t.ttft.samples} streams`),
-    tile("Requests", t.per_minute.toFixed(t.per_minute < 10 ? 1 : 0), "/min",
-      `${t.requests.toLocaleString()} calls · <span class="${t.errors ? "status-bad" : ""}">${known(t.error_rate, pct)} errors</span> · <span title="answered by a different model than requested">${known(t.fallback_rate, pct)} fallback</span>`),
-    tile("Tokens", tokens ? big(tokens.input + tokens.cache_read + tokens.output) : UNKNOWN, "",
-      tokens ? `${big(tokens.input)} in · ${big(tokens.cache_read)} cache read · ${big(tokens.output)} out · ${known(t.cache_hit, pct)} cache hit` : "no reply reported tokens"),
-  ].join("");
-}
-const INSIGHT_COLUMNS = [
-  ["In flight", "inflight", (e) => e.inflight], ["Active sessions", "active_sessions", (e) => e.active_sessions],
-  ["Sessions", "sessions", (e) => e.sessions], ["Machines", "machines", (e) => e.machines],
-  ["Calls", "requests", (e) => e.requests.toLocaleString()], ["/min", "per_minute", (e) => e.per_minute.toFixed(1)],
-  ["Errors", "error_rate", (e) => `<span class="${e.errors ? "status-bad" : ""}">${known(e.error_rate, pct)}</span>`],
-  ["Fallback", "fallback_rate", (e) => known(e.fallback_rate, pct)],
-  ["TTFT p50", "ttft.p50", (e) => known(e.ttft.p50, secs)], ["TTFT p95", "ttft.p95", (e) => known(e.ttft.p95, secs)],
-  ["tok/s p50", "speed.p50", (e) => known(e.speed.p50, rate)], ["Latency p50", "latency.p50", (e) => known(e.latency.p50, secs)],
-  ["Cache hit", "cache_hit", (e) => known(e.cache_hit, pct)],
-  ["Input", "tokens.input", (e) => known(e.tokens && e.tokens.input, big)],
-  ["Cache read", "tokens.cache_read", (e) => known(e.tokens && e.tokens.cache_read, big)],
-  ["Output", "tokens.output", (e) => known(e.tokens && e.tokens.output, big)],
-];
-const pick = (e, key) => key.split(".").reduce((v, k) => v === null || v === undefined ? v : v[k], e);
-function insightTable(id, rows, nameKey, nameLabel) {
-  const [key, dir] = insightSort[id];
-  const value = (e) => key === nameKey ? e[nameKey] : pick(e, key) ?? -Infinity;
-  const sorted = [...rows].sort((a, b) => (value(a) > value(b) ? 1 : value(a) < value(b) ? -1 : 0) * dir);
-  const head = [[nameLabel, nameKey], ...INSIGHT_COLUMNS].map(([label, k]) => `<th data-sort="${k}" class="${k === key ? "sorted" : ""}">${label}${k === key ? (dir < 0 ? " ↓" : " ↑") : ""}</th>`).join("");
-  $(id).innerHTML = rows.length ? `<table><thead><tr>${head}</tr></thead><tbody>${sorted.map((e) => `<tr data-name="${esc(e[nameKey])}"><td title="${esc(e[nameKey])}"><strong>${esc(e[nameKey])}</strong></td>${INSIGHT_COLUMNS.map(([, , f]) => `<td>${f(e)}</td>`).join("")}</tr>`).join("")}</tbody></table>`
-    : `<div class="skeleton">No model calls in this window.</div>`;
-  $(id).querySelectorAll("th[data-sort]").forEach((th) => th.onclick = () => {
-    const k = th.dataset.sort;
-    insightSort[id] = [k, insightSort[id][0] === k ? -insightSort[id][1] : k === nameKey ? 1 : -1];
-    renderInsights();
-  });
-}
-function renderInsights() {
-  const d = insightsData;
-  if (!d) return;
-  if (!d.traffic_db) {
-    for (const id of ["now", "insights-total", "insights-accounts", "insights-models", "insights-status", "insights-health", "insights-history"]) $(id).innerHTML = `<div class="panel skeleton">Traffic recording is off, so nothing is known.</div>`;
-    return;
-  }
-  $("now").innerHTML = $("insights-total").innerHTML = insightTiles(d);
-  $("insights-note").textContent = (d.timings_recorded ? "" : "This database has no first-token times yet, so TTFT and tokens/s stay unknown until the recorder is updated. ")
-    + `Active = calls in the last ${Math.min(15, d.hours * 60)} minutes; TPS and TTFT “now” = the last ${Math.min(5, d.hours * 60)} minutes. Connections are global.`;
-  for (const [id, values, label] of [["insights-account", d.filters?.accounts, "All accounts"], ["insights-model", d.filters?.models, "All models"]]) {
-    const select = $(id), chosen = select.value;
-    const options = [...new Set([...(values || []), ...(chosen ? [chosen] : [])])];
-    select.innerHTML = `<option value="">${label}</option>` + options.map((v) => `<option value="${esc(v)}">${esc(v)}</option>`).join("");
-    select.value = chosen;
-  }
-  renderSpeedHealth(d.health);
-  renderSpeedHistory(d.history, d.hours);
-  insightTable("insights-accounts", d.by_account, "account", "Account");
-  insightTable("insights-models", d.by_model, "model", "Model");
-  $("insights-status").innerHTML = bars(`Replies, ${windowName(d.hours)}`, d.total.statuses);
-}
-async function loadInsights() {
-  const request = ++insightsRequest;
-  const query = new URLSearchParams({hours: insightsHours});
-  for (const key of ["account", "model"]) if ($(`insights-${key}`).value) query.set(key, $(`insights-${key}`).value);
-  $("insights-loading").textContent = insightsData ? "Updating… previous selection shown" : "Loading…";
-  try {
-    const d = await api(`/api/insights?${query}`);
-    if (request === insightsRequest) { insightsData = d; renderInsights(); $("insights-loading").textContent = ""; }
-  }
-  catch (e) { if (request === insightsRequest) { showError(e); $("insights-loading").textContent = "Update failed · previous data retained"; } }
-}
-$("insights-range").querySelectorAll("button").forEach((b) => b.onclick = () => {
-  $("insights-range").querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
-  insightsHours = +b.dataset.h; loadInsights();
-});
-for (const key of ["account", "model"]) $(`insights-${key}`).onchange = loadInsights;
 
-function renderSpeedHealth(health) {
-  const models = [...(health?.models || [])].sort((a, b) => Math.max(b.speed.samples, b.ttft.samples) - Math.max(a.speed.samples, a.ttft.samples));
-  $("insights-health").innerHTML = models.length ? models.map((m) => `<div class="panel"><strong>${esc(m.model)}</strong>${["speed", "ttft"].map((key) => {
-    const h = m[key], fmt = key === "speed" ? (v) => `${rate(v)} tok/s` : secs;
-    return `<div class="small muted" style="margin-top:12px">${key === "speed" ? "Output delivery" : "TTFT"}</div><div class="health-state ${h.state}">${h.state === "unknown" ? "Unknown · insufficient samples" : h.state[0].toUpperCase() + h.state.slice(1)} · ${known(h.current, fmt)}</div>
-    <div class="health-meter ${h.state}" role="meter" aria-label="${esc(m.model)} ${key}: ${h.state}" aria-valuemin="0" aria-valuemax="100" ${h.ratio === null ? 'aria-valuetext="Unknown"' : `aria-valuenow="${Math.round(Math.min(1, h.ratio) * 100)}"`}><span style="width:${h.ratio === null ? 0 : Math.min(1, h.ratio) * 100}%"></span></div>
-    <div class="small muted">Baseline ${known(h.baseline, fmt)} · ${h.baseline_samples} earlier / ${h.samples} recent samples${h.ratio === null ? "" : ` · ${Math.round(h.ratio * 100)}% of baseline`}</div>`;
-  }).join("")}</div>`).join("") : `<div class="panel muted">Unknown · no completed streams with timing samples in this selection.</div>`;
-}
-function renderSpeedHistory(history, hours) {
-  if (!history) { $("insights-history").innerHTML = `<div class="panel muted">History unavailable.</div>`; return; }
-  const points = history.points;
-  $("insights-history").innerHTML = ["speed", "ttft"].map((key) => {
-    const fmt = key === "speed" ? (v) => `${rate(v)} tok/s` : secs;
-    const title = key === "speed" ? "Observed output TPS" : "Time to first token";
-    if (!points.some((p) => p[key] !== null)) return `<div class="panel history-chart"><strong>${title} · p50</strong><p class="muted">Unknown · no timing samples in this selection.</p></div>`;
-    const max = Math.max(...points.map((p) => p[key] ?? 0), 0.001) * 1.12;
-    const x = (i) => 52 + i * 480 / Math.max(1, points.length - 1), y = (v) => 174 - v / max * 150;
-    let path = "", connected = false;
-    points.forEach((p, i) => { if (p[key] === null) { connected = false; return; } path += `${connected ? "L" : "M"}${x(i)},${y(p[key])} `; connected = true; });
-    const time = (p) => new Date(p.at * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: hours < 1 ? "2-digit" : undefined});
-    return `<div class="panel history-chart" data-metric="${key}"><strong>${title} · p50</strong><div class="small muted">${secs(history.bucket_seconds)} buckets · ${windowName(hours)}</div>
-    <svg viewBox="0 0 550 205" role="img" aria-label="${title} median history"><line class="gridline" x1="52" x2="532" y1="174" y2="174"/><line class="gridline" x1="52" x2="532" y1="24" y2="24"/>
-    <text x="48" y="28" text-anchor="end">${rate(max)}</text><text x="48" y="178" text-anchor="end">0</text><path class="series" d="${path}"/>
-    ${points.map((p, i) => p[key] === null ? "" : `<circle class="mark" cx="${x(i)}" cy="${y(p[key])}" r="4"/>`).join("")}
-    <line class="crosshair" y1="24" y2="174" visibility="hidden"/>
-    ${points.map((p, i) => `<rect class="hit" tabindex="0" role="button" aria-label="${esc(time(p))}: ${p[key] === null ? "no samples" : esc(fmt(p[key]))}, ${p[`${key}_samples`]} samples" data-index="${i}" x="${x(i) - 8}" y="20" width="16" height="160"/>`).join("")}
-    <text x="52" y="200">${time(points[0])}</text><text x="532" y="200" text-anchor="end">${time(points.at(-1))}</text></svg>
-    <div class="history-tooltip small" aria-live="polite">Hover, tap or focus a bucket for values and sample counts.</div>
-    <details><summary class="small">View data table</summary><div class="scroll"><table><thead><tr><th>Time</th><th>${title}</th><th>Samples</th></tr></thead><tbody>${points.map((p) => `<tr><td>${time(p)}</td><td>${known(p[key], fmt)}</td><td>${p[`${key}_samples`]}</td></tr>`).join("")}</tbody></table></div></details></div>`;
-  }).join("");
-  $("insights-history").querySelectorAll(".history-chart").forEach((chart) => {
-    chart.querySelectorAll(".hit").forEach((hit) => {
-      const show = () => { chart.querySelector(".history-tooltip").textContent = hit.getAttribute("aria-label"); const line = chart.querySelector(".crosshair"); line.setAttribute("x1", +hit.getAttribute("x") + 8); line.setAttribute("x2", +hit.getAttribute("x") + 8); line.setAttribute("visibility", "visible"); };
-      hit.onpointerenter = hit.onfocus = hit.onclick = show;
-    });
-  });
-}
-
-const VIEWS = {overview: "Overview", insights: "Insights", accounts: "Accounts", routing: "Routing", models: "Models", usage: "Usage", keys: "API keys", sessions: "Sessions", requests: "Requests"};
+const VIEWS = {accounts: "Accounts", routing: "Routing", models: "Models", usage: "Usage", keys: "API keys", sessions: "Sessions", requests: "Requests"};
 function showView() {
-  const view = VIEWS[location.hash.slice(1)] ? location.hash.slice(1) : "overview";
+  const view = VIEWS[location.hash.slice(1)] ? location.hash.slice(1) : "accounts";
   document.querySelectorAll("[data-view]").forEach((x) => { x.hidden = x.dataset.view !== view; });
   document.querySelectorAll(".side a").forEach((a) => a.hash === "#" + view ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"));
   $("view-title").textContent = VIEWS[view];
   $("nav-list").classList.remove("open"); $("menu-toggle").setAttribute("aria-expanded", "false");
   loadView(view);
 }
-function loadView(view = location.hash.slice(1) || "overview") {
+function loadView(view = location.hash.slice(1) || "accounts") {
   if (document.hidden) return;
-  if (view === "overview" || view === "insights") loadInsights();
-  if (view === "overview") loadStats();
   if (view === "usage") loadUsage();
   if (view === "sessions") loadSessions();
   if (view === "requests") loadTraffic();
@@ -1321,7 +1079,7 @@ function render() {
     PROVIDER[name] = entry.label;
     if (!FAMILIES.some(([family]) => family === entry.family)) FAMILIES.push([entry.family, `${entry.label} models`]);
   }
-  renderHeader(); renderProviders(); renderAccounts(); renderSessions(); renderKeys();
+  renderHeader(); renderAccounts(); renderSessions(); renderKeys();
   if (!state.providers.loading) { renderCatalog(); renderModels(); renderRouting(); renderChains(); renderTriggers(); }
 }
 
@@ -1357,22 +1115,12 @@ $("usage-range").querySelectorAll("button").forEach((b) => b.onclick = () => {
   $("usage-range").querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
   usageHours = +b.dataset.h; loadUsage();
 });
-$("range").querySelectorAll("button").forEach((b) => b.onclick = () => {
-  $("range").querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
-  hours = +b.dataset.h; loadStats();
-});
 let typing;
 $("q").oninput = () => { clearTimeout(typing); typing = setTimeout(loadTraffic, 250); };
 $("inference").onchange = loadTraffic;
 loadState();
-setInterval(() => {
-  if (!document.hidden && ["", "#overview", "#insights"].includes(location.hash)) loadInsights();
-}, 5000);
 setInterval(() => { if (!document.hidden) loadState(); }, 60000);
-setInterval(() => {
-  const view = location.hash.slice(1) || "overview";
-  if (view !== "insights") loadView(view);
-}, 15000);
+setInterval(() => loadView(), 15000);
 addEventListener("visibilitychange", () => { if (!document.hidden) { loadState(); loadView(); } });
 </script>
 </body>

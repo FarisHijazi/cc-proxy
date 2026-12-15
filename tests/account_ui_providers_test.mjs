@@ -47,7 +47,6 @@ async function open(browser, { reachable = true, usage = USAGE, stall = false, q
     if (url.pathname === "/") return route.fulfill({ contentType: "text/html", body: html });
     if (url.pathname === "/api/state") return stall ? undefined : json(state);
     if (url.pathname === "/api/config" && onConfig) return json(onConfig(state, route.request().postDataJSON()));
-    if (url.pathname === "/api/stats") return json({ total: 0, errors: 0, series: {}, by_account: {}, by_host: {}, by_model: {} });
     if (url.pathname === "/api/sessions") return json({ days: 7, limit: 50, traffic_db: false, sessions: [] });
     if (url.pathname === "/api/usage" && usageBreakdown) return stall ? undefined : json(usageBreakdown);
     return json({ rows: [] });

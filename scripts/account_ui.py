@@ -64,11 +64,10 @@ agy_quota = runpy.run_path(str(HERE / "account_agy_quota.py"), run_name="account
 grok_quota = runpy.run_path(str(HERE / "account_grok_quota.py"), run_name="account_grok_quota")["grok_quota"]
 RemoteLinks = runpy.run_path(str(HERE / "account_remote_links.py"), run_name="account_remote_links")["RemoteLinks"]
 _insights = runpy.run_path(str(HERE / "account_insights.py"), run_name="account_insights")
-insights, speeds, speed_options = _insights["insights"], _insights["speeds"], _insights["speed_options"]
+speeds, speed_options = _insights["speeds"], _insights["speed_options"]
 _metrics = runpy.run_path(str(HERE / "account_metrics.py"), run_name="account_metrics")
 Metrics, standing = _metrics["Metrics"], _metrics["standing"]
 INSIGHTS_CACHE_S = 10
-INSIGHTS_MAX_HOURS = 24  # a week of rows was measured at 48 s cold on the live 18 GB database
 MCPRelay = runpy.run_path(str(HERE / "account_mcp_relay.py"), run_name="account_mcp_relay")["MCPRelay"]
 LINKS_CACHE_S = 60
 # Three blocking calls to Cursor per read, so read it less often than usage.
@@ -274,7 +273,6 @@ class Dashboard:
             urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=str(ca))),
         )
         self.cache = {}
-        self.insights_lock = threading.Lock()
         self.metrics = Metrics()
         self.state_lock = threading.Lock()
         self.state_jobs = {}
@@ -622,43 +620,6 @@ class Dashboard:
                 self.links_at = time.time()
             return self.links_result
 
-    def stats(self, hours):
-        db = self.database(self.config())
-        if db is None:
-            return {"hours": hours, "total": 0, "by_account": {}, "by_host": {}, "by_model": {}, "errors": 0, "series": {}}
-        since = time.time() - hours * 3600
-        rows = db.execute("SELECT started, account, served_by, coalesce(client_host, client_ip), model, status FROM flows "
-                          "WHERE started > ? AND model IS NOT NULL", (since,)).fetchall()
-        result = {"hours": hours, "total": len(rows), "by_account": {}, "by_host": {}, "by_model": {}, "errors": 0, "series": {}}
-        bucket = max(hours * 3600 // 24, 3600)
-        for started, account, served_by, host, model, status in rows:
-            who = (served_by or "").split("/")[0] or alias_of(account) or "unknown"
-            for key, value in (("by_account", who), ("by_host", host or "unknown"), ("by_model", model)):
-                result[key][value] = result[key].get(value, 0) + 1
-            result["errors"] += bool(status and status >= 400)
-            series = result["series"].setdefault(who, [0] * 24)
-            series[min(int((started - since) // bucket), 23)] += 1
-        return result
-
-    def insights(self, hours, account=None, model=None):
-        """Live load, speed and health per account and model (account_insights.py), cached briefly."""
-        with self.insights_lock:  # one scan at a time: polls queue behind it and reuse its answer
-            hit = self.cache.get(("insights", hours, account, model))
-            if hit and time.time() - hit[0] < INSIGHTS_CACHE_S:
-                return hit[1]
-            db = self.database(self.config())
-            if db is None:
-                return {"hours": hours, "traffic_db": False}
-            try:
-                result = insights(db, hours, account=account, model=model)
-            finally:
-                db.close()
-            for key in list(self.cache):
-                if key[0] == "insights" and time.time() - self.cache[key][0] >= INSIGHTS_CACHE_S:
-                    del self.cache[key]
-            self.cache[("insights", hours, account, model)] = (time.time(), result)
-            return result
-
     def prometheus(self):
         """Prometheus text exposition of the same traffic and the Accounts view (account_metrics.py).
         Account parts come from the dashboard's own cache; a scrape never waits for one to be read."""
@@ -908,18 +869,8 @@ def handler(dashboard, mcp_relay=None):
                     return self.reply(200, dashboard.sessions())
                 if url.path == "/api/usage":
                     return self.reply(200, dashboard.usage(min(max(int(query.get("hours", 24)), 1), USAGE_MAX_HOURS)))
-                if url.path == "/api/insights":
-                    try:
-                        hours = float(query.get("hours", 1))
-                    except ValueError:
-                        return self.reply(400, {"error": "hours must be a number between 1/60 and 24"})
-                    if not 1 / 60 <= hours <= INSIGHTS_MAX_HOURS:
-                        return self.reply(400, {"error": "hours must be between 1/60 and 24"})
-                    return self.reply(200, dashboard.insights(hours, query.get("account"), query.get("model")))
                 if url.path == "/metrics":
                     return self.reply(200, dashboard.prometheus(), "text/plain; version=0.0.4; charset=utf-8")
-                if url.path == "/api/stats":
-                    return self.reply(200, dashboard.stats(int(query.get("hours", 24))))
                 if url.path.startswith("/api/flow/"):
                     flow = dashboard.flow(url.path.removeprefix("/api/flow/"))
                     return self.reply(200 if flow else 404, flow or {"error": "no such flow"})

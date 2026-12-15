@@ -45,7 +45,6 @@ try {
       return json(state());
     }
     if (url.pathname === "/api/state") { await firstState; return json(state()); }
-    if (url.pathname === "/api/stats") return json({ total: 0, errors: 0, series: {}, by_account: {}, by_host: {}, by_model: {} });
     if (url.pathname === "/api/sessions") return json({ days: 7, limit: 50, traffic_db: false, sessions: [] });
     return json({ rows: [] });
   });
