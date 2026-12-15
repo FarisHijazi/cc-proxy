@@ -633,6 +633,8 @@ transaction on a `synchronous=NORMAL` connection: autocommit with the default FU
 (~76 per flow), and on ftower's VM disk the writer fell to 0.17 flows/s and dropped most flows (2026-12-15).
 `/metrics` exposes `cc_proxy_recorder_newest_flow_timestamp_seconds`, `_queued`, `_dropped_total` and
 `cc_proxy_traffic_wal_bytes`; `cc_proxy_recorder_up` stays 1 while the recorder drops.
+The alerts on them (lagging, dropping, WAL and database size) live outside this repo, in the owner's homelab repo:
+`sites/ruh1/pve3/prometheus-rules/cc-proxy-alerts.rules.yml`. Renaming a metric breaks them.
 Each model-call row also stores `input_tokens` (cache writes included)/`cache_read_tokens`/`output_tokens`/`cache_write_tokens`/`cache_write_1h_tokens` from the reply (parser:
 `account_providers.reply_tokens`; NULL = the reply reported none, never zero). `claude-traffic backfill-tokens`
 fills older rows. `account_providers.reply_stop` records only structured `stop_reason` and, for refusals, `stop_details.category`;
