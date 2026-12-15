@@ -232,7 +232,14 @@ class TrafficDB:
                 path = job = None
             try:
                 if job is not None and self.connection(path) is not None:
-                    job(*args)
+                    # One commit per job, not per statement: a model call upserts a blob per message.
+                    self.db.execute("BEGIN IMMEDIATE")
+                    try:
+                        job(*args)
+                        self.db.execute("COMMIT")
+                    except BaseException:
+                        self.db.execute("ROLLBACK")
+                        raise
                 if job is None and self.connection() is not None:
                     self.prune()
                 if self.db is not None and self.jobs.empty():
@@ -273,6 +280,9 @@ class TrafficDB:
                 Path(path).expanduser().parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 self.db = sqlite3.connect(Path(path).expanduser(), isolation_level=None)
                 self.db.execute("PRAGMA journal_mode=WAL")
+                # WAL commits stop fsyncing (checkpoints still do): a power cut loses at most the
+                # last few rows, never the database. FULL fsynced every statement and fell behind.
+                self.db.execute("PRAGMA synchronous=NORMAL")
                 self.db.executescript(SCHEMA)
                 try:  # databases written before blobs had last_seen
                     self.db.execute("ALTER TABLE blobs ADD COLUMN last_seen REAL")

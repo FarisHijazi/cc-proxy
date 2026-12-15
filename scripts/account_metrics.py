@@ -9,6 +9,7 @@ Labels are bounded on purpose: account, model and status, never a session id or 
 vendor quota) from values the dashboard already read; a value not read yet is left out, never zero.
 """
 
+import os
 import runpy
 import threading
 import time
@@ -50,6 +51,7 @@ class Metrics:
         self.ttft, self.speed, self.duration = {}, {}, {}
         self.pairs = set()
         self.sessions, self.machines = {}, {}  # (account, session) / host -> latest started
+        self.newest_started = self.wal_bytes = None
 
     def pair(self, account, model):
         key = (account, model)
@@ -72,6 +74,11 @@ class Metrics:
 
     def count_new(self, db, now):
         newest = db.execute("SELECT max(rowid) FROM flows").fetchone()[0] or 0
+        # Rows land when a call ends, so the newest start is among the last few rowids: never a full scan.
+        self.newest_started = db.execute(
+            "SELECT max(started) FROM (SELECT started FROM flows ORDER BY rowid DESC LIMIT 256)").fetchone()[0]
+        path = next((row[2] for row in db.execute("PRAGMA database_list") if row[1] == "main"), "")
+        self.wal_bytes = (os.path.getsize(path + "-wal") if os.path.exists(path + "-wal") else 0) if path else None
         if self.cursor is None:  # first scrape only; retention must never rewind counters
             first = db.execute("SELECT min(rowid) FROM flows INDEXED BY flows_started WHERE started > ?", (now - ACTIVE_S,)).fetchone()[0]
             self.cursor = newest if first is None else first - 1
@@ -162,7 +169,19 @@ def render(m, live, now, has_db):
            {(): int(live is not None)})
     family(lines, "cc_proxy_traffic_db_up", "gauge", "1 when the traffic database is configured and readable.",
            {(): int(has_db)})
+    if has_db and m.newest_started is not None:
+        family(lines, "cc_proxy_recorder_newest_flow_timestamp_seconds", "gauge", "Start time of the newest recorded "
+               "flow; far behind the clock = the recorder is lagging.", {(): m.newest_started})
+    if has_db and m.wal_bytes is not None:
+        family(lines, "cc_proxy_traffic_wal_bytes", "gauge", "Size of the traffic database's WAL file.",
+               {(): m.wal_bytes})
     if live is not None:
+        if live.get("queued") is not None:
+            family(lines, "cc_proxy_recorder_queued", "gauge", "Flows waiting for the recorder's writer thread.",
+                   {(): live["queued"]})
+        if live.get("dropped") is not None:
+            family(lines, "cc_proxy_recorder_dropped_total", "counter", "Flows the recorder dropped because its "
+                   "queue was full (resets when the proxy restarts).", {(): live["dropped"]})
         inflight = {key: 0 for key in m.errors}  # every pair seen keeps a series, so idle reads 0, not gone
         for call in live["inflight"]:
             served = call.get("served_by")
