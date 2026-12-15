@@ -21,6 +21,8 @@ const (
 	servedBy       = "X-Claude-Codex-Served-By"
 	sessionModel   = "X-Claude-Codex-Session-Model"
 	maxRequestBody = 64 << 20
+	// exhausted is the message of fallback::dispatch's own 429, the only 429 Rust sends without a served-by of its own.
+	exhausted = "Every Claude account and fallback provider is rate limited"
 )
 
 type poolAccount struct {
@@ -28,21 +30,29 @@ type poolAccount struct {
 	Authorization string   `json:"authorization"`
 	APIKey        *string  `json:"api_key"`
 	BudgetUSD     *float64 `json:"budget_usd"`
+	Primary       bool     `json:"primary"`
 }
 
-// glue serves natively switched-on backends and hands every other request to the Rust router unchanged.
+// glue serves natively switched-on backends and hands every other target, or request, to the Rust router.
 type glue struct {
-	rust   http.Handler
-	cpa    string            // CLIProxyAPI's loopback origin; "" when it is not running
-	codex  func(string) bool // whether CLIProxyAPI serves this codex id
-	native map[string]bool
-	client *http.Client
-	cool   cooldowns
-	routes routes
-	auth   *codexAuth
+	rust    http.Handler // the whole-request forwarder
+	rustURL string       // the Rust router's loopback origin, for one-target forwards
+	cpa     string       // CLIProxyAPI's loopback origin; "" when it is not running
+	codex   func(string) bool
+	native  map[string]bool
+	client  *http.Client
+	cool    cooldowns
+	routes  routes
+	auth    *codexAuth
+	stats   stats
 }
 
 func (g *glue) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet && r.URL.Path == "/glue/stats" {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(g.stats.json())
+		return
+	}
 	count := r.URL.Path == "/v1/messages/count_tokens"
 	if r.Method != http.MethodPost || (r.URL.Path != "/v1/messages" && !count) {
 		g.rust.ServeHTTP(w, r)
@@ -53,29 +63,42 @@ func (g *glue) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusRequestEntityTooLarge, "request_too_large", "Request body exceeded the size limit", nil)
 		return
 	}
-	p := g.plan(r.Header, body, count)
+	p, why := g.plan(r.Header, body, count)
 	if p == nil {
-		var req struct{ Model string }
-		_ = json.Unmarshal(body, &req)
-		log.Printf("%s model=%s -> rust", r.URL.Path, req.Model)
-		// Thinking signed by CLIProxyAPI means nothing to the Rust backends; Anthropic would 400 on it.
-		if clean, changed := sanitize(body, isGlueSigned); changed {
-			body = clean
-		}
-		r.Body, r.ContentLength = io.NopCloser(bytes.NewReader(body)), int64(len(body))
-		r.Header.Del("Content-Length")
-		g.rust.ServeHTTP(w, r)
+		g.whole(w, r, body, "", why)
 		return
 	}
 	g.run(w, r, body, p)
+}
+
+// whole hands the request to the Rust router unchanged: Rust walks its own chain with its own cooldowns.
+func (g *glue) whole(w http.ResponseWriter, r *http.Request, body []byte, backend, why string) {
+	var req struct{ Model string }
+	_ = json.Unmarshal(body, &req)
+	if backend == "" {
+		backend = familyOf(routeModel(req.Model))
+	}
+	g.stats.add(backend, "rust", "whole request: "+why)
+	log.Printf("%s model=%s -> rust (whole request: %s)", r.URL.Path, req.Model, why)
+	// Thinking signed by CLIProxyAPI means nothing to the Rust backends; Anthropic would 400 on it.
+	if clean, changed := sanitize(body, isGlueSigned); changed {
+		body = clean
+	}
+	r.Body, r.ContentLength = io.NopCloser(bytes.NewReader(body)), int64(len(body))
+	r.Header.Del("Content-Length")
+	g.rust.ServeHTTP(w, r)
 }
 
 type plan struct {
 	requested, provider string
 	steps               []step
 	pool                []poolAccount
+	rawPool             []json.RawMessage
 	policy              policy
-	fallback            bool
+	fallback            bool // the chain does more than serve the request as routed
+	bare                bool // a count no account can take: the provider answers, with no served-by (as Rust)
+	threaded            bool
+	hosted, xSearch     bool
 	route               string
 }
 
@@ -86,19 +109,21 @@ func (g *glue) backend(s step, provider string) string {
 	case s.original:
 		return provider
 	}
-	return backendOf(s.model)
+	return familyOf(s.model)
 }
 
 func (g *glue) serves(backend, model string) bool {
 	return g.native[backend] && (backend != "codex" || g.codex(model))
 }
 
-// plan returns nil when the Rust router must serve the request: a backend not switched on, or a
-// feature the glue leaves to Rust (Console keys and budgets, refusal reruns, thread deltas,
-// documents, session model overrides, hosted-tool history for keyed vendors).
-func (g *glue) plan(h http.Header, body []byte, count bool) *plan {
-	if len(g.native) == 0 || h.Get(sessionModel) != "" {
-		return nil
+// plan returns nil, and why, when the whole request must go to Rust: nothing is native, or something only Rust
+// reads (a session model override, a native document, a model the glue cannot place).
+func (g *glue) plan(h http.Header, body []byte, count bool) (*plan, string) {
+	if len(g.native) == 0 {
+		return nil, "nothing native"
+	}
+	if h.Get(sessionModel) != "" {
+		return nil, "session model override"
 	}
 	var req struct {
 		Model  string `json:"model"`
@@ -109,10 +134,10 @@ func (g *glue) plan(h http.Header, body []byte, count bool) *plan {
 			Content json.RawMessage `json:"content"`
 		} `json:"messages"`
 	}
-	if json.Unmarshal(body, &req) != nil || req.Model == "" || req.Thread.Type == "continue" {
-		return nil
+	if json.Unmarshal(body, &req) != nil || req.Model == "" {
+		return nil, "unreadable request"
 	}
-	hosted := false
+	p := &plan{threaded: req.Thread.Type == "continue"}
 	for _, m := range req.Messages {
 		var blocks []struct {
 			Type    string          `json:"type"`
@@ -120,43 +145,29 @@ func (g *glue) plan(h http.Header, body []byte, count bool) *plan {
 		}
 		_ = json.Unmarshal(m.Content, &blocks)
 		for _, b := range blocks {
-			if b.Type == "document" || bytes.Contains(b.Content, []byte(`"document"`)) || strings.Contains(b.Type, "x_search") {
-				return nil
+			if b.Type == "document" || bytes.Contains(b.Content, []byte(`"document"`)) {
+				return nil, "native document"
 			}
-			hosted = hosted || !slices.Contains([]string{"text", "image", "tool_use", "tool_result", "thinking", "redacted_thinking"}, b.Type)
+			p.xSearch = p.xSearch || strings.Contains(b.Type, "x_search")
+			p.hosted = p.hosted || !slices.Contains([]string{"text", "image", "tool_use", "tool_result", "thinking", "redacted_thinking"}, b.Type)
 		}
 	}
 	model := routeModel(req.Model)
-	p := &plan{requested: model, provider: backendOf(model), steps: []step{{original: true, account: -1, model: model}}}
-	if !g.serves(p.provider, model) {
-		return nil
+	p.requested, p.provider = model, familyOf(model)
+	if p.provider == "" {
+		return nil, "model unknown to the glue"
 	}
-	if raw := h.Get(poolHeader); raw != "" && json.Unmarshal([]byte(raw), &p.pool) == nil {
+	p.steps = []step{{original: true, account: -1, model: model}}
+	if raw := h.Get(poolHeader); raw != "" && json.Unmarshal([]byte(raw), &p.pool) == nil && json.Unmarshal([]byte(raw), &p.rawPool) == nil {
 		p.policy = parsePolicy(h.Get(policyHeader))
-		probe, ok := buildChain(p.provider, model, 1, p.policy)
-		steps, ok2 := buildChain(p.provider, model, len(p.pool), p.policy)
-		if !ok || !ok2 {
-			return nil
-		}
-		if slices.ContainsFunc(probe, func(s step) bool { return !s.original }) {
-			p.steps, p.fallback = steps, true
-		}
-		for _, a := range p.pool {
-			if a.APIKey != nil || a.BudgetUSD != nil {
-				return nil
-			}
-		}
-	}
-	for _, s := range p.steps {
-		b := g.backend(s, p.provider)
-		if !g.serves(b, s.model) || (b == "anthropic" && len(p.policy.OnRefusal) > 0 && !count) || (hosted && isKeyed(b)) {
-			return nil
+		if slices.ContainsFunc(buildChain(p.provider, model, 1, p.policy), func(s step) bool { return !s.original }) {
+			p.steps, p.fallback = buildChain(p.provider, model, len(p.pool), p.policy), true
 		}
 	}
 	if count && p.fallback {
 		p.steps = slices.DeleteFunc(p.steps, func(s step) bool { return s.account < 0 || s.model != p.requested })
 		if len(p.steps) == 0 {
-			p.steps, p.fallback = []step{{original: true, account: -1, model: model}}, false
+			p.steps, p.fallback, p.bare = []step{{original: true, account: -1, model: model}}, false, true
 		}
 	}
 	if p.fallback && !count {
@@ -165,7 +176,32 @@ func (g *glue) plan(h http.Header, body []byte, count bool) *plan {
 			p.steps = g.routes.reorder(p.route, p.steps, p.pool, model)
 		}
 	}
-	return p
+	return p, ""
+}
+
+// forwardReason is "" when the glue serves this target itself, else why Rust serves it.
+func (g *glue) forwardReason(s step, p *plan, count bool) string {
+	b := backendOf(s.model)
+	if s.account >= 0 {
+		b = "anthropic"
+		switch {
+		case p.pool[s.account].APIKey != nil:
+			return "console key"
+		case p.pool[s.account].BudgetUSD != nil:
+			return "budget"
+		case len(p.policy.OnRefusal) > 0 && !count:
+			return "on_refusal"
+		}
+	}
+	switch {
+	case !g.serves(b, s.model):
+		return "backend not native"
+	case p.xSearch:
+		return "x_search history"
+	case p.hosted && isKeyed(b):
+		return "hosted tool history"
+	}
+	return ""
 }
 
 func identity(h http.Header) string {
@@ -184,19 +220,35 @@ func owner(s step, p *plan, backend string) string {
 	if s.account >= 0 {
 		return p.pool[s.account].Alias
 	}
+	if backend == "" {
+		return s.model
+	}
 	return backend
 }
 
-// run walks the plan the way fallback::dispatch does: 429, a Claude account's 401 or 404, and 5xx when
-// enabled move on and cool the target; a 400/402/404 walks on while a later target remains.
+// firstChoice is the target that owns a thread delta: the request as routed, or the primary Claude account.
+func firstChoice(s step, p *plan) bool {
+	return s.original || (s.account >= 0 && p.provider == "anthropic" && p.pool[s.account].Primary)
+}
+
+// run walks the plan the way fallback::dispatch does, target by target: the glue serves a native target and
+// Rust serves any other one alone (forward). 429, a Claude account's 401 or 404, and 5xx when enabled move on
+// and cool the target; a 400/402/404 walks on while a later target remains. The glue's cooldowns cover every
+// target it walks; Rust's own only ever show up as a skip.
 func (g *glue) run(w http.ResponseWriter, r *http.Request, body []byte, p *plan) {
 	count := r.URL.Path == "/v1/messages/count_tokens"
 	if !p.fallback {
-		resp := g.attempt(r, body, p, p.steps[0])
-		if p.provider != "anthropic" {
+		s := p.steps[0]
+		if why := g.forwardReason(s, p, count); why != "" {
+			g.whole(w, r, body, p.provider, why)
+			return
+		}
+		resp := g.attempt(r, body, p, s)
+		if p.provider != "anthropic" && !p.bare {
 			resp.Header.Set(servedBy, p.provider+"/"+p.requested)
 		}
-		log.Printf("%s model=%s -> %s %d", r.URL.Path, p.requested, p.provider, resp.StatusCode)
+		g.stats.add(p.provider, "native", "")
+		log.Printf("%s model=%s -> %s %d (native)", r.URL.Path, p.requested, p.provider, resp.StatusCode)
 		copyResponse(w, resp)
 		return
 	}
@@ -209,9 +261,41 @@ func (g *glue) run(w http.ResponseWriter, r *http.Request, body []byte, p *plan)
 			skipped = true
 			continue
 		}
-		resp := g.attempt(r, body, p, s)
+		if p.threaded && !firstChoice(s, p) {
+			if count {
+				break
+			}
+			discard(rejection)
+			log.Printf("%s model=%s -> thread delta cannot leave %s", r.URL.Path, p.requested, p.requested)
+			copyResponse(w, threadUnsupported())
+			return
+		}
+		why := g.forwardReason(s, p, count)
+		var resp *http.Response
+		if why == "" {
+			resp = g.attempt(r, body, p, s)
+		} else {
+			resp = g.forward(r, body, p, s, i < len(p.steps)-1 && !p.threaded)
+			if resp.StatusCode == 429 && resp.Header.Get(servedBy) == "" && bytes.Contains(peek(resp), []byte(exhausted)) {
+				log.Printf("rust skipped %s/%s (its own cooldown, budget, or not routable)", who, s.model)
+				g.stats.add(backend, "rust", "skipped")
+				discard(resp)
+				skipped = true
+				continue
+			}
+		}
+		via := "native"
+		if why != "" {
+			via = "rust"
+		}
+		g.stats.add(backend, via, why)
 		status, on := resp.StatusCode, p.policy.On
-		quota := status == 429 && on.RateLimit
+		log.Printf("target %s/%s backend=%s via=%s%s status=%d", who, s.model, backend, via, paren(why), status)
+		spent, unreadable := false, false
+		if s.account >= 0 && p.pool[s.account].APIKey != nil && (status == 400 || status == 402) {
+			spent, unreadable = keyRefusal(status, peek(resp))
+		}
+		quota := (status == 429 || spent || unreadable) && on.RateLimit
 		rejected := s.account >= 0 && status == 401 && on.Auth
 		serverError := status >= 500 && on.ServerError
 		unavailable := s.account >= 0 && status == 404 && on.ModelUnavailable
@@ -222,6 +306,9 @@ func (g *glue) run(w http.ResponseWriter, r *http.Request, body []byte, p *plan)
 				continue
 			}
 			served := who + "/" + s.model
+			if rs := resp.Header.Get(servedBy); why != "" && rs != "" {
+				served = rs
+			}
 			if i > 0 && status < 300 {
 				log.Printf("quota fallback: requested %s served by %s", p.requested, served)
 			}
@@ -234,7 +321,8 @@ func (g *glue) run(w http.ResponseWriter, r *http.Request, body []byte, p *plan)
 			discard(rejection)
 			return
 		}
-		if !count && !serverError && !unavailable {
+		// Rust already cooled a Console key that ran out of credit, for every model; nothing to add here.
+		if !count && !serverError && !unavailable && !spent && !unreadable {
 			until := g.cool.reject(who, s.model, resp.Header)
 			log.Printf("cooling down %s/%s after %d until %s", who, s.model, status, until.Format(time.RFC3339))
 		}
@@ -246,7 +334,83 @@ func (g *glue) run(w http.ResponseWriter, r *http.Request, body []byte, p *plan)
 	}
 	discard(rejection)
 	log.Printf("%s model=%s -> every target cooling or refused", r.URL.Path, p.requested)
-	writeError(w, 429, "rate_limit_error", "Every Claude account and fallback provider is rate limited", nil)
+	writeError(w, 429, "rate_limit_error", exhausted, nil)
+}
+
+func paren(s string) string {
+	if s == "" {
+		return ""
+	}
+	return "(" + s + ")"
+}
+
+// sentinel is a pool member Rust skips without a call (its credential is not a valid header value). Put after
+// the forwarded target, it keeps Rust's chain non-empty, so Rust fails fast instead of waiting out a provider's
+// own retries, exactly as it does for a target with others after it.
+var sentinel = json.RawMessage(`{"alias":"glue-sentinel","authorization":"\n"}`)
+
+// forward has Rust serve one target of the glue's chain, through its fallback contract: the pool holds only that
+// target's account (and the sentinel), the policy chain only that target. Rust applies everything it owns for the
+// target (key signing and budget, on_refusal, its own model rewrite and thinking fit) and nothing else.
+func (g *glue) forward(r *http.Request, body []byte, p *plan, s step, more bool) *http.Response {
+	members, target := []json.RawMessage{}, s.model
+	switch {
+	case s.account >= 0:
+		members = append(members, p.rawPool[s.account])
+	case s.original:
+		target = p.provider
+	}
+	targets := []string{target}
+	if more {
+		members = append(members, sentinel)
+		if s.account < 0 {
+			targets = append(targets, defaultTiers[0].Models["anthropic"]) // a claude-* target: one step per member, the sentinel
+		}
+	}
+	pol := map[string]any{"chains": map[string][]string{normalize(p.requested): targets}, "on": p.policy.On}
+	if s.account >= 0 && len(p.policy.OnRefusal) > 0 {
+		pol["on_refusal"] = p.policy.OnRefusal
+	}
+	if clean, changed := sanitize(body, isGlueSigned); changed {
+		body = clean
+	}
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, g.rustURL+r.URL.RequestURI(), bytes.NewReader(body))
+	if err == nil {
+		req.Header = r.Header.Clone()
+		for _, k := range hopHeaders {
+			req.Header.Del(k)
+		}
+		poolJSON, _ := json.Marshal(members)
+		req.Header.Set(poolHeader, string(poolJSON))
+		req.Header.Set(policyHeader, string(encode(pol)))
+		var resp *http.Response
+		if resp, err = g.client.Do(req); err == nil {
+			return resp
+		}
+	}
+	log.Printf("rust forward failed: %v", err)
+	return errorResponse(http.StatusBadGateway, "api_error", "rust router connection failed", nil)
+}
+
+func threadUnsupported() *http.Response {
+	b, _ := json.Marshal(map[string]any{"type": "error", "error": map[string]any{"type": "invalid_request_error",
+		"message": "thread: this upstream does not keep thread state; resend the conversation",
+		"details": map[string]string{"error_code": "thread_unsupported_request"}}})
+	h := http.Header{"Content-Type": {"application/json"}, "X-Should-Retry": {"false"}}
+	return &http.Response{StatusCode: 400, Header: h, Body: io.NopCloser(bytes.NewReader(b))}
+}
+
+// keyRefusal is fallback::refusal for a Console key's 400/402: spent credit, or a body that cannot be read.
+func keyRefusal(status int, body []byte) (spent, unreadable bool) {
+	var reply struct {
+		Error struct{ Type, Message string } `json:"error"`
+	}
+	if json.Unmarshal(body, &reply) != nil {
+		return false, true
+	}
+	m := strings.ToLower(reply.Error.Message)
+	return reply.Error.Type == "billing_error" || status == 400 && reply.Error.Type == "invalid_request_error" &&
+		(strings.Contains(m, "credit balance is too low") || strings.Contains(m, "reached your specified") && strings.Contains(m, "api usage limits")), false
 }
 
 func weak(status int) bool { return status == 404 || status == 400 || status == 402 }
@@ -276,6 +440,13 @@ func buffered(resp *http.Response) *http.Response {
 	return resp
 }
 
+// peek reads an error reply (at most 1 MiB) and puts it back.
+func peek(resp *http.Response) []byte {
+	b, _ := io.ReadAll(buffered(resp).Body)
+	resp.Body = io.NopCloser(bytes.NewReader(b))
+	return b
+}
+
 func discard(resp *http.Response) {
 	if resp != nil {
 		resp.Body.Close()
@@ -284,7 +455,10 @@ func discard(resp *http.Response) {
 
 // attempt sends one chain step; a transport failure becomes the 502 the Rust providers answer.
 func (g *glue) attempt(r *http.Request, body []byte, p *plan, s step) *http.Response {
-	backend := g.backend(s, p.provider)
+	backend := backendOf(s.model)
+	if s.account >= 0 {
+		backend = "anthropic"
+	}
 	cross := backend != p.provider
 	var resp *http.Response
 	var err error
@@ -305,6 +479,27 @@ func (g *glue) attempt(r *http.Request, body []byte, p *plan, s step) *http.Resp
 		return errorResponse(http.StatusBadGateway, "api_error", backend+" upstream connection failed", nil)
 	}
 	return resp
+}
+
+// stats counts attempts per backend, how they were served and why Rust served them: GET /glue/stats.
+type stats struct {
+	mu sync.Mutex
+	n  map[string]int
+}
+
+func (s *stats) add(backend, via, why string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.n == nil {
+		s.n = map[string]int{}
+	}
+	s.n[backend+" "+via+paren(why)]++
+}
+
+func (s *stats) json() []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return encode(s.n)
 }
 
 func env(name, fallback string) string {
@@ -355,7 +550,35 @@ func (g *glue) viaCPA(r *http.Request, body []byte, backend, model string, cross
 		resp.Body.Close()
 		resp, err = send()
 	}
+	if err == nil && backend != "codex" {
+		resp = vendorError(resp)
+	}
 	return resp, err
+}
+
+// vendorError is the Rust openai_vendors mapping (gemini::vendor_error): a spent key or quota (401, 402, 403,
+// 429) is a plain 429 with retry-after, a 400/404 about the model a 400, a 5xx a 502; the rest passes.
+func vendorError(resp *http.Response) *http.Response {
+	status := resp.StatusCode
+	if status < 400 {
+		return resp
+	}
+	text := strings.ToLower(string(peek(resp)))
+	h := http.Header{}
+	msg := "openai vendor upstream returned " + strconv.Itoa(status)
+	switch {
+	case status == 401 || status == 402 || status == 403 || status == 429:
+		h.Set("Retry-After", env2(resp.Header.Get("Retry-After"), "60"))
+		resp.Body.Close()
+		return errorResponse(429, "rate_limit_error", msg, h)
+	case (status == 400 || status == 404) && strings.Contains(text, "model"):
+		resp.Body.Close()
+		return errorResponse(400, "invalid_request_error", msg, nil)
+	case status >= 500:
+		resp.Body.Close()
+		return errorResponse(502, "api_error", msg, nil)
+	}
+	return resp
 }
 
 var hopHeaders = []string{"Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Te", "Trailer",
