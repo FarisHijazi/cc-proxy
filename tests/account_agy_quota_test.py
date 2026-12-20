@@ -68,6 +68,26 @@ def test_a_missing_gemini_weekly_window_is_named_unknown():
     assert "Gemini weekly limit unknown" not in quota["parse"](complete, None, NOW)["note"]
 
 
+# Every reply shape: the note is decided by the weekly Gemini bucket alone (a weekly bucket implies a Gemini
+# group), and the per-model five-hour meter appears only when the summary has no Gemini group at all.
+def test_the_note_and_the_per_model_meter_follow_the_weekly_gemini_bucket():
+    no_group = {"groups": [{"displayName": "Claude and GPT models", "buckets": [{"window": "weekly", "remainingFraction": 0.5}]}]}
+    weekly = {"groups": [{"displayName": "Gemini models", "buckets": [{"window": "weekly", "remainingFraction": 0.5}]}]}
+    hourly_only = {"groups": [{"displayName": "Gemini models", "buckets": [{"window": "5h", "remainingFraction": 0.5}]}]}
+    gemini = {"buckets": [{"modelId": "gemini-3-flash", "remainingFraction": 0.25, "resetTime": "2026-12-21T04:00:00Z"}]}
+    base = "one quota per agy login, shared by every client of it"
+    unknown = base + "; Gemini weekly limit unknown here (only `agy usage` reports it on a free account)"
+    cases = [(no_group, gemini, unknown, ["Claude and GPT models · weekly", "Gemini models · 5-hour"]),
+             (no_group, None, unknown, ["Claude and GPT models · weekly"]),
+             (weekly, None, base, ["Gemini models · weekly"]),
+             (weekly, gemini, base, ["Gemini models · weekly"]),
+             (hourly_only, None, unknown, ["Gemini models · 5-hour"]),
+             (hourly_only, gemini, unknown, ["Gemini models · 5-hour"])]
+    for summary, per_model, note, labels in cases:
+        result = quota["parse"](summary, per_model, NOW)
+        assert (result["note"], [w["label"] for w in result["windows"]]) == (note, labels), (summary, per_model)
+
+
 def test_unreadable_fractions_are_left_out_not_zero():
     summary = {"groups": [{"displayName": "X", "buckets": [{"window": "5h"}, {"window": "weekly", "remainingFraction": "1"},
                                                            {"window": "weekly", "remainingFraction": 2}]}]}

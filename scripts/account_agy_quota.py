@@ -207,8 +207,6 @@ def parse(summary, per_model=None, now=None):
         # Not a gap in this reader: no RPC that takes the CLI's token reports that window on a free account
         # (measured 2026-12-20); only the CLI's own `agy usage` shows it.
         note += "; Gemini weekly limit unknown here (only `agy usage` reports it on a free account)"
-    elif not any(gemini(g) for g in groups):
-        note += "; Gemini is the tightest per-model five-hour bucket"
     return {"source": SOURCE, "at": time.time() if now is None else now, "windows": windows, "note": note}
 
 
