@@ -254,7 +254,8 @@ any of the three.
    only a fallback. agy's ids include `claude-*`, so only `agy:`/`agy-agent:` route here. Without a keyring
    (SSH, systemd) agy keeps its token in `~/.gemini/antigravity-cli/antigravity-oauth-token`, which
    `scripts/account_agy_quota.py` reads (daily-cloudcode-pa `retrieveUserQuotaSummary`, plus
-   `retrieveUserQuota` for the Gemini group a Starter summary omits) and never refreshes.
+   `retrieveUserQuota` for the Gemini five-hour bucket a free account's summary omits) and never refreshes;
+   a lapsed token is renewed only by running the CLI's own `agy usage --json` (dashboard paragraph).
 14. **`zai` routes every `glm-*` id and nothing else** (`src/providers/keyed/`, the `ZAI` spec). Z.ai speaks the Messages API, so
    the request is re-serialized from `MessagesRequest` (a fallback substitute's model wins) and sent with only
    `x-api-key`, `anthropic-version` and `anthropic-beta`: never the caller's `Authorization`. Every keyed vendor
@@ -719,7 +720,20 @@ newest 2,000 replies for token totals). `scripts/account_cursor_quota.py` reads 
 `scripts/account_codex_quota.py` reads ChatGPT's `wham/usage` (Codex CLI `/status`) and
 `scripts/account_agy_quota.py` reads agy's `/usage` limits, each with its
 CLI's access token, never refreshing or writing it. Vendor failures are sanitized and isolated;
-other providers' unknown remaining quota must not become zero. `scripts/account_kimi_quota.py` reads
+other providers' unknown remaining quota must not become zero. `scripts/account_agy_quota.py` also shows the
+account behind that login: the email beside the token (`id_token_email`) and the plan (`loadCodeAssist`
+`currentTier`; `paidTier` names the upgrade), on the card as "Antigravity account <email> · <plan>" and as the
+`cc_proxy_provider_plan{provider,plan}` and `cc_proxy_provider_signed_in{provider}` gauges (the email is never a
+label). agy's access tokens last an hour, so a `--serve` host that runs nothing but the proxy is always expired
+there: on a lapsed token, and only then, the reader runs the CLI's own headless `agy usage --json` (agy 1.5.22+;
+from an empty private directory, at most once per 5 minutes per process, `agy` looked up on PATH each time), which
+renews the token under the CLI's lock. It never holds the refresh grant itself, and CLIProxyAPI's Antigravity
+quotas (`FetchAICodeQuotaStatus`, `aicode.googleapis.com`) are not used: they 401 without a token minted from the
+refresh grant. Measured 2026-12-20 on a free account: the weekly Gemini limit is in no RPC that takes the CLI's
+token (`retrieveUserQuotaSummary` holds only "Claude and GPT models"; `retrieveUserQuota` and
+`fetchAvailableModels` hold each model's five-hour bucket), so the token-only card names it unknown and the
+per-model Gemini meter is labelled "Gemini models · 5-hour"; `agy usage` is the one source that has it.
+`scripts/account_kimi_quota.py` reads
 Moonshot monetary credit using the existing Kimi access credential and the router's safe endpoint metadata,
 plus the Coding plan windows (`api.kimi.com/coding/v1/usages`) with the Kimi login. Credit is not token quota.
 `scripts/account_keyed_quota.py` reads Z.ai (`api.z.ai/api/monitor/usage/quota/limit`) and MiniMax

@@ -267,6 +267,27 @@ def test_standing_renders_what_the_accounts_view_shows():
     assert value(m, "cc_proxy_provider_balance", provider="kimi", balance="cash", currency="credits") is None
     assert (value(m, "cc_proxy_traffic_db_bytes"), value(m, "cc_proxy_traffic_disk_free_bytes")) == (1024, 2048)
     assert value(m, "cc_proxy_router_up") == 1
+    # A reader that knows the vendor account adds its plan as a label; a failed or absent plan is left out, never a
+    # made-up tier. The email is NOT a label: no personal data, and this exporter has no free-text labels.
+    assert value(m, "cc_proxy_provider_plan", provider="codex", plan="free-tier") is None, "codex reports no plan here"
+    assert "cc_proxy_provider_plan" not in m, "no snapshot carried an account, so the family is absent"
+
+
+def test_standing_renders_a_vendor_account_plan_without_its_email():
+    standing = runpy.run_path(str(scripts / "account_metrics.py"))["standing"]
+    account = {"email": "user@example.com", "plan": "free-tier", "plan_name": "Antigravity", "upgrade_to": "Google AI Pro",
+               "workspace": False}
+    quota = {"agy": {"windows": [], "account": account}, "agy-api": {"windows": [], "account": account},
+             "kimi": {"windows": [], "account": {**account, "email": "other@example.com", "plan": None}}}
+    text = standing([], {"accounts": {}}, quota, None, None, True)
+    m = samples(text)
+    assert value(m, "cc_proxy_provider_plan", provider="agy", plan="free-tier") == 1
+    assert value(m, "cc_proxy_provider_plan", provider="agy-api", plan="free-tier") == 1, "both backends share the login"
+    assert value(m, "cc_proxy_provider_plan", provider="kimi") is None, "an unread plan is unknown, not a tier"
+    assert "@example.com" not in text, "the account's email never becomes a label"
+    assert value(m, "cc_proxy_provider_signed_in", provider="agy") == 1
+    assert value(m, "cc_proxy_provider_signed_in", provider="kimi") == 1, "signed in even when its plan is unread"
+    assert value(m, "cc_proxy_provider_signed_in", provider="codex") is None, "no account known: absent, not 0"
 
 
 def test_dashboard_metrics_use_cached_account_reads(tmp_path):

@@ -157,6 +157,48 @@ try {
     console.log("ok vendor quota");
   }
   {
+    // An Antigravity account snapshot: who is signed in, on what plan, and a window this reader cannot see is named.
+    const expired = { error: "agy access token expired; agy or the proxy's agy-api renews it on its next use", at: NOW,
+      account: { email: "old@example.com", plan: null, plan_name: null, upgrade_to: null, workspace: null } };
+    const quota = {
+      agy: { source: "Antigravity Cloud Code quota (agy login)", at: NOW,
+        note: "one quota per agy login, shared by every client of it; Gemini weekly limit unknown here (only `agy usage` reports it on a free account)",
+        windows: [
+          { label: "Claude and GPT models · weekly", used: 10, limit: 100, unit: "%", resets_at: null },
+          { label: "Gemini models · 5-hour", used: 26, limit: 100, unit: "%", resets_at: new Date((NOW + 4 * 3600) * 1000).toISOString() }],
+        account: { email: "user@example.com", plan: "free-tier", plan_name: "Antigravity", upgrade_to: "Google AI Pro", workspace: false } },
+      "agy-api": { source: "Antigravity Cloud Code quota (agy login)", at: NOW, windows: [
+          { label: "Claude and GPT models · weekly", used: 0, limit: 100, unit: "%", resets_at: null }],
+        account: { email: "user@example.com", plan: "g1-pro-tier", plan_name: "Google AI Pro", upgrade_to: "Google AI Ultra", workspace: true } },
+      kimi: expired };
+    const { page, close } = await open(browser, { quota });
+    await card(page, "agy").waitFor();
+    const agy = await card(page, "agy").innerText();
+    assert.match(agy, /Antigravity account user@example\.com · free-tier \(Antigravity\)/, "the card names the signed-in account and its plan");
+    assert.match(agy, /upgrade: Google AI Pro/);
+    assert.match(agy, /Gemini weekly limit unknown/, "a window this reader cannot see is said, not omitted");
+    assert.match(agy, /Gemini models · 5-hour\s+26%/);
+    assert.doesNotMatch(agy, /workspace/);
+    const direct = await card(page, "agy-api").innerText();
+    assert.match(direct, /user@example\.com · g1-pro-tier \(Google AI Pro\)/, "the direct backend shares the one agy login");
+    assert.match(direct, /Google Workspace account/);
+    assert.doesNotMatch(direct, /upgrade: Google AI Pro\b(?!ltra)/, "paidTier equals the plan here, so nothing is offered as an upgrade");
+    // An expired token is an unknown quota, never an unknown account.
+    const old = await card(page, "kimi").innerText();
+    assert.match(old, /old@example\.com/); assert.match(old, /agy access token expired/); assert.match(old, /plan unknown/);
+    await close();
+    // Every field comes from a vendor reply or a credential file, so all of it is escaped.
+    const hostile = { account: { email: "<img src=x onerror=alert(1)>@example.com", plan: "<b>free-tier</b>", plan_name: "<script>x</script>",
+                                 upgrade_to: "<i>Ultra</i>", workspace: true } };
+    const hostilePage = await open(browser, { quota: { agy: { source: "x", at: NOW, windows: [], account: hostile.account } } });
+    await card(hostilePage.page, "agy").waitFor();
+    const html = await card(hostilePage.page, "agy").innerHTML();
+    assert.doesNotMatch(html, /<img src=x|<script>|<b>free-tier|<i>Ultra/, "vendor text never becomes markup");
+    assert.equal(await hostilePage.page.locator("#accounts img[src=x]").count(), 0);
+    await hostilePage.close();
+    console.log("ok antigravity account");
+  }
+  {
     const { page, close } = await open(browser, { stall: true });
     await page.waitForTimeout(300);
     assert.equal(await page.locator("#accounts .card").count(), 0, "nothing rendered while state is in flight");

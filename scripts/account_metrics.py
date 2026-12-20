@@ -6,7 +6,8 @@ rows added since the last one. Counters and histograms start when this process d
 a stale snapshot leaves the live gauges out (unknown, not zero) and sets cc_proxy_recorder_up to 0.
 Labels are bounded on purpose: account, model and status, never a session id or an address.
 `standing()` renders what the dashboard's Accounts view shows (subscription usage, ceilings, budgets, month spend,
-vendor quota) from values the dashboard already read; a value not read yet is left out, never zero.
+vendor quota, and a vendor login's plan when its reader knows the account) from values the dashboard already read;
+a value not read yet is left out, never zero.
 """
 
 import os
@@ -220,6 +221,7 @@ def standing(accounts, cfg, quota, db_bytes, disk_free, router_up):
             spend[(alias,)] = entry["spend_usd"]
     aliases = [*cfg.get("accounts", {}), *cfg.get("api_key_accounts", {})]
     used, limit, quota_resets, balances = {}, {}, {}, {}
+    plans, signed_in = {}, {}
     for provider, snapshot in (quota or {}).items():
         if not isinstance(snapshot, dict):  # a reader with no login returns None
             continue
@@ -234,6 +236,14 @@ def standing(accounts, cfg, quota, db_bytes, disk_free, router_up):
         for name, amount in (snapshot.get("balances") or {}).items():
             if isinstance(amount, (int, float)):
                 balances[(provider, name, snapshot.get("currency"))] = amount
+        account = snapshot.get("account")
+        if isinstance(account, dict):
+            # A reader that knows the vendor account (the agy login). The plan is a small fixed set, so it is a
+            # label; the email is personal and free text, so it only decides whether anyone is signed in.
+            if account.get("plan"):
+                plans[(provider, account["plan"])] = 1
+            if account.get("email"):
+                signed_in[(provider,)] = 1
     lines = []
     family(lines, "cc_proxy_account_usage_percent", "gauge", "Subscription usage the provider reports, by window "
            "(five_hour, seven_day, ...).", usage, ("account", "window"))
@@ -254,6 +264,10 @@ def standing(accounts, cfg, quota, db_bytes, disk_free, router_up):
            quota_resets, names)
     family(lines, "cc_proxy_provider_balance", "gauge", "Vendor monetary balance.", balances,
            ("provider", "balance", "currency"))
+    family(lines, "cc_proxy_provider_plan", "gauge", "1 with the plan a vendor login is on, when its reader knows "
+           "the account (an unread plan is absent).", plans, ("provider", "plan"))
+    family(lines, "cc_proxy_provider_signed_in", "gauge", "1 when a vendor login's account is known, even with an "
+           "unread plan (no known account is absent).", signed_in, ("provider",))
     family(lines, "cc_proxy_traffic_db_bytes", "gauge", "Traffic database size, WAL included.",
            {(): db_bytes} if db_bytes is not None else {})
     family(lines, "cc_proxy_traffic_disk_free_bytes", "gauge", "Free space on the traffic database's disk.",

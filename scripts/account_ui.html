@@ -80,6 +80,10 @@
   .badge { font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--track); color: var(--muted); }
   .badge.accent { background: var(--accent); color: #fff; }
   .meter { display: grid; grid-template-columns: 64px 1fr 42px; align-items: center; gap: 8px; font-size: 12px; }
+  /* A vendor's window name ("Claude and GPT models · weekly") cannot fit the 64px column made for Claude's
+     ("5-hour"): it takes its own row instead of wrapping into a tall block. */
+  .meter.long { grid-template-columns: 1fr 42px; }
+  .meter.long > span:first-child { grid-column: 1 / -1; }
   .track { height: 7px; background: var(--track); border-radius: 99px; overflow: hidden; }
   .fill { height: 100%; border-radius: 99px; background: var(--ok); transition: width .4s; }
   .fill.warn { background: var(--warn); } .fill.bad { background: var(--bad); }
@@ -340,10 +344,11 @@ function renderRouting() {
 function meter(name, w) {
   const pct = Math.max(0, Math.min(100, w.utilization));
   const level = pct >= 90 ? "bad" : pct >= 70 ? "warn" : "";
-  return `<div class="meter"><span class="muted">${esc(WINDOW[name] || name)}</span>
+  const label = WINDOW[name] || name, long = label.length > 12;
+  return `<div class="meter${long ? " long" : ""}"><span class="muted">${esc(label)}</span>
     <div class="track" title="${esc(until(w.resets_at))}"><div class="fill ${level}" style="width:${pct}%"></div></div>
     <span>${Math.round(pct)}%</span></div>
-    <div class="small muted" style="margin:-6px 0 0 72px">${[`${Math.round(100 - pct)}% left`, until(w.resets_at)].filter(Boolean).map(esc).join(" · ")}</div>`;
+    <div class="small muted" style="margin:-6px 0 0 ${long ? 0 : 72}px">${[`${Math.round(100 - pct)}% left`, until(w.resets_at)].filter(Boolean).map(esc).join(" · ")}</div>`;
 }
 
 // One flat list, the global chain "*": Claude accounts (the `order`) interleaved with every backend in the
@@ -728,13 +733,23 @@ function providerUsage(u, r) {
     <div class="small muted">${r.last_at ? `last answered ${ago(r.last_at)} ago · ${esc(r.last_model)} · HTTP ${esc(r.last_status ?? "…")}` : `no model calls answered in the last ${u.hours} h`}</div>
     <div class="small muted">Recorded by the ${esc(u.source)}, last ${u.hours} h, as of ${esc(new Date(u.at * 1000).toLocaleTimeString())}${notes.length ? "; " + esc(notes.join("; ")) : ""}.</div>`;
 }
+// Which account a vendor login belongs to and on what plan. Only a reader that knows both sends `account`.
+// An unread plan is said ("plan unknown"), never left blank as if it were free or absent.
+const PLANS = {"free-tier": "Free", "standard-tier": "Standard", "g1-plus-tier": "Google AI Plus", "g1-pro-tier": "Google AI Pro", "g1-ultra-tier": "Google AI Ultra"};
+function accountLine(a) {
+  if (!a || !a.email) return "";
+  const plan = a.plan ? `${esc(a.plan)} (${esc(a.plan_name || PLANS[a.plan] || a.plan)})` : `plan unknown${a.error ? " (" + esc(a.error) + ")" : ""}`;
+  return `<div class="small"><strong>Antigravity account</strong> ${esc(a.email)} · ${plan}` +
+    (a.upgrade_to ? ` · upgrade: ${esc(a.upgrade_to)}` : "") + (a.workspace ? " · Google Workspace account" : "") + "</div>";
+}
 // A vendor-reported quota snapshot; a meter only when the vendor gave both used and limit.
 function providerQuota(name, q) {
   const windows = q?.windows || [], balances = q?.state === "available" && q.balances?.available != null ? q.balances : null;
+  const account = accountLine(q?.account);
   if (!q || q.error || (!windows.length && !balances)) {
-    return `<div class="small"><strong>Quota: unknown.</strong> <span class="muted">${esc(q?.error || q?.note || QUOTA[name])}</span></div>`;
+    return `${account}<div class="small"><strong>Quota: unknown.</strong> <span class="muted">${esc(q?.error || q?.note || QUOTA[name])}</span></div>`;
   }
-  return windows.map((w) => w.used != null && w.limit
+  return account + windows.map((w) => w.used != null && w.limit
       ? meter(w.label, {utilization: w.used / w.limit * 100, resets_at: w.resets_at}) + (w.unit === "%" ? "" :
         `<div class="small muted" style="margin:-4px 0 0 72px">${esc(w.used)} of ${esc(w.limit)} ${esc(w.unit || "")} used · ${esc(+Math.max(w.limit - w.used, 0).toFixed(2))} ${esc(w.unit || "")} left</div>`)
       : `<div class="small"><span class="muted">${esc(w.label)}</span> ${w.used != null ? `${esc(w.used)} ${esc(w.unit || "")} used, limit not reported, remaining unknown` : "unknown"}</div>`).join("") +
