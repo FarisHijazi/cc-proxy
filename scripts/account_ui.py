@@ -405,13 +405,13 @@ class Dashboard:
         hit = self.cache.get("provider_quota")
         if not hit or time.time() - hit[0] >= QUOTA_CACHE_S or hit[2] != base:
             cursor_login = cursor_backend_token()
+            cli_path, api_path = agy_token_path(), agy_api_token_path()
+            shared_agy = _agy["same_file"](cli_path, api_path)
             readers = {"codex": codex_quota, "cursor-cli": lambda: cursor_card_quota(cursor_quota()),
-                       "kimi": lambda: kimi_quota(base_url=base),
-                       # Each agy backend reads the session file ITS backend uses: `agy-api` can be pointed at
-                       # another login (CCP_AGY_API_TOKEN_FILE), so the two cards are not assumed to be one account.
-                       "agy": lambda: agy_quota(path=agy_token_path()),
-                       "agy-api": lambda: agy_quota(path=agy_api_token_path()),
+                       "kimi": lambda: kimi_quota(base_url=base), "agy": lambda: agy_quota(path=cli_path),
                        "zai": zai_quota, "minimax": minimax_quota, "grok": grok_quota}
+            if not shared_agy:
+                readers["agy-api"] = lambda: agy_quota(path=api_path)
             if cursor_login and cursor_login[1] != "cursor-agent":
                 readers["cursor"] = lambda: cursor_card_quota(cursor_quota(token=cursor_login[0]))
             with ThreadPoolExecutor(len(readers)) as pool:
@@ -422,6 +422,8 @@ class Dashboard:
                     snapshots[name] = future.result()
                 except Exception as error:  # noqa: BLE001 - optional provider data cannot take down the dashboard
                     snapshots[name] = {"error": f"{name} quota: {type(error).__name__}"}
+            if shared_agy:
+                snapshots["agy-api"] = snapshots["agy"]
             if cursor_login and cursor_login[1] == "cursor-agent":
                 snapshots["cursor"] = snapshots["cursor-cli"]
             hit = self.cache["provider_quota"] = (time.time(), snapshots, base)
