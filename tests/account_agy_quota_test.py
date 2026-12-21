@@ -3,6 +3,7 @@ leaks. Vendor readers are always stubs: with `run` and `call` injected, no test 
 
 import json
 import runpy
+import sys
 import threading
 import urllib.error
 from pathlib import Path
@@ -141,10 +142,13 @@ def test_unreadable_fractions_and_windows_are_left_out_not_zero():
     assert quota["parse"](summary, None, NOW)["windows"] == []
 
 
-def test_a_window_named_twice_is_kept_once():
-    summary = {"groups": [{"displayName": "X", "buckets": [{"window": "weekly", "remainingFraction": 1},
-                                                          {"window": "weekly", "remainingFraction": 0}]}]}
-    assert [w["used"] for w in quota["parse"](summary, None, NOW)["windows"]] == [0]
+def test_a_window_named_twice_is_kept_once_and_the_more_used_one_wins():
+    # Whichever order they arrive in: a spent bucket is never hidden by a full one that shares its name.
+    full = {"window": "weekly", "remainingFraction": 1}
+    spent = {"window": "weekly", "remainingFraction": 0}
+    for buckets in ([full, spent], [spent, full]):
+        summary = {"groups": [{"displayName": "X", "buckets": buckets}]}
+        assert [w["used"] for w in quota["parse"](summary, None, NOW)["windows"]] == [100]
 
 
 def test_the_cli_reply_yields_every_window_with_the_window_the_cli_names():
@@ -410,13 +414,13 @@ def test_a_lapsed_token_is_renewed_by_the_cli_and_the_plan_read_with_what_it_wro
     assert SECRET not in text and "RENEWED-TOKEN-ABC" not in text and result["account"]["email"] == "user@example.com"
 
 
-def test_a_lapsed_token_with_no_cli_is_an_expired_unknown_that_still_reads_the_plan():
+def test_a_lapsed_token_with_no_cli_is_an_expired_unknown_that_sends_nothing():
     calls = []
     result = quota["agy_quota"](NOW, login=(SECRET, True), run=None, call=plan_call(calls),
                                 login_doc={"id_token_email": "user@example.com"})
-    assert "error" in result and "expired" not in result["error"]
-    assert calls == [("SECRET-TOKEN-XYZ", "loadCodeAssist")], "the quota RPCs are skipped with a lapsed token"
-    assert result["account"]["plan"] == "free-tier" and result["account"]["signed_in"] is None
+    assert "error" in result and "expired" not in result["error"] and "windows" not in result
+    assert calls == [], "a token known to be lapsed is sent nowhere: Google would only answer 401 to it"
+    assert result["account"]["plan"] is None and result["account"]["signed_in"] is None
 
 
 def test_while_the_gate_holds_the_cli_back_the_rpcs_answer_and_say_so():
@@ -460,7 +464,7 @@ def test_a_lapsed_token_or_a_transport_failure_proves_nothing_about_the_sign_in(
         raise urllib.error.URLError("down")
     result = quota["agy_quota"](NOW, login=("tok", True), run=None, call=down, login_doc={"id_token_email": "user@example.com"})
     assert result["account"]["signed_in"] is None and result["account"]["email"] == "user@example.com"
-    assert result["error"] == "agy quota unknown (loadCodeAssist: URLError)"
+    assert result["error"] == "agy quota unknown (the access token has lapsed)", "nothing is sent, so nothing can be blamed"
 
 
 def test_a_malformed_cli_reply_never_raises_and_keeps_the_account():
@@ -573,3 +577,195 @@ def test_a_stub_patched_into_the_dict_run_path_returns_does_not_take():
     # The trap that hid the race above: run_path's dict is a copy, the functions read the live globals.
     ui = runpy.run_path(str(Path(__file__).parents[1] / "scripts/account_ui.py"), run_name="account_ui")
     assert "agy_quota" in ui and ui["agy_quota"].__globals__ is not ui
+
+
+# ---- what a second review found (each one reproduced there before it was fixed) -------------------
+
+def two_sessions(tmp_path, monkeypatch, cli_expiry="2026-11-24T13:20:00Z", api_expiry="2026-11-24T13:20:00Z",
+                 api_token="TOKEN-B"):
+    """The CLI's own session (lapsed) and ANOTHER session the agy-api backend is pointed at (lapsed too)."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cli = tmp_path / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    other = tmp_path / "other-token"
+    cli.parent.mkdir(parents=True)
+    write(cli, "TOKEN-A", cli_expiry, "cli@example.com")
+    write(other, api_token, api_expiry, "api@example.com")
+    return cli, other
+
+
+def write(path, access, expiry, email):
+    path.write_text(json.dumps({"id_token_email": email, "token": {"access_token": access, "expiry": expiry}}))
+
+
+def plan_and_summary(calls):
+    """The RPCs as Google answers them: a 401 for a lapsed token, else that token's plan and the summary."""
+    def call(token, method):
+        calls.append((token, method))
+        if token in ("TOKEN-A", "TOKEN-B"):  # lapsed: Google refuses them
+            raise urllib.error.HTTPError("https://x", 401, "UNAUTHENTICATED", {}, None)
+        if method == "loadCodeAssist":
+            return ACCOUNT["loadCodeAssist"]
+        return SUMMARY
+    return call
+
+
+def test_the_cli_is_run_only_for_the_cli_s_own_session_never_for_another(tmp_path, monkeypatch):
+    """`agy usage` reads and renews only the CLI's own session. A card for another session (agy-api can be
+    pointed at one) used to run it too, and so showed the CLI account's quota under the other account's name."""
+    cli, other = two_sessions(tmp_path, monkeypatch)
+    ran, calls = [], []
+    # The CLI renews ITS OWN file and reports ITS OWN account's numbers.
+    def renewing(argv, cwd, binary=None):
+        ran.append(argv)
+        cli.write_text(json.dumps({"id_token_email": "cli@example.com", "token": {"access_token": "TOKEN-A2", "expiry": "2026-11-24T15:20:00Z"}}))
+        return json.dumps(USAGE), True
+    quota["reset_cli_gate"]()
+    result = quota["agy_quota"](NOW, run=renewing, call=plan_and_summary(calls), path=str(other))
+    assert ran == [], "the other session's card never runs the CLI"
+    assert "windows" not in result, "nothing to read yet: unknown from the RPC side"
+    assert result["account"]["email"] == "api@example.com" and result["account"]["signed_in"] is None
+    assert all(token == "TOKEN-B" for token, _ in calls), "only its own token is ever sent"
+    assert "TOKEN-A" not in json.dumps(result)
+    # The CLI's own card still runs it, and shows its own account.
+    quota["reset_cli_gate"]()
+    own = quota["agy_quota"](NOW, run=renewing, call=plan_and_summary(calls), path=str(cli))
+    assert ran == [["agy", "usage", "--json"]] and own["account"]["email"] == "cli@example.com"
+    assert [w["label"] for w in own["windows"]] == USAGE_LABELS
+
+
+def _both_cards_at_once(cli, other, calls):
+    """Both cards' readers in two threads: the CLI's own session and ANOTHER session. The CLI renews its own
+    file only (as the real one does) and reports its own account. Returns what each card got, by path."""
+    ran, seen = [], {}
+
+    def renewing(argv, cwd, binary=None):
+        ran.append(argv)
+        write(cli, "TOKEN-A2", "2026-11-24T15:20:00Z", "cli@example.com")
+        return json.dumps(USAGE), True
+
+    def read(path, results):
+        results[path] = quota["agy_quota"](NOW, run=renewing, call=plan_and_summary(calls), path=path)
+    for first in (0, 1):  # which thread starts first is decided by the loop index, never left to chance
+        write(cli, "TOKEN-A", "2026-11-24T13:20:00Z", "cli@example.com")
+        write(other, "TOKEN-B", "2026-11-24T13:20:00Z", "api@example.com")
+        order = [str(cli), str(other)] if first == 0 else [str(other), str(cli)]
+        threads = [threading.Thread(target=read, args=(path, seen)) for path in order]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        yield ran[:], dict(seen)
+        ran.clear()
+
+
+def test_two_sessions_in_both_thread_orders_never_mix_one_account_with_the_other(tmp_path, monkeypatch):
+    """The real reader, two different files, both cards at once. `agy usage` reads and renews only the CLI's
+    own session, so the other session's card must never carry the CLI's numbers under its own name."""
+    cli, other = two_sessions(tmp_path, monkeypatch)
+    for ran, seen in _both_cards_at_once(cli, other, []):
+        quota["reset_cli_gate"]()
+        assert ran == [["agy", "usage", "--json"]], "the CLI runs once, and only for the CLI's own session"
+        own, other_card = seen[str(cli)], seen[str(other)]
+        assert own["account"]["email"] == "cli@example.com" and [w["label"] for w in own["windows"]] == USAGE_LABELS
+        assert other_card["account"]["email"] == "api@example.com" and "windows" not in other_card, \
+            "the other session stays unknown while its own token is lapsed; it never borrows the CLI's numbers"
+        for card in (own, other_card):
+            text = json.dumps(card)
+            assert "TOKEN-A" not in text.replace("TOKEN-A2", "") and "TOKEN-B" not in text
+
+
+def test_another_session_with_a_live_token_reads_its_own_quota_never_the_cli_s(tmp_path, monkeypatch):
+    _, other = two_sessions(tmp_path, monkeypatch, api_expiry="2026-11-24T15:00:00Z", api_token="TOKEN-B2")
+    ran = []
+    calls = []
+    quota["reset_cli_gate"]()
+    live = quota["agy_quota"](NOW, run=usage_run(ran), call=plan_and_summary(calls), path=str(other))
+    assert ran == [], "not the CLI's own session: the CLI is not run for it"
+    assert live["source"] == quota["SOURCE"], "its own numbers, over the RPCs, with its own token"
+    assert [w["label"] for w in live["windows"]] == ["Claude and GPT models · weekly", "Claude and GPT models · 5-hour"]
+    assert live["account"]["email"] == "api@example.com" and all(t == "TOKEN-B2" for t, _ in calls)
+
+
+def test_a_lapsed_token_is_never_sent_so_it_can_never_read_as_signed_out(tmp_path, monkeypatch):
+    """A token known to be lapsed used to be sent to loadCodeAssist anyway; Google's 401 then showed
+    'signed out, run agy login' for a session that only needed renewing."""
+    cli, _ = two_sessions(tmp_path, monkeypatch)
+    monkeypatch.setitem(LIVE, "token_path", lambda: str(cli))  # the live globals, not the run_path copy
+    for run in (None, lambda *a, **k: (json.dumps({"status": "ERROR", "error_message": "offline"}), False)):
+        quota["reset_cli_gate"]()
+        calls = []
+        result = quota["agy_quota"](NOW, run=run, call=plan_and_summary(calls), path=str(cli))
+        assert calls == [], "a token known to be lapsed is sent nowhere"
+        assert result["account"]["signed_in"] is None, "lapsed proves nothing"
+        assert result["account"]["email"] == "cli@example.com" and "windows" not in result
+        assert "agy login" not in result["error"] and "lapsed" in result["error"]
+    # A 401 for a token that was NOT known to be lapsed is still a real refusal.
+    def refused(token, method):
+        raise urllib.error.HTTPError("https://x", 401, "UNAUTHENTICATED", {}, None)
+    result = quota["agy_quota"](NOW, login=("tok", False), run=None, call=refused, login_doc={"id_token_email": "user@example.com"})
+    assert result["account"]["signed_in"] is False and "run `agy login`" in result["error"]
+
+
+def test_the_email_and_the_plan_always_come_from_the_same_read_of_the_file(tmp_path, monkeypatch):
+    """If the file changes to another account while the CLI runs, the card must not keep the first account's
+    email beside the second's plan."""
+    cli, _ = two_sessions(tmp_path, monkeypatch)
+
+    def switching(argv, cwd, binary=None):
+        cli.write_text(json.dumps({"id_token_email": "other@example.com", "token": {"access_token": "TOKEN-C", "expiry": "2026-11-24T15:20:00Z"}}))
+        return json.dumps(USAGE), True
+    calls = []
+    quota["reset_cli_gate"]()
+    result = quota["agy_quota"](NOW, run=switching, call=plan_and_summary(calls), path=str(cli))
+    assert result["account"]["email"] == "other@example.com", "the email follows the token the plan was read with"
+    assert calls == [("TOKEN-C", "loadCodeAssist")]
+
+
+def test_an_unhashable_window_value_never_raises():
+    for window in ([], {}, 1, True, None):
+        bad = {"window": window, "remaining_fraction": 0.5, "reset_time": "2026-12-21T00:00:00Z"}
+        # beside a good bucket: only the good one is shown
+        mixed = {"status": "SUCCESS", "command": {"data": {"groups": [{"name": "G", "buckets": [bad,
+                   {"window": "weekly", "remaining_fraction": 0.2}]}]}}}
+        assert quota["parse_usage"](mixed) == [{"label": "G · weekly", "used": 80, "limit": 100, "unit": "%", "resets_at": None}]
+        # alone: the CLI's reply has nothing readable, so the quota comes from the RPCs and nothing raises
+        ran = []
+        only_bad = {"status": "SUCCESS", "command": {"data": {"groups": [{"name": "G", "buckets": [bad]}]}}}
+        quota["reset_cli_gate"]()
+        result = quota["agy_quota"](NOW, login=("tok", False), run=usage_run(ran, reply=only_bad), call=plan_call())
+        assert ran == [["agy", "usage", "--json"]] and result["source"] == quota["SOURCE"]
+        assert [w["label"] for w in result["windows"]] == ["Claude and GPT models · weekly", "Claude and GPT models · 5-hour"]
+        assert "agy usage: no quota reported" in result["note"], "and the card says the CLI's reply was empty"
+
+
+def test_a_name_collision_never_hides_the_spent_bucket():
+    # Two groups whose names are not plain names both become "Models": the spent one must win the label.
+    groups = [{"name": "Gemini 3.1: Pro", "buckets": [{"window": "weekly", "remaining_fraction": 1}]},
+              {"name": "Claude/GPT models", "buckets": [{"window": "weekly", "reset_time": "2026-12-21T14:59:43Z"}]}]
+    windows = quota["parse_usage"]({"status": "SUCCESS", "command": {"data": {"groups": groups}}})
+    assert windows == [{"label": "Models · weekly", "used": 100, "limit": 100, "unit": "%", "resets_at": "2026-12-21T14:59:43Z"}]
+    same_name = [{"name": "Gemini Models", "buckets": [{"window": "weekly", "remaining_fraction": 0}]},
+                 {"name": "Gemini Models", "buckets": [{"window": "weekly", "remaining_fraction": 0.4}]}]
+    assert [w["used"] for w in quota["parse_usage"]({"command": {"data": {"groups": same_name}}})] == [100]
+
+
+def test_settings_are_resolved_the_way_the_router_resolves_them(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for name in ("CCP_AGY_API_TOKEN_FILE", "CCP_CONFIG_DIR", "XDG_CONFIG_HOME"):
+        monkeypatch.delenv(name, raising=False)
+    (tmp_path / "config.json").write_text(json.dumps({"agyApi": {"tokenFile": " /srv/b-token "}, "agy": {"binary": " /opt/agy "}}))
+    monkeypatch.setenv("CCP_CONFIG_DIR", str(tmp_path))
+    assert quota["api_token_path"]() == "/srv/b-token", "trimmed, as the router's non_blank does"
+    assert quota["agy_binary"]() is None, "an absolute setting that is not executable is not used"
+    monkeypatch.setenv("CCP_AGY_API_TOKEN_FILE", "   ")
+    assert quota["api_token_path"]() == "/srv/b-token", "a blank environment value falls through to the file"
+    monkeypatch.setenv("CCP_AGY_API_TOKEN_FILE", " /srv/env-token ")
+    assert quota["api_token_path"]() == "/srv/env-token"
+    monkeypatch.delenv("CCP_AGY_API_TOKEN_FILE")
+    monkeypatch.delenv("CCP_CONFIG_DIR")
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "elsewhere"))
+    home_config = tmp_path / ".config" / "claude-code-proxy"
+    home_config.mkdir(parents=True)
+    (home_config / "config.json").write_text(json.dumps({"agyApi": {"tokenFile": "/srv/mac-token"}}))
+    assert quota["api_token_path"]() == "/srv/mac-token", "on macOS the router ignores XDG_CONFIG_HOME"

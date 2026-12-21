@@ -23,6 +23,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -55,20 +56,34 @@ def token_path():
     return os.path.join(os.path.expanduser("~"), ".gemini/antigravity-cli/antigravity-oauth-token")
 
 
+def _router_setting(env_name, section, key):
+    """A setting the Rust router reads: the environment first, else `section.key` in its config.json. Resolved
+    the way the router does it (config.rs `agy_api_setting`, `resolve_config_dir`): the value is trimmed, a blank
+    one falls through to the file, and `CCP_CONFIG_DIR` names the config dir, else XDG's (not on macOS, where
+    the router always uses ~/.config). None when neither names it."""
+    def blank(value):
+        return value.strip() if isinstance(value, str) and value.strip() else None
+    setting = blank(os.environ.get(env_name))
+    if setting:
+        return setting
+    if os.environ.get("CCP_CONFIG_DIR"):
+        config_dir = os.environ["CCP_CONFIG_DIR"]
+    elif sys.platform == "darwin":
+        config_dir = os.path.expanduser("~/.config/claude-code-proxy")
+    else:
+        config_dir = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "claude-code-proxy")
+    try:
+        with open(os.path.join(config_dir, "config.json")) as f:
+            node = json.load(f).get(section)
+        return blank(node.get(key)) if isinstance(node, dict) else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 def api_token_path():
     """The session file the router's `agy-api` backend uses: its own setting, else the CLI's (config.rs
-    `agy_api_token_file`). `CCP_CONFIG_DIR` and XDG name the router's config dir, as the router and glue resolve it."""
-    setting = os.environ.get("CCP_AGY_API_TOKEN_FILE")
-    if not setting:
-        config_dir = os.environ.get("CCP_CONFIG_DIR") or os.path.join(
-            os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "claude-code-proxy")
-        try:
-            with open(os.path.join(config_dir, "config.json")) as f:
-                agy_api = json.load(f).get("agyApi")
-            setting = agy_api.get("tokenFile") if isinstance(agy_api, dict) else None
-        except (OSError, ValueError, AttributeError):
-            setting = None
-    return setting if isinstance(setting, str) and setting.strip() else token_path()
+    `agy_api_token_file`)."""
+    return _router_setting("CCP_AGY_API_TOKEN_FILE", "agyApi", "tokenFile") or token_path()
 
 
 def read_login_doc(path, tries=3):
@@ -142,20 +157,10 @@ def agy_binary():
     `~/.local/bin/agy` (the router's own order, config.rs `agy_binary` and agy::agy_binary). None when nowhere.
     A configured name that is not an absolute path is looked up on PATH: it is never resolved against the
     private directory the CLI runs in."""
-    configured = os.environ.get("CCP_AGY_BINARY", "").strip()
-    if not configured:
-        config_dir = os.environ.get("CCP_CONFIG_DIR") or os.path.join(
-            os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "claude-code-proxy")
-        try:
-            with open(os.path.join(config_dir, "config.json")) as f:
-                agy = json.load(f).get("agy")
-            configured = agy.get("binary") if isinstance(agy, dict) else None
-            configured = configured.strip() if isinstance(configured, str) else ""
-        except (OSError, ValueError, AttributeError):
-            configured = ""
-    name = "agy" if not configured or os.path.basename(configured) != configured else configured
+    configured = _router_setting("CCP_AGY_BINARY", "agy", "binary") or "agy"
     if os.path.isabs(configured):
         return configured if os.access(configured, os.X_OK) else None
+    name = os.path.basename(configured)
     return shutil.which(name) or next((p for p in (os.path.expanduser(f"~/.local/bin/{name}"),) if os.access(p, os.X_OK)), None)
 
 
@@ -218,7 +223,8 @@ def _bucket(node, fraction_key, reset_key):
     Google leaves the fraction out when it is 0 (a proto3 default), so a bucket with a window and a reset time
     but no fraction is one with NOTHING left: it is shown as spent, never dropped. A bucket with neither is not
     known to be a live window, so it is left out rather than drawn as a full bar."""
-    if not isinstance(node, dict) or node.get("window") not in WINDOWS:
+    window = node.get("window") if isinstance(node, dict) else None
+    if not isinstance(window, str) or window not in WINDOWS:  # a list or dict here must never raise
         return None
     fraction, reset = node.get(fraction_key), node.get(reset_key)
     if fraction is None and reset:
@@ -241,8 +247,10 @@ def _name(value):
 def _meters(groups, name_key, fraction_key, reset_key):
     """`groups[]{name, buckets[]{window, fraction, reset}}` -> the card's windows, in the vendor's order. Both
     of Google's shapes are this one, camelCase over RPC and snake_case from the CLI. Malformed groups and buckets
-    are skipped: vendor data never raises into the dashboard. A window named the same twice is kept once."""
-    windows, seen = [], set()
+    are skipped: vendor data never raises into the dashboard.
+    A label that appears twice is kept once, and the MORE USED of the two wins: a spent bucket is never hidden by
+    a full one that shares its name (two groups whose names both fall back to "Models", or one name sent twice)."""
+    windows, index = [], {}
     for group in groups if isinstance(groups, list) else []:
         buckets = group.get("buckets") if isinstance(group, dict) else None
         for bucket in buckets if isinstance(buckets, list) else []:
@@ -251,10 +259,13 @@ def _meters(groups, name_key, fraction_key, reset_key):
                 continue
             left, reset = read
             label = f'{_name(group.get(name_key))} · {WINDOWS[bucket["window"]]}'
-            if label not in seen:
-                seen.add(label)
-                windows.append({"label": label, "used": round((1 - left) * 100, 1), "limit": 100, "unit": "%",
-                                "resets_at": reset})
+            window = {"label": label, "used": round((1 - left) * 100, 1), "limit": 100, "unit": "%", "resets_at": reset}
+            if label in index:
+                if window["used"] > windows[index[label]]["used"]:
+                    windows[index[label]] = window
+                continue
+            index[label] = len(windows)
+            windows.append(window)
     return windows
 
 
@@ -362,17 +373,31 @@ def rpc_quota(account, token, call, now):
     return parse(summary, None, now)
 
 
+def same_file(a, b):
+    """Whether two paths name the same file (symlinks and `..` resolved); False when either is missing."""
+    try:
+        return a is not None and b is not None and os.path.realpath(a) == os.path.realpath(b)
+    except (OSError, TypeError, ValueError):
+        return False
+
+
 def agy_quota(now=None, login=None, call=rpc, login_doc=None, run=run, path=None):
     """Card quota for one agy session file (`path`, the CLI's by default). None without a readable session
     (unknown, not zero); {"error": ...} when the quota could not be read on any path.
     `account` is added whenever a session file is readable: `email` from that file, `plan` from loadCodeAssist,
     and `signed_in` False only when something positively said so (the CLI's own "not signed in", or a 401 from
-    Google); a lapsed token alone proves nothing, so it stays None (unknown).
-    `login` (a test's `(access token, expired)` with the email in `login_doc`) and `run` are for tests."""
+    Google for a token that was NOT known to be lapsed); a lapsed token proves nothing, so it stays None.
+    `login` (a test's `(access token, expired)` with the email in `login_doc`) and `run` are for tests.
+
+    `agy usage` reads and renews only the CLI's OWN session file, whatever file this card is for. So the CLI is
+    run only when `path` is that file: a card for another session (`agy-api` can be pointed at one) goes straight
+    to the RPCs with its own token, and never shows the CLI's account under another name."""
+    uses_cli = login is not None  # a test's login stands for the CLI's own
     if login is not None:
         token, expired, email = login[0], login[1], (login_doc or {}).get("id_token_email")
     else:
         path = path or token_path()
+        uses_cli = same_file(path, token_path())
         # The token and whose it is come from ONE read of the file, so a card never pairs one account's email
         # with another's plan (a sign-in that changes between two reads).
         access, expiry, email = read_login_doc(path)
@@ -386,10 +411,20 @@ def agy_quota(now=None, login=None, call=rpc, login_doc=None, run=run, path=None
         account["signed_in"] = False
         return {"error": reason, "account": account}
 
+    def reread():
+        """The file again, after a CLI run: token, expiry and email from ONE read, so the plan is never read with
+        one account's token under another's email. Nothing changes while the new read is still lapsed."""
+        nonlocal token, expired
+        access, expiry, email = read_login_doc(path)
+        fresh = _expired(access, expiry, now)
+        if fresh[0] and not fresh[1]:
+            token, expired = fresh
+            account["email"] = email
+
     # The CLI first: it has every bucket, and it renews the token itself. When the gate holds it back, or no
     # `agy` is installed, the RPCs still answer with the token in the file.
     cli, held = None, None
-    if run is not None:
+    if run is not None and uses_cli:
         if cli_allowed():  # the gate's own clock: `now` is a wall-clock reading and must not reach it
             try:
                 cli = cli_quota(now, run)
@@ -402,13 +437,11 @@ def agy_quota(now=None, login=None, call=rpc, login_doc=None, run=run, path=None
                 # would 401). Waiting returns at once when nothing is in flight; when something is, the file is
                 # read again only after the CLI had its chance to rewrite it.
                 cli_waited_out()
-                fresh = read_token(path, now)
-                if fresh and not fresh[1]:
-                    token, expired = fresh
+                reread()
     if cli and cli.get("windows"):
-        # The CLI just rewrote the file: the plan is read with what it wrote, not with the token read before.
-        fresh = read_token(path, now) if path else None
-        read_plan(account, fresh[0] if fresh and not fresh[1] else token, call)
+        if path:
+            reread()  # the CLI just rewrote the file: the plan is read with what it wrote
+        read_plan(account, token, call)
         cli["account"] = account
         return cli
     if cli and cli.get("signed_out"):
@@ -418,12 +451,17 @@ def agy_quota(now=None, login=None, call=rpc, login_doc=None, run=run, path=None
     if not expired:
         result = rpc_quota(account, token, call, now)
         quota_error = account.pop("error", None)  # remembered for the 401 check; a failure is not the plan's
-        if result is not None:
-            read_plan(account, token, call)  # a failed plan read leaves its own reason on `account`
-            if cli_note:
-                result["note"] += f" ({cli_note})"
-            result["account"] = account
-            return result
+    if result is not None:
+        read_plan(account, token, call)  # a failed plan read leaves its own reason on `account`
+        if cli_note:
+            result["note"] += f" ({cli_note})"
+        result["account"] = account
+        return result
+    # Still no quota. A token known to be lapsed is sent nowhere: Google would answer 401 to it, and that must
+    # never be read as "signed out" for a session that only needs renewing.
+    if expired:
+        reasons = [r for r in (cli_note, "the access token has lapsed") if r]
+        return {"error": "agy quota unknown" + (f" ({'; '.join(reasons)})" if reasons else ""), "account": account}
     read_plan(account, token, call)
     if "HTTP 401" in (quota_error or "") or account.get("error") == "loadCodeAssist HTTP 401":
         return signed_out("Google refused this session (401); run `agy login`")
