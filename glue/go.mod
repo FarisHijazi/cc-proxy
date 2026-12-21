@@ -2,7 +2,10 @@ module github.com/FarisHijazi/cc-proxy/glue
 
 go 1.26.10
 
-require github.com/router-for-me/CLIProxyAPI/v8 v8.1.27
+require (
+	github.com/router-for-me/CLIProxyAPI/v8 v8.1.27
+	github.com/sirupsen/logrus v1.9.3
+)
 
 require (
 	cloud.google.com/go/compute/metadata v0.3.0 // indirect
@@ -54,7 +57,6 @@ require (
 	github.com/pion/webrtc/v4 v4.2.17 // indirect
 	github.com/redis/go-redis/v9 v9.19.0 // indirect
 	github.com/refraction-networking/utls v1.8.2 // indirect
-	github.com/sirupsen/logrus v1.9.3 // indirect
 	github.com/skratchdot/open-golang v0.0.0-20200116055534-eef842397966 // indirect
 	github.com/tiktoken-go/tokenizer v0.8.1 // indirect
 	github.com/twitchyliquid64/golang-asm v0.15.1 // indirect

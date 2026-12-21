@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/sirupsen/logrus"
 )
 
 func jwt(claims map[string]any) string {
@@ -118,4 +120,15 @@ func newGlueServer(t *testing.T, g *glue) string {
 	s := newGlue(t, g.rust)
 	s.Config.Handler = g
 	return s.URL
+}
+
+func TestMaskedKeysNeverReachTheLog(t *testing.T) {
+	var buf strings.Builder
+	l := logrus.New()
+	l.SetOutput(&buf)
+	l.AddHook(redactKeys{})
+	l.WithField("auth", "api_key=sk-o...abcd").Warnf("402 | upstream execution failed: provider=openrouter auth=api_key=sk-o...abcd err=x")
+	if strings.Contains(buf.String(), "sk-o") || !strings.Contains(buf.String(), "api_key=<redacted>") {
+		t.Fatalf("log line: %s", buf.String())
+	}
 }

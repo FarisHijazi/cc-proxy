@@ -90,11 +90,22 @@ headers, `x-claude-codex-served-by`, `/healthz`). It starts the Rust router (`CC
 for byte. `CCP_GLUE_NATIVE` (comma list, default empty = pure forwarder) names the backends it serves: `anthropic`
 (byte-exact passthrough), `codex` and the OpenAI vendor rows (through an unmodified CLIProxyAPI, pinned in
 `glue/go.mod`, on its own loopback port), `zai`/`minimax`/`deepseek` (own small relay keeping the `ccp:<vendor>:v1:`
-markers). A request is native only when every target of its chain is native; anything else (Console keys and
-budgets, `on_refusal`, thread deltas, documents, session-model overrides, Codex ids CLIProxyAPI does not list,
-unknown chain targets, inbound auth or auto-review configured) goes to Rust whole. Rollback of one backend = drop
-it from `CCP_GLUE_NATIVE`. The three CLIProxyAPI internals it relies on are listed at the top of `glue/cpa.go`;
+markers). The glue walks every pooled request's chain itself (`run` in `glue/glue.go`, a port of
+`fallback::dispatch`) and decides per target: a native target is served by the glue, any other is forwarded to Rust
+alone (`forward`): the pool header holds only that target's account, the policy only a one-target chain under the
+requested model's key, plus a `glue-sentinel` pool member Rust skips without a call when more targets follow, so Rust
+fails fast as it does mid-chain. Rust keeps what only it does for that target (Console keys and budgets,
+`on_refusal`, Codex ids CLIProxyAPI does not list, Cursor/Kimi/Gemini/Grok/agy). Cooldowns: the glue records every
+cooldown of the targets it walks and checks them before any attempt or forward; Rust's copy of a forwarded target's
+cooldown expires no later than the glue's, and a target Rust skips (its own cooldown, a spent key, unroutable)
+comes back as Rust's exhaustion 429 without `x-claude-codex-served-by`, which the glue counts as a skip, never as a
+cooldown. Only native documents, session-model overrides and models `familyOf` cannot place go to Rust whole, as
+does everything when inbound auth or auto-review is configured. Every target logs `target <who>/<model>
+backend=<b> via=native|rust(<reason>)`; `GET /glue/stats` counts them per backend and reason, so a cutover is
+verified from the log. Rollback of one backend = drop it from `CCP_GLUE_NATIVE`. The three CLIProxyAPI internals it relies on are listed at the top of `glue/cpa.go`;
 startup fails if they break. CLIProxyAPI still makes two version lookups at start (antigravity, Grok CLI on npm).
+OpenAI-vendor errors from CLIProxyAPI are mapped like Rust's `vendor_error` (401/402/403/429 = 429 with retry-after);
+its masked `api_key=` in upstream-failure warnings is replaced by a logrus hook.
 Build and test: `cd glue && go vet ./... && go test ./...` (CI job `glue`). Delete Rust code only after a backend's cutover.
 
 ## The constraint that drives everything

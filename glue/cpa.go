@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,6 +31,7 @@ import (
 	cpx "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/logging"
+	"github.com/sirupsen/logrus"
 )
 
 const codexClientID = "codex-cli"
@@ -77,6 +79,7 @@ models: {catalog: %q, codex-catalog: %q, devin-catalog: %q}
 		}
 		cfg.OpenAICompatibility = append(cfg.OpenAICompatibility, entry)
 	}
+	logrus.AddHook(redactKeys{})
 	core := sdkAuth.NewManager(nil, nil, nil)
 	ready := make(chan error, 1)
 	svc, err := cliproxy.NewBuilder().
@@ -125,6 +128,23 @@ models: {catalog: %q, codex-catalog: %q, devin-catalog: %q}
 		return "", errors.New("CLIProxyAPI did not start within 30 s")
 	}
 	return fmt.Sprintf("http://127.0.0.1:%d", port), selfCheck(native["codex"])
+}
+
+// redactKeys drops the masked API key CLIProxyAPI puts in its upstream-failure warnings (auth=api_key=sk-...).
+type redactKeys struct{}
+
+var maskedKey = regexp.MustCompile(`api_key=\S+`)
+
+func (redactKeys) Levels() []logrus.Level { return logrus.AllLevels }
+
+func (redactKeys) Fire(e *logrus.Entry) error {
+	e.Message = maskedKey.ReplaceAllString(e.Message, "api_key=<redacted>")
+	for k, v := range e.Data {
+		if s, ok := v.(string); ok {
+			e.Data[k] = maskedKey.ReplaceAllString(s, "api_key=<redacted>")
+		}
+	}
+	return nil
 }
 
 func registerCodex(ctx context.Context, core *sdkAuth.Manager, auth *codexAuth) error {

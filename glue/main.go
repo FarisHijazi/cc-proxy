@@ -51,12 +51,12 @@ func serve(ctx context.Context, port int, rustBin string) error {
 	transport.DisableCompression = true // relay bytes as sent; never decode a body on the way through
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	ctx, cancel := context.WithCancel(ctx)
-	rust, done, err := superviseRust(ctx, rustBin, transport)
+	rust, rustURL, done, err := superviseRust(ctx, rustBin, transport)
 	defer func() { cancel(); <-done }() // never leave the Rust router behind, whatever ends the glue
 	if err != nil {
 		return err
 	}
-	g := &glue{rust: rust, client: client, native: nativeBackends(), auth: newCodexAuth(client), codex: func(string) bool { return false }}
+	g := &glue{rust: rust, rustURL: rustURL, client: client, native: nativeBackends(), auth: newCodexAuth(client), codex: func(string) bool { return false }}
 	if needsCPA(g.native) {
 		dir, err := os.MkdirTemp(env("CCP_GLUE_STATE_DIR", os.TempDir()), "ccp-glue-")
 		if err != nil {
@@ -137,12 +137,12 @@ func decodeFile(path string) (map[string]any, bool) {
 
 // superviseRust starts `<bin> serve --no-monitor --port <loopback>` with the glue's own environment,
 // restarts it if it exits, and stops it when ctx ends. done closes once it has exited for good.
-func superviseRust(ctx context.Context, bin string, transport http.RoundTripper) (http.Handler, <-chan struct{}, error) {
+func superviseRust(ctx context.Context, bin string, transport http.RoundTripper) (http.Handler, string, <-chan struct{}, error) {
 	done := make(chan struct{})
 	port, err := freePort()
 	if err != nil {
 		close(done)
-		return nil, done, err
+		return nil, "", done, err
 	}
 	go func() {
 		defer close(done)
@@ -169,7 +169,7 @@ func superviseRust(ctx context.Context, bin string, transport http.RoundTripper)
 			break
 		}
 		if time.Now().After(deadline) || ctx.Err() != nil {
-			return nil, done, fmt.Errorf("the Rust router %s did not listen on %s", bin, addr)
+			return nil, "", done, fmt.Errorf("the Rust router %s did not listen on %s", bin, addr)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
@@ -178,5 +178,5 @@ func superviseRust(ctx context.Context, bin string, transport http.RoundTripper)
 		Rewrite:       func(r *httputil.ProxyRequest) { r.SetURL(target); r.Out.Host = r.In.Host },
 		Transport:     transport,
 		FlushInterval: -1,
-	}, done, nil
+	}, target.String(), done, nil
 }

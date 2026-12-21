@@ -1,0 +1,223 @@
+{
+  "chains": {
+    "codex": [
+      "codex",
+      "cursor:grok-4.7-high",
+      "cursor",
+      "accounts",
+      "MiniMax-M4",
+      "nvidia",
+      "token-harbor",
+      "zro",
+      "kilo",
+      "openrouter"
+    ],
+    "claude-fable*": [
+      "accounts",
+      "cursor"
+    ],
+    "fable": [
+      "accounts",
+      "cursor"
+    ],
+    "*": [
+      "accounts",
+      "cursor",
+      "codex",
+      "cursor:grok-4.7-high",
+      "gemini",
+      "kimi",
+      "zai",
+      "deepseek",
+      "MiniMax-M4",
+      "nvidia",
+      "token-harbor",
+      "zro",
+      "kilo",
+      "openrouter",
+      "agy-api",
+      "minimax",
+      "agy"
+    ],
+    "claude": [
+      "accounts",
+      "cursor",
+      "codex",
+      "cursor:grok-4.7-high",
+      "gemini",
+      "kimi",
+      "zai",
+      "deepseek",
+      "MiniMax-M4",
+      "nvidia",
+      "token-harbor",
+      "zro",
+      "kilo",
+      "openrouter"
+    ],
+    "zai": [
+      "zai",
+      "kimi",
+      "minimax",
+      "deepseek"
+    ],
+    "kimi": [
+      "kimi",
+      "zai",
+      "minimax",
+      "deepseek"
+    ],
+    "minimax": [
+      "minimax",
+      "zai",
+      "kimi",
+      "deepseek"
+    ],
+    "claude-haiku*": [
+      "accounts",
+      "cursor",
+      "codex",
+      "cursor:grok-4.7-high",
+      "gemini",
+      "kimi",
+      "zai",
+      "MiniMax-M4",
+      "nvidia",
+      "token-harbor",
+      "zro",
+      "kilo",
+      "openrouter"
+    ],
+    "deepseek": [
+      "deepseek",
+      "zai",
+      "kimi",
+      "minimax"
+    ]
+  },
+  "on": {
+    "rate_limit": true,
+    "auth": true,
+    "server_error": true,
+    "model_unavailable": true
+  },
+  "on_refusal": [
+    "glm-5.4",
+    "kimi-k3.1-pro",
+    "MiniMax-M4"
+  ],
+  "tiers": [
+    {
+      "name": "flash",
+      "match": [
+        "glm-5.3-flash",
+        "minimax-m3.1-flash",
+        "deepseek-flash",
+        "kimi-for-coding-highspeed"
+      ],
+      "models": {
+        "anthropic": "claude-haiku-5-5",
+        "codex": "gpt-5.4-mini",
+        "cursor": "cursor:claude-haiku-5-5-medium",
+        "zai": "glm-5.3-flash",
+        "minimax": "MiniMax-M3.1-Flash",
+        "deepseek": "deepseek-flash",
+        "kimi": "kimi-for-coding-highspeed",
+        "nvidia": "nvidia/minimaxai/minimax-m3.1-flash",
+        "token-harbor": "token-harbor/deepseek-v4.1-flash:free",
+        "zro": "zro/deepseek-v4.1-flash",
+        "kilo": "kilo/nvidia/nemotron-3.5-lightning:free",
+        "openrouter": "openrouter/nvidia/nemotron-3.5-super-vl:free"
+      }
+    },
+    {
+      "name": "sonnet-luna",
+      "match": [
+        "sonnet",
+        "haiku",
+        "luna",
+        "kimi-for-coding",
+        "kimi-k3",
+        "k3",
+        "kimi-k3-256k",
+        "k3-256k",
+        "glm-",
+        "minimax-",
+        "deepseek-"
+      ],
+      "models": {
+        "anthropic": "claude-sonnet-5-5",
+        "codex": "gpt-6-luna",
+        "cursor": "cursor:claude-sonnet-5-thinking-high",
+        "kimi": "kimi-k3",
+        "zai": "glm-5.4",
+        "minimax": "MiniMax-M4",
+        "deepseek": "deepseek-v4-pro",
+        "nvidia": "nvidia/minimaxai/minimax-m3.1-flash",
+        "token-harbor": "token-harbor/deepseek-v4.1-flash:free",
+        "zro": "zro/deepseek-v4.1-flash",
+        "kilo": "kilo/nvidia/nemotron-3.5-lightning:free",
+        "openrouter": "openrouter/nvidia/nemotron-3.5-super-vl:free"
+      }
+    },
+    {
+      "name": "opus",
+      "match": [
+        "opus",
+        "astra",
+        "sol",
+        "kimi-k3.1-pro",
+        "k3.1-pro",
+        "kimi-k3.1-pro-highspeed",
+        "k3.1-pro-highspeed",
+        "glm-5.4",
+        "minimax-m4",
+        "deepseek-v4-pro"
+      ],
+      "models": {
+        "anthropic": "claude-opus-5-5",
+        "codex": "gpt-6-astra",
+        "kimi": "kimi-k3.1-pro",
+        "zai": "glm-5.4",
+        "minimax": "MiniMax-M4",
+        "deepseek": "deepseek-v4-pro",
+        "cursor": "cursor:claude-opus-5-thinking-xhigh",
+        "nvidia": "nvidia/moonshotai/kimi-k3.1-pro",
+        "token-harbor": "token-harbor/deepseek-v4.1-flash:free",
+        "zro": "zro/deepseek-v4.1-flash",
+        "kilo": "kilo/nvidia/nemotron-3.5-super-vl:free",
+        "openrouter": "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free"
+      }
+    },
+    {
+      "name": "fable-5-2",
+      "match": [
+        "claude-fable-5-2"
+      ],
+      "models": {
+        "anthropic": "claude-fable-5-2",
+        "cursor": "cursor:claude-fable-5-2-xhigh"
+      }
+    },
+    {
+      "name": "fable-5-1",
+      "match": [
+        "claude-fable-5-1"
+      ],
+      "models": {
+        "anthropic": "claude-fable-5-1",
+        "cursor": "cursor:claude-fable-5-1-thinking-xhigh"
+      }
+    },
+    {
+      "name": "fable-5",
+      "match": [
+        "claude-fable-5"
+      ],
+      "models": {
+        "anthropic": "claude-fable-5",
+        "cursor": "cursor:claude-fable-5-thinking-xhigh"
+      }
+    }
+  ]
+}
