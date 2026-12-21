@@ -22,6 +22,7 @@ account_of, model_of, base_model = _insights["account_of"], _insights["model_of"
 live_snapshot, ACTIVE_S, MIN_GENERATION_S = _insights["live_snapshot"], _insights["ACTIVE_S"], _insights["MIN_GENERATION_S"]
 _spend = runpy.run_path(str(Path(__file__).with_name("account_key_spend.py")), run_name="account_key_spend")
 price, reply_cost = _spend["price"], _spend["reply_cost"]
+AGY_TIERS = runpy.run_path(str(Path(__file__).with_name("account_agy_quota.py")), run_name="account_agy_quota")["TIERS"]
 
 TTFT_BUCKETS = (0.25, 0.5, 1, 2, 3, 5, 8, 13, 20, 30, 60)
 SPEED_BUCKETS = (5, 10, 20, 30, 50, 75, 100, 150, 200, 300, 500)
@@ -200,9 +201,10 @@ def render(m, live, now, has_db):
 
 
 def timestamp(iso):
+    # A number raises TypeError here, and an unreadable value must never take the whole scrape down with it.
     try:
         return datetime.fromisoformat(iso).timestamp() if iso else None
-    except (AttributeError, ValueError):
+    except (AttributeError, TypeError, ValueError, OverflowError, OSError):
         return None
 
 
@@ -238,11 +240,12 @@ def standing(accounts, cfg, quota, db_bytes, disk_free, router_up):
                 balances[(provider, name, snapshot.get("currency"))] = amount
         account = snapshot.get("account")
         if isinstance(account, dict):
-            # A reader that knows the vendor account (the agy login). The plan is a small fixed set, so it is a
-            # label; the email is personal and free text, so it only decides whether anyone is signed in.
-            if account.get("plan"):
+            # A reader that knows the vendor account (an agy session). The plan becomes a label only when it is
+            # one of the known tier ids: vendor text is unbounded, and a label may be anything (an email included).
+            # The email is personal and free text, so it never leaves the dashboard.
+            if account.get("plan") in AGY_TIERS:
                 plans[(provider, account["plan"])] = 1
-            if account.get("email"):
+            if account.get("signed_in") is True:
                 signed_in[(provider,)] = 1
     lines = []
     family(lines, "cc_proxy_account_usage_percent", "gauge", "Subscription usage the provider reports, by window "
@@ -265,9 +268,9 @@ def standing(accounts, cfg, quota, db_bytes, disk_free, router_up):
     family(lines, "cc_proxy_provider_balance", "gauge", "Vendor monetary balance.", balances,
            ("provider", "balance", "currency"))
     family(lines, "cc_proxy_provider_plan", "gauge", "1 with the plan a vendor login is on, when its reader knows "
-           "the account (an unread plan is absent).", plans, ("provider", "plan"))
-    family(lines, "cc_proxy_provider_signed_in", "gauge", "1 when a vendor login's account is known, even with an "
-           "unread plan (no known account is absent).", signed_in, ("provider",))
+           "the account and the plan is a known tier (anything else is absent).", plans, ("provider", "plan"))
+    family(lines, "cc_proxy_provider_signed_in", "gauge", "1 only when a vendor login's reader confirmed the "
+           "account is signed in (unknown is absent).", signed_in, ("provider",))
     family(lines, "cc_proxy_traffic_db_bytes", "gauge", "Traffic database size, WAL included.",
            {(): db_bytes} if db_bytes is not None else {})
     family(lines, "cc_proxy_traffic_disk_free_bytes", "gauge", "Free space on the traffic database's disk.",

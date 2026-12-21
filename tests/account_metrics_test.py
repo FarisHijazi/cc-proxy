@@ -269,25 +269,71 @@ def test_standing_renders_what_the_accounts_view_shows():
     assert value(m, "cc_proxy_router_up") == 1
     # A reader that knows the vendor account adds its plan as a label; a failed or absent plan is left out, never a
     # made-up tier. The email is NOT a label: no personal data, and this exporter has no free-text labels.
-    assert value(m, "cc_proxy_provider_plan", provider="codex", plan="free-tier") is None, "codex reports no plan here"
     assert "cc_proxy_provider_plan" not in m, "no snapshot carried an account, so the family is absent"
 
 
 def test_standing_renders_a_vendor_account_plan_without_its_email():
     standing = runpy.run_path(str(scripts / "account_metrics.py"))["standing"]
-    account = {"email": "user@example.com", "plan": "free-tier", "plan_name": "Antigravity", "upgrade_to": "Google AI Pro",
-               "workspace": False}
+    account = {"email": "user@example.com", "plan": "free-tier", "plan_name": "Antigravity", "paid_tier": "g1-pro-tier",
+               "workspace": False, "signed_in": True}
     quota = {"agy": {"windows": [], "account": account}, "agy-api": {"windows": [], "account": account},
              "kimi": {"windows": [], "account": {**account, "email": "other@example.com", "plan": None}}}
     text = standing([], {"accounts": {}}, quota, None, None, True)
     m = samples(text)
     assert value(m, "cc_proxy_provider_plan", provider="agy", plan="free-tier") == 1
-    assert value(m, "cc_proxy_provider_plan", provider="agy-api", plan="free-tier") == 1, "both backends share the login"
+    assert value(m, "cc_proxy_provider_plan", provider="agy-api", plan="free-tier") == 1, "both backends on one session"
     assert value(m, "cc_proxy_provider_plan", provider="kimi") is None, "an unread plan is unknown, not a tier"
     assert "@example.com" not in text, "the account's email never becomes a label"
     assert value(m, "cc_proxy_provider_signed_in", provider="agy") == 1
-    assert value(m, "cc_proxy_provider_signed_in", provider="kimi") == 1, "signed in even when its plan is unread"
-    assert value(m, "cc_proxy_provider_signed_in", provider="codex") is None, "no account known: absent, not 0"
+    assert value(m, "cc_proxy_provider_signed_in", provider="kimi") == 1, "confirmed signed in even with its plan unread"
+    assert value(m, "cc_proxy_provider_signed_in", provider="codex") is None, "no reader confirmed it: absent, not 0"
+
+
+def test_a_plan_label_is_only_ever_a_known_tier():
+    # A Prometheus label may be anything the vendor sends: an email, a number, a list. Only the known tier ids
+    # become labels; the rest are dropped here (the dashboard still shows them), and nothing raises.
+    standing = runpy.run_path(str(scripts / "account_metrics.py"))["standing"]
+    tiers = runpy.run_path(str(scripts / "account_agy_quota.py"))["TIERS"]
+    odd = ["someone@example.com", 42, ["g1-pro-tier"], "", None, "free-tier ", "FREE-TIER", {"id": "free-tier"}, "a" * 500]
+    quota = {f"p{i}": {"windows": [], "account": {"email": None, "plan": plan}} for i, plan in enumerate(odd)}
+    quota.update({f"t{i}": {"windows": [], "account": {"email": None, "plan": tier}} for i, tier in enumerate(tiers)})
+    text = standing([], {"accounts": {}}, quota, None, None, True)
+    m = samples(text)
+    labels = sorted(dict(labels)["plan"] for name, labels in m if name == "cc_proxy_provider_plan")
+    assert labels == sorted(tiers), "exactly the known tiers, nothing else"
+    assert "someone@" not in text and "42" not in text.replace("42px", "") and "FREE-TIER" not in text
+    assert not any(value(m, "cc_proxy_provider_signed_in", provider=f"p{i}") for i in range(len(odd))), "no confirmation"
+
+
+def test_signed_in_is_only_confirmed_true_never_just_an_email():
+    # A stored email proves nothing: the CLI can report the same session signed out, and a lapsed token or a
+    # failed read says nothing either way. Only the reader's explicit True counts.
+    standing = runpy.run_path(str(scripts / "account_metrics.py"))["standing"]
+    quota = {"a": {"windows": [], "account": {"email": "a@example.com", "signed_in": False}},
+             "b": {"windows": [], "account": {"email": "b@example.com", "signed_in": None}},
+             "c": {"windows": [], "account": {"email": "c@example.com"}},
+             "d": {"windows": [], "account": {"email": "d@example.com", "signed_in": 1}},
+             "e": {"windows": [], "account": {"email": "e@example.com", "signed_in": True}}}
+    m = samples(standing([], {"accounts": {}}, quota, None, None, True))
+    for provider in "abcd":
+        assert value(m, "cc_proxy_provider_signed_in", provider=provider) is None, provider
+    assert value(m, "cc_proxy_provider_signed_in", provider="e") == 1
+
+
+def test_an_unreadable_reset_time_never_takes_the_scrape_down():
+    # A numeric reset time from the CLI reached fromisoformat and raised TypeError through the whole /metrics scrape.
+    standing = runpy.run_path(str(scripts / "account_metrics.py"))["standing"]
+    bad = [42, 1.5, True, ["2026-12-21T00:00:00Z"], {"t": 1}, "not a date", "2026-13-45T99:99:99Z", "", 10 ** 20]
+    quota = {f"p{i}": {"windows": [{"label": "W", "used": 1, "limit": 100, "unit": "%", "resets_at": value}]}
+             for i, value in enumerate(bad)}
+    quota["ok"] = {"windows": [{"label": "W", "used": 1, "limit": 100, "unit": "%", "resets_at": "1970-01-12T13:46:40Z"}]}
+    text = standing([], {"accounts": {}}, quota, 1024, 2048, True)  # no exception
+    m = samples(text)
+    for i in range(len(bad)):
+        assert value(m, "cc_proxy_provider_quota_reset_timestamp_seconds", provider=f"p{i}", window="W", unit="%") is None
+    assert value(m, "cc_proxy_provider_quota_reset_timestamp_seconds", provider="ok", window="W", unit="%") == NOW
+    assert value(m, "cc_proxy_provider_quota_used", provider="p0", window="W", unit="%") == 1, "the rest of that window survives"
+    assert (value(m, "cc_proxy_traffic_db_bytes"), value(m, "cc_proxy_router_up")) == (1024, 1)
 
 
 def test_dashboard_metrics_use_cached_account_reads(tmp_path):

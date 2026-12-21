@@ -277,8 +277,10 @@ async function api(path, body) {
 function showError(e) { $("error").innerHTML = e ? `<div class="error">${esc(e.message || e)}</div>` : ""; }
 function bytes(n) { const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0; while (n >= 1024 && i < 4) { n /= 1024; i++; } return `${n.toFixed(i ? 1 : 0)} ${u[i]}`; }
 function until(iso) {
-  if (!iso) return "";
+  // A value that is not a string Date (a number, a bad date) would otherwise print "resets in NaNm".
+  if (typeof iso !== "string") return "";
   const s = (new Date(iso) - Date.now()) / 1000;
+  if (!Number.isFinite(s)) return "";
   if (s <= 0) return "resetting";
   const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
   return "resets in " + (d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`);
@@ -736,11 +738,16 @@ function providerUsage(u, r) {
 // Which account a vendor login belongs to and on what plan. Only a reader that knows both sends `account`.
 // An unread plan is said ("plan unknown"), never left blank as if it were free or absent.
 const PLANS = {"free-tier": "Free", "standard-tier": "Standard", "g1-plus-tier": "Google AI Plus", "g1-pro-tier": "Google AI Pro", "g1-ultra-tier": "Google AI Ultra"};
+// Which account a vendor login belongs to and on what plan. Only a reader that knows them sends `account`.
+// A known plan is shown even without an email, and an unread plan is said ("plan unknown"), never left blank as
+// if it were free. `paid_tier` is only what the vendor put in that field: it is named, not called an upgrade.
 function accountLine(a) {
-  if (!a || !a.email) return "";
+  if (!a || !(a.email || a.plan)) return "";
   const plan = a.plan ? `${esc(a.plan)} (${esc(a.plan_name || PLANS[a.plan] || a.plan)})` : `plan unknown${a.error ? " (" + esc(a.error) + ")" : ""}`;
-  return `<div class="small"><strong>Antigravity account</strong> ${esc(a.email)} · ${plan}` +
-    (a.upgrade_to ? ` · upgrade: ${esc(a.upgrade_to)}` : "") + (a.workspace ? " · Google Workspace account" : "") + "</div>";
+  return `<div class="small"><strong>Antigravity account</strong> ${a.email ? esc(a.email) + " · " : ""}${plan}` +
+    (a.paid_tier ? ` · paid tier: ${esc(a.paid_tier)}` : "") +
+    (a.signed_in === false ? ` · <span style="color:var(--bad)">signed out</span>` : "") +
+    (a.workspace ? " · Google Workspace account" : "") + "</div>";
 }
 // A vendor-reported quota snapshot; a meter only when the vendor gave both used and limit.
 function providerQuota(name, q) {

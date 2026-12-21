@@ -158,42 +158,63 @@ try {
   }
   {
     // An Antigravity account snapshot: who is signed in, on what plan, and a window this reader cannot see is named.
-    const expired = { error: "agy access token expired; agy or the proxy's agy-api renews it on its next use", at: NOW,
-      account: { email: "old@example.com", plan: null, plan_name: null, upgrade_to: null, workspace: null } };
+    const R = (hours) => new Date((NOW + hours * 3600) * 1000).toISOString();
+    const acct = (extra) => ({ email: "user@example.com", plan: "free-tier", plan_name: "Antigravity", paid_tier: "g1-pro-tier", workspace: false, signed_in: true, ...extra });
     const quota = {
-      agy: { source: "Antigravity Cloud Code quota (agy login)", at: NOW,
-        note: "one quota per agy login, shared by every client of it; Gemini weekly limit unknown here (only `agy usage` reports it on a free account)",
+      agy: { source: "Antigravity CLI (`agy usage`)", at: NOW, note: "one quota per agy login, shared by every client of it; read by the CLI's own `agy usage`",
         windows: [
-          { label: "Claude and GPT models · weekly", used: 10, limit: 100, unit: "%", resets_at: null },
-          { label: "Gemini models · 5-hour", used: 26, limit: 100, unit: "%", resets_at: new Date((NOW + 4 * 3600) * 1000).toISOString() }],
-        account: { email: "user@example.com", plan: "free-tier", plan_name: "Antigravity", upgrade_to: "Google AI Pro", workspace: false } },
-      "agy-api": { source: "Antigravity Cloud Code quota (agy login)", at: NOW, windows: [
-          { label: "Claude and GPT models · weekly", used: 0, limit: 100, unit: "%", resets_at: null }],
-        account: { email: "user@example.com", plan: "g1-pro-tier", plan_name: "Google AI Pro", upgrade_to: "Google AI Ultra", workspace: true } },
-      kimi: expired };
+          { label: "Gemini Models · weekly", used: 10, limit: 100, unit: "%", resets_at: R(15) },
+          { label: "Claude and GPT models · 5-hour", used: 35, limit: 100, unit: "%", resets_at: null }],
+        account: acct() },
+      "agy-api": { source: "Antigravity Cloud Code quota (agy login)", at: NOW, windows: [], account: acct({ plan: "g1-pro-tier", plan_name: "Google AI Pro", paid_tier: "g1-ultra-tier", workspace: true }) },
+      kimi: { error: "agy quota unknown (agy usage: not signed in, says the CLI)", at: NOW,
+        account: { email: "old@example.com", plan: null, plan_name: null, paid_tier: null, workspace: null, signed_in: false } },
+      grok: { error: "x", at: NOW, account: { email: null, plan: "standard-tier", plan_name: "Standard", paid_tier: null, workspace: null, signed_in: null } },
+      zai: { error: "x", at: NOW, account: { email: "z@example.com", plan: null, plan_name: null, paid_tier: null, workspace: null, signed_in: null, error: "loadCodeAssist HTTP 503" } },
+      local: { error: "x", at: NOW, account: { email: null, plan: null, plan_name: null, paid_tier: null, workspace: null, signed_in: null, error: "loadCodeAssist HTTP 503" } },
+      minimax: { source: "x", at: NOW, account: { email: null, plan: null, plan_name: null, paid_tier: null, workspace: null, signed_in: null },
+        windows: [{ label: "MCP tools 1 month", used: 11, limit: 4000, unit: "calls", resets_at: 42 }] } };
     const { page, close } = await open(browser, { quota });
     await card(page, "agy").waitFor();
     const agy = await card(page, "agy").innerText();
-    assert.match(agy, /Antigravity account user@example\.com · free-tier \(Antigravity\)/, "the card names the signed-in account and its plan");
-    assert.match(agy, /upgrade: Google AI Pro/);
-    assert.match(agy, /Gemini weekly limit unknown/, "a window this reader cannot see is said, not omitted");
-    assert.match(agy, /Gemini models · 5-hour\s+26%/);
-    assert.doesNotMatch(agy, /workspace/);
+    assert.match(agy, /Antigravity account user@example\.com · free-tier \(Antigravity\) · paid tier: g1-pro-tier/, "the card names the signed-in account and its plan");
+    assert.doesNotMatch(agy, /upgrade/i, "`paidTier` is named as what the vendor put there, never promised as a next tier");
+    assert.match(agy, /Gemini Models · weekly\s+10%/); assert.match(agy, /90% left · resets in/);
+    assert.doesNotMatch(agy, /workspace/i);
+    // A window name longer than the meter's short label column takes its own full-width row instead of wrapping.
+    const long = await card(page, "agy").locator(".meter.long").count();
+    assert.equal(long, 2, "both of these vendor window names are long ones");
+    const top = await card(page, "agy").locator(".meter.long").first().evaluate((m) => {
+      const [name, track, pct] = m.children;
+      const mid = (el) => { const r = el.getBoundingClientRect(); return r.top + r.height / 2; };
+      return { nameMid: mid(name), trackMid: mid(track), pctMid: mid(pct), trackWidth: track.getBoundingClientRect().width, pctWidth: pct.getBoundingClientRect().width };
+    });
+    assert.ok(top.nameMid < top.trackMid, "the name has its own row above");
+    assert.ok(Math.abs(top.trackMid - top.pctMid) < 1, "the track and its percentage share a row (centres aligned: the bar is 7px tall, the text taller)");
+    assert.ok(top.trackWidth > top.pctWidth * 10, "the track takes the full width beside a narrow percentage column");
     const direct = await card(page, "agy-api").innerText();
-    assert.match(direct, /user@example\.com · g1-pro-tier \(Google AI Pro\)/, "the direct backend shares the one agy login");
-    assert.match(direct, /Google Workspace account/);
-    assert.doesNotMatch(direct, /upgrade: Google AI Pro\b(?!ltra)/, "paidTier equals the plan here, so nothing is offered as an upgrade");
-    // An expired token is an unknown quota, never an unknown account.
+    assert.match(direct, /user@example\.com · g1-pro-tier \(Google AI Pro\) · paid tier: g1-ultra-tier/);
+    assert.match(direct, /Google Workspace account/, "each card shows its own session's account, not a copy of the other's");
+    assert.match(direct, /Quota: unknown/, "no windows on this snapshot: unknown, not zero");
+    // The CLI saying so is the only thing that marks an account signed out; the quota is unknown, the account is not.
     const old = await card(page, "kimi").innerText();
-    assert.match(old, /old@example\.com/); assert.match(old, /agy access token expired/); assert.match(old, /plan unknown/);
+    assert.match(old, /old@example\.com/); assert.match(old, /not signed in, says the CLI/); assert.match(old, /signed out/); assert.match(old, /plan unknown/);
+    // A plan is shown even when the email is missing; a failed plan read says why; a bad reset time never prints NaN.
+    const noEmail = await card(page, "grok").innerText();
+    assert.match(noEmail, /Antigravity account standard-tier \(Standard\)/, "the plan does not depend on an email");
+    assert.match(await card(page, "zai").innerText(), /z@example\.com · plan unknown \(loadCodeAssist HTTP 503\)/, "a failed plan read says why");
+    // With neither an email nor a plan there is no account to name: no account line, never a bare "plan unknown".
+    assert.doesNotMatch(await card(page, "local").innerText(), /Antigravity account|plan unknown/);
+    const bad = await card(page, "minimax").innerText();
+    assert.doesNotMatch(bad, /NaN/); assert.match(bad, /11 of 4000 calls used/);
     await close();
     // Every field comes from a vendor reply or a credential file, so all of it is escaped.
     const hostile = { account: { email: "<img src=x onerror=alert(1)>@example.com", plan: "<b>free-tier</b>", plan_name: "<script>x</script>",
-                                 upgrade_to: "<i>Ultra</i>", workspace: true } };
+                                 paid_tier: "<i>Ultra</i>", workspace: true, error: "<u>503</u>", signed_in: false } };
     const hostilePage = await open(browser, { quota: { agy: { source: "x", at: NOW, windows: [], account: hostile.account } } });
     await card(hostilePage.page, "agy").waitFor();
     const html = await card(hostilePage.page, "agy").innerHTML();
-    assert.doesNotMatch(html, /<img src=x|<script>|<b>free-tier|<i>Ultra/, "vendor text never becomes markup");
+    assert.doesNotMatch(html, /<img src=x|<script>|<b>free-tier|<i>Ultra|<u>503/, "vendor text never becomes markup");
     assert.equal(await hostilePage.page.locator("#accounts img[src=x]").count(), 0);
     await hostilePage.close();
     console.log("ok antigravity account");
