@@ -206,12 +206,12 @@ def test_dashboard_caches_the_cursor_read_on_the_cli_card_only():
     board.cache = {}
     board.provider_quota.__func__.__globals__["cursor_quota"] = lambda: calls.append(1) or CURSOR
     board.provider_quota.__func__.__globals__["codex_quota"] = lambda: None
-    board.provider_quota.__func__.__globals__["agy_quota"] = lambda: None
+    board.provider_quota.__func__.__globals__["agy_quota"] = lambda path=None: None
     for name in ("zai_quota", "minimax_quota", "grok_quota", "cursor_backend_token"):
         board.provider_quota.__func__.__globals__[name] = lambda: None
     first = board.provider_quota()
     assert sorted(first) == ["agy", "agy-api", "codex", "cursor-cli", "grok", "kimi", "minimax", "zai"] and first["codex"] is None and first["agy"] is None
-    assert first["agy-api"] is None, "agy-api reads the same login as agy"
+    assert first["agy-api"] is None, "each agy card is read for its own backend's session (the same file unless agy-api is pointed elsewhere)"
     assert first["cursor-cli"]["windows"][0]["used"] == 18.25
     assert board.provider_quota() is first and calls == [1]
 
@@ -224,7 +224,7 @@ def test_malformed_cursor_fields_are_isolated_and_cached():
     bad = {**CURSOR, "included": {**CURSOR["included"], "total_percent": "private-value"}}
     board.provider_quota.__func__.__globals__["cursor_quota"] = lambda: calls.append(1) or bad
     board.provider_quota.__func__.__globals__["codex_quota"] = lambda: 1 / 0
-    board.provider_quota.__func__.__globals__["agy_quota"] = lambda: None
+    board.provider_quota.__func__.__globals__["agy_quota"] = lambda path=None: None
     for name in ("zai_quota", "minimax_quota", "grok_quota", "cursor_backend_token"):
         board.provider_quota.__func__.__globals__[name] = lambda: None
     first = board.provider_quota()
