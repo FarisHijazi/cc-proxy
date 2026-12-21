@@ -726,10 +726,10 @@ account behind a session: the email beside the token (`id_token_email`) and the 
 means on a paid one is not known), on the card as "Antigravity account <email> · <plan>" (the plan even without an
 email) and as the `cc_proxy_provider_plan{provider,plan}` and `cc_proxy_provider_signed_in{provider}` gauges (a
 plan is a label only when it is one of the reader's `TIERS`; the email is never a label; `signed_in` is 1 only on
-the reader's explicit confirmation, never because an email is stored). **The `agy` and `agy-api` cards are not one
-card copied**: `agy-api` can be pointed at another session (`CCP_AGY_API_TOKEN_FILE`, `agyApi.tokenFile`), so each
-is read for its own backend's file (`agy_token_path()`, `agy_api_token_path()`), resolved as the router resolves
-it (`_router_setting`: trimmed, a blank value falls through to config.json, no XDG on macOS).
+the reader's explicit confirmation, never because an email is stored). **Read once per session file**: when `agy`
+and `agy-api` resolve to the same file, both use the full CLI snapshot. Otherwise the only visible card can lose
+its Gemini windows to the CLI rate limit. A separate `agy-api` login (`CCP_AGY_API_TOKEN_FILE`, `agyApi.tokenFile`)
+gets its own read. `_router_setting` follows the router (trimmed, blank falls through to config.json, no XDG on macOS).
 The quota comes from the CLI's own `agy usage --json` (agy 1.5.22+), **and only for the CLI's own session file**:
 `agy usage` reads and renews that one file and cannot be pointed at another, so a card for any other session never
 runs it and goes straight to the RPCs with its own token (to run it there showed the CLI account's quota under the

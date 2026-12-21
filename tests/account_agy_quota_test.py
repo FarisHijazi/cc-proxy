@@ -517,7 +517,7 @@ def test_the_dashboard_shows_the_account_on_both_agy_cards_from_one_session(monk
         quotas = board.provider_quota()
     finally:
         live.update(real)
-    assert paths == ["/sessions/cli", "/sessions/cli"], "each card asks for ITS backend's session file"
+    assert paths == ["/sessions/cli"], "one login gets one CLI snapshot, even when only agy-api is visible"
     assert quotas["agy"] == quotas["agy-api"] and quotas["agy"]["account"]["email"] == "user@example.com"
     assert quotas["codex"] is None and quotas["kimi"] is None, "every other reader was the stub"
 
@@ -539,10 +539,7 @@ def test_two_agy_sessions_show_two_accounts_not_one_copied_twice(monkeypatch):
 
 
 def test_on_a_lapsed_token_both_agy_cards_still_show_quota(monkeypatch, tmp_path):
-    """Found by review: the two cards used to race on the `agy usage` gate, so one showed quota and the other
-    'not run again' for five minutes. With one session file (the usual case) one read's CLI run renews the token
-    and the other reads the RPCs with what the CLI wrote; either way NEITHER card ends in an error. Thread order
-    decides which read runs the CLI, so this asserts on both cards, not on which one won."""
+    """The direct card can be the only visible one. It needs the CLI's Gemini windows after renewal too."""
     monkeypatch.setenv("HOME", str(tmp_path))
     path = tmp_path / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
     path.parent.mkdir(parents=True)
@@ -569,8 +566,7 @@ def test_on_a_lapsed_token_both_agy_cards_still_show_quota(monkeypatch, tmp_path
             assert "error" not in quotas[name], (name, quotas[name].get("error"))
             assert quotas[name]["account"]["plan"] == "free-tier" and quotas[name]["account"]["email"] == "user@example.com"
             assert SECRET not in json.dumps(quotas[name]) and "RENEWED-TOKEN-ABC" not in json.dumps(quotas[name])
-        assert sorted(len(q["windows"]) for q in (quotas["agy"], quotas["agy-api"])) == [2, 4], \
-            "one read ran the CLI (every window), the other answered from the RPCs (the summary's two)"
+            assert [w["label"] for w in quotas[name]["windows"]] == USAGE_LABELS
 
 
 def test_a_stub_patched_into_the_dict_run_path_returns_does_not_take():
