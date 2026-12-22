@@ -1155,12 +1155,29 @@ def test_picker_lists_every_router_model_after_saved_rows(tmp_path, monkeypatch)
     assert rows[0] == {"model": "gemini-3-pro", "label": "Saved"}
     added = [row for row in rows if not row["model"].endswith("[1m]")][1:]
     assert added == [
-        {"model": "qwen-local", "label": "qwen-local (local)", "description": "local via cc-proxy"},
+        {"model": "gpt-6.1-sol", "label": "gpt-6.1-sol (codex)", "description": "codex via cc-proxy"},
         {"model": "cursor-cli-plan", "label": "cursor-cli-plan (cursor-cli)", "description": "cursor-cli via cc-proxy"},
         {"model": "cursor-cli:grok-high", "label": "cursor-cli:grok-high (cursor-cli)",
          "description": "cursor-cli via cc-proxy"},
-        {"model": "gpt-6.1-sol", "label": "gpt-6.1-sol (codex)", "description": "codex via cc-proxy"},
+        {"model": "qwen-local", "label": "qwen-local (local)", "description": "local via cc-proxy"},
     ]
+
+
+def test_generated_rows_are_ordered_by_vendor_even_when_already_saved(tmp_path, monkeypatch):
+    served = [f"{model} (cliproxyapi)" for model in (
+        "kilo/nvidia/nemotron-3.5-lightning:free", "openrouter/z-ai/glm-5.4", "nvidia/moonshotai/kimi-k3.1-pro",
+        "kimi-k3", "kilo/meta/muse-ember-1.1:free", "cursor:claude-opus-5-5-high", "grok-4.7", "composer-2.5",
+        "gemini-4-neon", "sol", "gpt-5.5", "claude-opus-5-6")]
+    saved = [{"model": name.rpartition(" (")[0], "description": "cliproxyapi via cc-proxy"} for name in served[:6]]
+    (tmp_path / "settings.json").write_text(json.dumps({"modelPicker": {"options": [*saved, {"model": "mine"}]}}))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    models = [row["model"] for row in launcher["model_picker"]({}, served)["options"]]
+    assert models[:2] == ["mine", "claude-opus-5-6"]
+    assert set(models[2:4]) == {"sol", "gpt-5.5"}
+    assert models[4] == "gemini-4-neon"
+    assert set(models[5:8]) == {"cursor:claude-opus-5-5-high", "grok-4.7", "composer-2.5"}
+    assert set(models[8:10]) == {"kimi-k3", "kilo/meta/muse-ember-1.1:free"}
+    assert set(models[10:]) == {name.rpartition(" (")[0] for name in served[:3]}
 
 
 def test_launcher_menu_never_lists_hidden_ids():

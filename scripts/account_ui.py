@@ -52,6 +52,7 @@ RECENT_SESSION_LIMIT = 50
 USAGE_SESSION_LIMIT = 300
 USAGE_MAX_HOURS = 90 * 24
 PROVIDERS = ["anthropic", "codex", "cursor", "cursor-cli", "gemini", "kimi", "grok", "zai", "minimax", "deepseek"]
+model_rank = runpy.run_path(str(HERE / "model_order.py"), run_name="model_order")["model_rank"]
 _providers = runpy.run_path(str(HERE / "account_providers.py"), run_name="account_providers")
 provider_usage, cursor_card_quota = _providers["provider_usage"], _providers["cursor_card_quota"]
 _cursor = runpy.run_path(str(HERE / "account_cursor_quota.py"), run_name="account_cursor_quota")
@@ -316,6 +317,7 @@ class Dashboard:
             model, _, legacy_provider = entry.get("display_name", "").rpartition(" (")
             provider = entry.get("provider") or legacy_provider.rstrip(")")
             models.setdefault(provider, []).append(entry.get("id") or model)
+        models = {name: sorted(models[name], key=model_rank) for name in sorted(models, key=model_rank)}
         return {"reachable": hit[1] is not None, "models": models, "fallback_defaults": hit[1][1] if hit[1] else None,
                 "catalog": hit[1][2] if hit[1] else {}}
 

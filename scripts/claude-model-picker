@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 
 router = __import__("runpy").run_path(str(Path(__file__).resolve().with_name("claude-account-router")))
-MARK = " via cc-proxy"
+MARK = router["MARK"]
 NO_SUBAGENT_HANDBACK = {"agy", "cursor", "cursor-cli"}
 
 

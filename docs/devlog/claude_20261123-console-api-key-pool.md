@@ -55,4 +55,4 @@ Measured from ftower's traffic DB, with the official prices fetched 2026-11-24:
 
 Fix: key attempts ask for `accept-encoding: identity`, `billing_error` counts at any status, and an
 unreadable key 400/402 falls back as well. The proxy also enforces `monthly_budget_usd` itself, before
-each request (see CLAUDE.md).
+each request (see `docs/fallback-and-budgets.md`).

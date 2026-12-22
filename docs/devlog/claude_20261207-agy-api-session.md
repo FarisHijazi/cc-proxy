@@ -5,7 +5,7 @@ make sure you properly refresh the login token and allll that. fully reverse eng
 auth and tokens and use it, see this https://github.com/morluto/rea. I want really good login and
 auth and without needing to constantly relogin", then "extract and replay".
 
-Result: the `agy-api` backend (README "Antigravity direct", root `CLAUDE.md` trap 18). It
+Result: the `agy-api` backend (README "Antigravity direct", `docs/backends.md` trap 18). It
 extracts and refreshes the session as asked and works end to end against the real endpoint, but
 **Claude Code cannot use it**: Cloud Code refuses Claude Code's own system prompt. This note
 records what was tried, what was measured and what is left open.
