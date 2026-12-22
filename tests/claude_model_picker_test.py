@@ -82,9 +82,9 @@ def test_writes_every_non_claude_model_through_the_symlink_keeping_other_setting
     saved = json.loads(real.read_text())
     assert saved["theme"] == "dark" and saved["modelPicker"]["replaceBuiltInOptions"] is False
     assert models(real) == [
-        "mine", "glm-5.4", "kimi-k3", "agy:gemini-4-high", "composer-2.5", "cursor-cli:grok-high",
+        "mine", "agy:gemini-4-high", "composer-2.5", "cursor-cli:grok-high", "glm-5.4", "kimi-k3",
         "nvidia/z-ai/glm-5.3-flash"]
-    assert saved["modelPicker"]["options"][1] == {
+    assert saved["modelPicker"]["options"][4] == {
         "model": "glm-5.4", "label": "glm-5.4 (zai)", "description": "zai via cc-proxy"}
     assert len(list(real.parent.glob("settings.json.bak-model-picker-*"))) == 1
 
@@ -104,10 +104,10 @@ def test_generates_exact_model_agents_only_for_handback_capable_backends(tmp_pat
         path = agent_files(real) / f"{name}.md"
         assert frontmatter(path) == {
             "name": name,
-            "description": f"General-purpose subagent using {model} via cc-proxy",
+            "description": f"{model} via cc-proxy",
             "model": model,
         }
-        assert "Complete the assigned task independently" in path.read_text()
+        assert "Complete the task and report" in path.read_text()
 
 
 def test_second_run_changes_nothing_and_makes_no_backup(tmp_path, run):

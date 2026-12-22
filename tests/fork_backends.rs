@@ -246,9 +246,9 @@ fn agy_ids_route_to_agy_and_never_steal_claude_ids() {
 }
 
 /// `agy-api` claims its own ids before any looser prefix, never a Claude id, and is
-/// a chain target only when a chain names it: no default chain or tier does.
+/// a default chain target only for its own requests.
 #[test]
-fn agy_api_ids_route_to_agy_api_and_are_no_default_fallback_target() {
+fn agy_api_ids_route_to_agy_api_and_no_other_family_falls_back_to_it() {
     let registry = registry();
     for model in [
         "agy-api",
@@ -280,10 +280,14 @@ fn agy_api_ids_route_to_agy_api_and_are_no_default_fallback_target() {
         !claude_codex::fallback::provider_targets(&registry).contains(&"agy-api".to_string()),
         "agy-api routes as a model id, so a chain uses it literally"
     );
+    let mut defaults = claude_codex::fallback::defaults();
+    defaults["chains"]
+        .as_object_mut()
+        .unwrap()
+        .remove("agy-api")
+        .expect("agy-api requests have their own chain");
     assert!(
-        !claude_codex::fallback::defaults()
-            .to_string()
-            .contains("agy-api"),
-        "no default chain or tier reaches agy-api"
+        !defaults.to_string().contains("agy-api"),
+        "no other family's default chain or tier reaches agy-api"
     );
 }

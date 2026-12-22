@@ -411,6 +411,7 @@ def test_providers_come_from_the_router_model_list():
     providers = board.providers()
     assert providers["reachable"]
     assert providers["models"]["codex"] == ["gpt-6.1-sol"]
+    assert list(providers["models"])[:4] == ["anthropic", "codex", "gemini", "cursor"]
     assert providers["models"]["gemini"] == ["gemini-3-pro"]
     assert providers["models"]["cursor-cli"] == [], "a backend that is not signed in is listed empty"
 
