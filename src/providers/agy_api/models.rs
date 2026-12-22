@@ -31,8 +31,17 @@ pub enum Requested {
 /// belong to other backends, and an exact-match alias would shadow the real
 /// provider.
 const RESERVED_PREFIXES: &[&str] = &[
-    "claude-", "gpt-", "cursor", "agy:", "agy-agent:", "grok-", "kimi-",
-    "glm-", "minimax-", "MiniMax-", "deepseek-",
+    "claude-",
+    "gpt-",
+    "cursor",
+    "agy:",
+    "agy-agent:",
+    "grok-",
+    "kimi-",
+    "glm-",
+    "minimax-",
+    "MiniMax-",
+    "deepseek-",
 ];
 
 fn is_reserved(model: &str) -> bool {
@@ -58,17 +67,17 @@ pub fn parse_model(raw: &str) -> Option<Requested> {
     // A name without an effort suffix (e.g. `gemini-4-neon`) matches the
     // highest-effort variant in the catalog, since the stock model picker
     // compacts families that way.
-    if !is_reserved(raw) {
-        if let Ok(cat) = catalog() {
-            if cat.models.iter().any(|m| m == raw) || cat.default.as_deref() == Some(raw) {
-                return Some(Requested::Model(raw.to_string()));
-            }
-            // Try with effort suffixes: the stock picker strips them.
-            for suffix in ["-high", "-medium", "-low"] {
-                let with_effort = format!("{raw}{suffix}");
-                if cat.models.iter().any(|m| *m == with_effort) {
-                    return Some(Requested::Model(with_effort));
-                }
+    if !is_reserved(raw)
+        && let Ok(cat) = catalog()
+    {
+        if cat.models.iter().any(|m| m == raw) || cat.default.as_deref() == Some(raw) {
+            return Some(Requested::Model(raw.to_string()));
+        }
+        // Try with effort suffixes: the stock picker strips them.
+        for suffix in ["-high", "-medium", "-low"] {
+            let with_effort = format!("{raw}{suffix}");
+            if cat.models.contains(&with_effort) {
+                return Some(Requested::Model(with_effort));
             }
         }
     }
@@ -128,11 +137,12 @@ pub fn listed_ids(catalog: &Catalog) -> Vec<String> {
         if !is_reserved(model) {
             ids.push(model.clone());
             // Also list the base name without effort suffix.
-            if let Some((base, _)) = strip_effort(model) {
-                if !is_reserved(base) && !bases_seen.contains(&base.to_string()) {
-                    bases_seen.push(base.to_string());
-                    ids.push(base.to_string());
-                }
+            if let Some((base, _)) = strip_effort(model)
+                && !is_reserved(base)
+                && !bases_seen.contains(&base.to_string())
+            {
+                bases_seen.push(base.to_string());
+                ids.push(base.to_string());
             }
         }
     }
@@ -305,13 +315,20 @@ mod tests {
         // also produce a base name.
         assert_eq!(
             listed_ids(&Catalog {
-                models: vec!["claude-sonnet-5-5-high".into(), "gemini-4-neon-high".into(), "gemini-4-neon-low".into()],
+                models: vec![
+                    "claude-sonnet-5-5-high".into(),
+                    "gemini-4-neon-high".into(),
+                    "gemini-4-neon-low".into()
+                ],
                 default: None
             }),
             [
                 "agy-api:claude-sonnet-5-5-high",
-                "agy-api:gemini-4-neon-high", "gemini-4-neon-high", "gemini-4-neon",
-                "agy-api:gemini-4-neon-low", "gemini-4-neon-low",
+                "agy-api:gemini-4-neon-high",
+                "gemini-4-neon-high",
+                "gemini-4-neon",
+                "agy-api:gemini-4-neon-low",
+                "gemini-4-neon-low",
             ]
         );
     }

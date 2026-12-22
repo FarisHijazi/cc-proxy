@@ -368,7 +368,8 @@ any of the three.
    minutes, then the token is tried again. Everything else, a 5xx or a dropped connection at the
    token endpoint included, is retried on the next request. A dead session, or a 401 that
    survives one refresh, answers 503; quota and terms refusals stay 429. Both walk an explicitly
-   configured chain. `agy-api` is in no default chain or tier.
+   configured chain. By default only `agy-api`'s own requests
+   use it (`agy-api, accounts, codex`); no other family falls back to it.
    - **Thought signatures.** A Gemini `functionCall` replayed without its own `thoughtSignature`
    is a 400, and so is that signature on a neighbouring part. The stream translator parks each
    one in the `thinking` block ahead of its part (`ProxyReasoning::AgyApi`,
