@@ -7,8 +7,8 @@
 The menu is `modelPicker.options` in $CLAUDE_CONFIG_DIR/settings.json (default ~/.claude).
 The proxy is reached the way claude-accounts reaches it: the accounts file's `via` and `via_ca`.
 Rows this script wrote before and rows for ids the proxy serves are replaced; every other row
-and settings key is kept. Every served model on a handback-capable backend also gets a generated
-agent beside the resolved settings file. A failed fetch leaves settings and agents untouched and exits 1.
+and settings key is kept. Stock CLIProxyAPI uses a compact list of families and tiers for the menu
+and agents. A failed fetch leaves settings and agents untouched and exits 1.
 """
 
 import argparse
@@ -37,14 +37,14 @@ def synced(settings, rows):
 
 
 def agent_text(name, model):
-    description = f"General-purpose subagent using {model}{MARK}"
+    description = f"{model}{MARK}"
     return (
         "---\n"
         f"name: {json.dumps(name)}\n"
         f"description: {json.dumps(description)}\n"
         f"model: {json.dumps(model)}\n"
         "---\n\n"
-        "Complete the assigned task independently, use tools when useful, and return a concise result.\n"
+        "Complete the task and report the result briefly.\n"
     )
 
 
@@ -66,20 +66,37 @@ def write_agent(path, text):
     os.replace(out.name, path)
 
 
+def stock_aliases(model):
+    if model.removesuffix("-fast") in router["GPT_FAMILIES"]:
+        yield "gpt-" + model
+    elif match := re.fullmatch(r"glm-[\d.]+(-flash|-air|-turbo)?", model):
+        yield "glm" + (match[1] or "")
+    elif match := re.fullmatch(r"claude-(opus|sonnet|haiku|fable)-[\d-]+", model):
+        if model != "claude-opus-4-6":
+            yield match[1]
+    elif match := re.fullmatch(r"MiniMax-M[\d.]+(-Flash|-highspeed)?", model):
+        yield "minimax" + (match[1] or "").lower()
+    elif match := re.fullmatch(r"gemini-[\d.]+-(pro|flash)", model):
+        yield "gemini-" + match[1]
+
+
 def sync_agents(settings_file, served, dry_run):
     directory = settings_file.resolve().parent / "agents"
     desired = {}
-    for item in served:
+    stock = router["stock_catalog"](served)
+    for item in router["compact_stock"](served) if stock else served:
         model, separator, backend = item.rpartition(" (")
         if not separator or backend.removesuffix(")") in NO_SUBAGENT_HANDBACK:
             continue
         name = re.sub(r"[^a-z0-9]+", "-", model.lower()).strip("-")
         if not name:
             raise ValueError(f"cannot derive an agent name from model id {model!r}")
-        if name in desired and desired[name] != model:
-            raise ValueError(
-                f"sanitized agent name collision: {desired[name]!r} and {model!r} both become {name!r}")
-        desired[name] = model
+        aliases = stock_aliases(model) if stock else ()
+        for key in (name, *aliases):
+            if key in desired and desired[key] != model:
+                raise ValueError(
+                    f"sanitized agent name collision: {desired[key]!r} and {model!r} both become {key!r}")
+            desired[key] = model
 
     updates, skipped = {}, []
     for name, model in desired.items():
@@ -106,8 +123,11 @@ def sync_agents(settings_file, served, dry_run):
         directory.mkdir(parents=True, exist_ok=True)
         for path, text in updates.items():
             write_agent(path, text)
-    for path in stale:
-        path.unlink()
+    if stale:
+        backup = Path(tempfile.mkdtemp(prefix="agents.bak-model-picker-", dir=directory.parent))
+        for path in stale:
+            path.rename(backup / path.name)
+        print(f"Retired agents saved in {backup}")
 
 
 def write(path, settings):
@@ -148,6 +168,8 @@ def main():
             tunnel.terminate()
     if not served:
         raise RuntimeError(f"the proxy at {proxy} listed no models; {args.settings_file} left unchanged")
+    if router["stock_catalog"](served) and not rows:
+        raise RuntimeError("No selectable models in the stock catalog; settings and agents left unchanged")
 
     settings = json.loads(args.settings_file.read_text())
     updated = synced(settings, rows)

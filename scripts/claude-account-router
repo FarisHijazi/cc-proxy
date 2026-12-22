@@ -497,8 +497,69 @@ def aggregate_mcp(login, manifest, forwarded):
     return with_flags(forwarded, *chrome, "--mcp-config", str(config_path))
 
 
+GPT_FAMILIES = ("astra", "sol", "luna", "terra")
+GPT_NAME = re.compile(
+    r"(?:gpt-(?:(\d+(?:\.\d+)*)-)?)?(" + "|".join(GPT_FAMILIES) + r")(-medium|-high|-xhigh)?(-fast|-ultrafast)?(\[[^\]]+\])?"
+)
+
+
 def default_context_hint(model):
+    match = GPT_NAME.fullmatch(model)
+    if match and not match[1]:
+        model = model.removeprefix("gpt-")
     return model if not model or re.search(r"\[[^\]]+\]$", model) else model + "[1m]"
+
+
+def compact_stock(served):
+    """Keep the latest numeric release per tier without conflating distinct provider routes."""
+    latest, keep = {}, []
+    for item in served:
+        model = item.removesuffix(" (cliproxyapi)")
+        if model.startswith("gpt-image-") or model == "codex-auto-review":
+            continue
+        gpt = GPT_NAME.fullmatch(model)
+        if gpt:
+            version, family, effort, speed, _ = gpt.groups()
+            if effort or (version and speed == "-fast" and f"{family}-fast (cliproxyapi)" in served):
+                continue
+            if not version:
+                keep.append(item)
+                continue
+            tier = family + (speed or "")
+        elif match := re.fullmatch(r"gpt-([\d.]+)-chat-thinking(-medium|-high|-xhigh)?(-fast)?", model):
+            version, effort, speed = match.groups()
+            if effort:
+                continue
+            tier = "chat-thinking" + (speed or "")
+        elif match := re.fullmatch(r"gpt-(\d+(?:\.\d+)*)(-codex|-mini|-nano)?(-medium|-high|-xhigh)?(-fast)?", model):
+            version, suffix, effort, speed = match.groups()
+            if effort or speed:
+                continue
+            tier = "gpt" + (suffix or "")
+        elif match := re.fullmatch(
+            r"(glm-|grok-|MiniMax-M|gemini-|(?:zro/|token-harbor/|openrouter/[^/]+/)?deepseek-v)"
+            r"(\d+(?:\.\d+)*)(.*?)(?:-\d{4})?", model
+        ):
+            vendor, version, suffix = match.groups()
+            tier = vendor + suffix
+        elif match := re.fullmatch(r"claude-(opus|sonnet|haiku|fable|mythos)-(\d+)(?:-(\d{1,3}))?(?:-\d{8})?", model):
+            family, major, minor = match.groups()
+            if model == "claude-opus-4-6":
+                keep.append(item)
+            version, tier = f"{major}.{minor or 0}", "claude-" + family
+        elif re.fullmatch(r"claude-\d+-\d+-(haiku|sonnet)-\d{8}", model):
+            continue
+        else:
+            keep.append(item)
+            continue
+        rank = tuple(map(int, version.split(".")))
+        if tier not in latest or rank > latest[tier][0]:
+            latest[tier] = rank, item
+    return list(dict.fromkeys([*keep, *(item for _, item in latest.values())]))
+
+
+def stock_catalog(served):
+    return bool(served) and all(item.endswith(" (cliproxyapi)") for item in served)
 
 
 def served_models(proxy_url, ca):
@@ -527,7 +588,7 @@ def model_picker(extra, served=()):
     overridden = {row.get("model") for row in overrides}
     options = [row for row in options if row.get("model") not in overridden] + list(overrides)
     existing = {row.get("model") for row in options}
-    for family in ("astra", "sol", "luna", "terra", "opus", "sonnet", "haiku", "fable"):
+    for family in (() if stock_catalog(served) else (*GPT_FAMILIES, "opus", "sonnet", "haiku", "fable")):
         model = family + "[1m]"
         if model not in existing:
             options.append({"model": model, "label": family.title() + " [1m]"})
@@ -541,11 +602,15 @@ HIDDEN_IDS = {"cursor:composer-2.5"}
 def served_rows(served):
     """Picker rows for the router's non-Claude ids; Claude Code lists Claude models itself."""
     rows = {}
-    for name in served:
+    stock = stock_catalog(served)
+    for name in compact_stock(served) if stock else served:
         model, _, backend = name.rpartition(" (")
         backend = backend.removesuffix(")")
         if model and backend != "anthropic" and model not in HIDDEN_IDS:
-            rows.setdefault(model, {"model": model, "label": name, "description": f"{backend} via cc-proxy"})
+            label = model if stock else name
+            if stock and model.removesuffix("-fast") in GPT_FAMILIES:
+                label = f"{model} / gpt-{model}"
+            rows.setdefault(model, {"model": model, "label": label, "description": f"{backend} via cc-proxy"})
     return list(rows.values())
 
 
@@ -988,7 +1053,6 @@ def session_mod(config, forwarded, env, model_metadata=False):
         if not key.is_file() or key.stat().st_mode & 0o077:
             raise ValueError("session_mod.key_file must be a private existing native launch key file")
         endpoint = config["url"].rstrip("/") + "/v1/code/sessions/mod-events"
-    plugin = Path(__file__).resolve().parent / "session-mod"
     if not (plugin / ".claude-plugin/plugin.json").is_file():
         raise ValueError("cc-proxy session Mod is missing from this installation")
     env["CC_PROXY_SESSION_EVENTS_URL"] = endpoint
