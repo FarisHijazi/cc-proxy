@@ -246,7 +246,7 @@ fn requested(body: &MessagesRequest) -> Result<Requested, ProviderError> {
         ProviderError::new(
             StatusCode::BAD_REQUEST,
             ProviderErrorKind::InvalidRequest,
-            format!("\"{raw}\" is not an agy-api model; use agy-api or agy-api:<model>"),
+            format!("\"{raw}\" is not an agy-api model; use agy-api, agy-api:<model>, or a discovered model name"),
         )
     })
 }

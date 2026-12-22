@@ -204,6 +204,7 @@ fn default_tiers() -> &'static [Tier] {
                     "sol",
                     "kimi-k3.1-pro-highspeed",
                     "k3.1-pro-highspeed",
+                    "gemini-4-neon",
                 ],
                 [
                     ("anthropic", "claude-opus-5-5"),
@@ -237,6 +238,10 @@ fn default_tiers() -> &'static [Tier] {
                     "glm-",
                     "minimax-",
                     "deepseek-",
+                    "gemini-4-carbon",
+                    "gemini-4-hydrogen",
+                    "gemini-helium",
+                    "gemini-pro-orchestrator",
                 ],
                 [
                     ("anthropic", "claude-sonnet-5-5"),
@@ -311,6 +316,7 @@ pub fn defaults() -> Value {
         ("zai", DEFAULT_ZAI),
         ("minimax", DEFAULT_MINIMAX),
         ("deepseek", DEFAULT_DEEPSEEK),
+        ("agy-api", DEFAULT_AGY_API),
     ] {
         chains.insert(family.into(), json!(targets));
     }
@@ -343,6 +349,7 @@ const DEFAULT_KIMI: &[&str] = &["kimi", "accounts", "codex"];
 const DEFAULT_ZAI: &[&str] = &["zai", "accounts", "codex"];
 const DEFAULT_MINIMAX: &[&str] = &["minimax", "accounts", "codex"];
 const DEFAULT_DEEPSEEK: &[&str] = &["deepseek", "accounts", "codex"];
+const DEFAULT_AGY_API: &[&str] = &["agy-api", "accounts", "codex"];
 
 /// Built-in tier providers retain their provider-target meaning, as do other backend
 /// names that are not routable model ids. `cursor-cli` remains a literal model.
@@ -383,6 +390,7 @@ fn chain(
         (None, None) if family == "zai" => DEFAULT_ZAI.to_vec(),
         (None, None) if family == "minimax" => DEFAULT_MINIMAX.to_vec(),
         (None, None) if family == "deepseek" => DEFAULT_DEEPSEEK.to_vec(),
+        (None, None) if family == "agy-api" => DEFAULT_AGY_API.to_vec(),
         (None, None)
             if crate::providers::openai_vendors::VENDORS
                 .iter()
@@ -1717,6 +1725,32 @@ mod tests {
             Step::Account(0, "claude-sonnet-5-5".into())
         );
         assert!(default_chain("cursor", "cursor:claude-opus-5", 1).is_empty());
+        // agy-api bare gemini models fall back to their tier equivalents.
+        assert_eq!(
+            default_chain("agy-api", "gemini-4-neon-high", 1),
+            [
+                Step::Original,
+                Step::Account(0, "claude-opus-5-5".into()),
+                sub("gpt-6.1-sol")
+            ]
+        );
+        assert_eq!(
+            default_chain("agy-api", "gemini-4-hydrogen-high", 1),
+            [
+                Step::Original,
+                Step::Account(0, "claude-sonnet-5-5".into()),
+                sub("gpt-6-luna")
+            ]
+        );
+        // agy-api:claude-* models match the anthropic tier via "opus"/"sonnet" substring.
+        assert_eq!(
+            default_chain("agy-api", "agy-api:claude-opus-5-5-high", 1),
+            [
+                Step::Original,
+                Step::Account(0, "claude-opus-5-5".into()),
+                sub("gpt-6.1-sol")
+            ]
+        );
         // An untiered Claude model still walks the accounts, just no other vendor.
         assert_eq!(
             default_chain("anthropic", "claude-unknown", 1),
@@ -1902,7 +1936,8 @@ mod tests {
                 "opus",
                 "sol",
                 "kimi-k3.1-pro-highspeed",
-                "k3.1-pro-highspeed"
+                "k3.1-pro-highspeed",
+                "gemini-4-neon"
             ])
         );
         assert_eq!(tiers[0]["models"]["codex"], "gpt-6.1-sol");

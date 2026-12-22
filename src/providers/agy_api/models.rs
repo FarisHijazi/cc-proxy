@@ -27,18 +27,52 @@ pub enum Requested {
     Model(String),
 }
 
+/// Reserved prefixes that must NOT be claimed as bare agy-api models: they
+/// belong to other backends, and an exact-match alias would shadow the real
+/// provider.
+const RESERVED_PREFIXES: &[&str] = &[
+    "claude-", "gpt-", "cursor", "agy:", "agy-agent:", "grok-", "kimi-",
+    "glm-", "minimax-", "MiniMax-", "deepseek-",
+];
+
+fn is_reserved(model: &str) -> bool {
+    RESERVED_PREFIXES.iter().any(|p| model.starts_with(p))
+}
+
 /// `None` when the id does not belong to this backend.
 pub fn parse_model(raw: &str) -> Option<Requested> {
     let raw = raw.trim();
     if raw == BARE {
         return Some(Requested::Default);
     }
-    let model = raw.strip_prefix(PREFIX)?.trim();
-    Some(if model.is_empty() {
-        Requested::Default
-    } else {
-        Requested::Model(model.to_string())
-    })
+    if let Some(model) = raw.strip_prefix(PREFIX) {
+        let model = model.trim();
+        return Some(if model.is_empty() {
+            Requested::Default
+        } else {
+            Requested::Model(model.to_string())
+        });
+    }
+    // A bare catalog model (e.g. `gemini-4-hydrogen-high`) routes here too,
+    // so the user sees clean names in the model picker instead of `agy-api:*`.
+    // A name without an effort suffix (e.g. `gemini-4-neon`) matches the
+    // highest-effort variant in the catalog, since the stock model picker
+    // compacts families that way.
+    if !is_reserved(raw) {
+        if let Ok(cat) = catalog() {
+            if cat.models.iter().any(|m| m == raw) || cat.default.as_deref() == Some(raw) {
+                return Some(Requested::Model(raw.to_string()));
+            }
+            // Try with effort suffixes: the stock picker strips them.
+            for suffix in ["-high", "-medium", "-low"] {
+                let with_effort = format!("{raw}{suffix}");
+                if cat.models.iter().any(|m| *m == with_effort) {
+                    return Some(Requested::Model(with_effort));
+                }
+            }
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,17 +107,42 @@ pub fn parse_catalog(doc: &Value) -> Catalog {
     Catalog { models, default }
 }
 
-/// Every listable id: bare `agy-api` is listed by the registry already.
-pub fn listed_ids(catalog: &Catalog) -> Vec<String> {
-    let mut ids: Vec<String> = catalog
-        .models
+const EFFORT_SUFFIXES: &[&str] = &["-high", "-xhigh", "-medium", "-low"];
+
+/// Strip a trailing effort suffix, returning the base and the suffix.
+fn strip_effort(model: &str) -> Option<(&str, &str)> {
+    EFFORT_SUFFIXES
         .iter()
-        .map(|model| format!("{PREFIX}{model}"))
-        .collect();
+        .find_map(|suffix| model.strip_suffix(suffix).map(|base| (base, *suffix)))
+}
+
+/// Every listable id: bare `agy-api` is listed by the registry already.
+/// Non-reserved catalog models are also listed unprefixed so the user sees
+/// clean names (e.g. `gemini-4-hydrogen`) in the model picker. Base names
+/// without effort suffixes are added too (the stock picker compacts them).
+pub fn listed_ids(catalog: &Catalog) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    let mut bases_seen: Vec<String> = Vec::new();
+    for model in &catalog.models {
+        ids.push(format!("{PREFIX}{model}"));
+        if !is_reserved(model) {
+            ids.push(model.clone());
+            // Also list the base name without effort suffix.
+            if let Some((base, _)) = strip_effort(model) {
+                if !is_reserved(base) && !bases_seen.contains(&base.to_string()) {
+                    bases_seen.push(base.to_string());
+                    ids.push(base.to_string());
+                }
+            }
+        }
+    }
     if let Some(default) = &catalog.default {
-        let id = format!("{PREFIX}{default}");
-        if !ids.contains(&id) {
-            ids.push(id);
+        let prefixed = format!("{PREFIX}{default}");
+        if !ids.contains(&prefixed) {
+            ids.push(prefixed);
+        }
+        if !is_reserved(default) && !ids.contains(default) {
+            ids.push(default.clone());
         }
     }
     ids
@@ -175,9 +234,10 @@ pub async fn default_model() -> Result<String, String> {
         .ok_or_else(|| "Antigravity named no default model".to_string())
 }
 
-/// Every discovered id as `agy-api:<model>`, for `/v1/models`. An unlisted
-/// backend fetches nothing. Inside a runtime this only reads the cache that
-/// [`prepare`] filled; outside one it fetches.
+/// Every discovered id (`agy-api:<model>` plus bare names for non-reserved
+/// models), for `/v1/models`. An unlisted backend fetches nothing. Inside a
+/// runtime this only reads the cache that [`prepare`] filled; outside one it
+/// fetches.
 pub fn discovered_model_ids() -> Vec<String> {
     if !crate::config::agy_api_listed() {
         return Vec::new();
@@ -233,12 +293,26 @@ mod tests {
             ]
         );
         assert_eq!(catalog.default.as_deref(), Some("gemini-4-neon-high"));
+        // Non-reserved models get prefixed, bare, and base-without-effort ids.
         assert_eq!(
             listed_ids(&Catalog {
                 models: vec!["a".into()],
                 default: Some("b".into())
             }),
-            ["agy-api:a", "agy-api:b"]
+            ["agy-api:a", "a", "agy-api:b", "b"]
+        );
+        // Reserved-prefix models get only the prefixed id; effort suffixes
+        // also produce a base name.
+        assert_eq!(
+            listed_ids(&Catalog {
+                models: vec!["claude-sonnet-5-5-high".into(), "gemini-4-neon-high".into(), "gemini-4-neon-low".into()],
+                default: None
+            }),
+            [
+                "agy-api:claude-sonnet-5-5-high",
+                "agy-api:gemini-4-neon-high", "gemini-4-neon-high", "gemini-4-neon",
+                "agy-api:gemini-4-neon-low", "gemini-4-neon-low",
+            ]
         );
     }
 }

@@ -351,6 +351,14 @@ impl Registry {
             ))
             .await;
         }
+        // Ensure the agy-api catalog is warm so bare model names (e.g.
+        // `gemini-4-hydrogen`) resolve before the gemini-* fallback.
+        if provider.is_none()
+            && crate::config::agy_api_listed()
+            && crate::providers::agy_api::models::parse_model(&normalized).is_none()
+        {
+            crate::providers::agy_api::models::prepare().await;
+        }
     }
 
     pub fn provider_for_model(
