@@ -34,6 +34,8 @@ This file is loaded every session: keep it to rules and the index. Details go in
 | Accounts-file writes from the UI | `scripts/account_ui.py` |
 | Prices / speeds | `scripts/anthropic_prices.json` / `account_insights.speeds()` |
 | Order of model lists (menu and dashboard) | `scripts/model_order.py` |
+| agy-api system-prompt sanitization (Google blocks competitor names) | `scripts/account_cpa.py` `forward()` |
+| agy-api cursor-router sandboxed HOME symlinks (**never remove**) | `~/.local/share/cc-cursor-router/home/SYMLINKS.md` |
 
 ## Read before changing (deliberately plain paths, not `@` includes)
 
