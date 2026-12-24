@@ -140,3 +140,10 @@ def test_all_proxy_modes_intercept_reserved_host_once(tmp_path):
             remote_control_backend="http://127.0.0.1:9000", remote_control_key_file=tmp_path / "key",
         ), tmp_path)
         assert addon not in options
+
+
+def test_t3_code_owns_its_sessions_so_neither_mod_nor_remote_control_is_added(config):
+    env = {"CLAUDE_CODE_ENTRYPOINT": "t3-code"}
+    args = ["--model", "claude-sonnet"]
+    assert mod(config, args, env, True) is args
+    assert env == {"CLAUDE_CODE_ENTRYPOINT": "t3-code"}

@@ -17,8 +17,8 @@ This file is loaded every session: keep it to rules and the index. Details go in
 - Never retry after output has started, retry an uncertain write, or send a thread delta to another account.
 - Never relay the account pool header upstream or put a credential in the repo, a log or a client.
 - Unknown quota, spend or tokens is unknown, never zero.
-- HQ is the only session and action owner. Never spawn or resume a replacement Claude process, and never create a
-  second T3 deployment.
+- One owner per session: T3 Code owns the threads it starts or imports (trial, owner's decision 2026-12-24), HQ owns the
+  rest, never both. Never spawn or resume a replacement Claude process, and never create a second T3 deployment.
 - Do not rename the remaining `claude-code-proxy` strings: they are compatibility contracts.
 
 ## One owner per job: extend it, do not clone it
