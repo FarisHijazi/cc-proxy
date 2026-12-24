@@ -68,6 +68,27 @@ def _tool_definition(turn, block):
         and isinstance(spec.get("name"), str) and spec["name"] and isinstance(spec.get("input_schema"), dict)
 
 
+class Refused(ValueError):
+    """A refusal whose text is safe to show the client: type names and model ids only, never content."""
+
+
+def _load_tool(body, tool):
+    """A tool Claude Code gained mid-session, for a translator that only reads the top-level tools list."""
+    spec = tool.get("definition") or {}
+    name = tool.get("name") or spec.get("name")
+    tools = body.get("tools") or []
+    if any(t.get("name") == name for t in tools):
+        body["tools"] = [{k: v for k, v in t.items() if k != "defer_loading"} if t.get("name") == name else t for t in tools]
+    elif isinstance(spec.get("input_schema"), dict) and name:
+        body["tools"] = [*tools, {k: spec[k] for k in ("name", "description", "input_schema") if k in spec}]
+
+
+def _undated(model, models):
+    """`claude-haiku-4-5` for the catalog's `claude-haiku-4-5-20251001`."""
+    dated = [m for m in models if re.fullmatch(re.escape(model) + r"-\d{8}", m)]
+    return max(dated) if model.startswith("claude-") and model not in models and dated else model
+
+
 def _history(body, native, codex=False):
     # Never send a prior provider's private reasoning to a translator as ordinary text.
     kept = []
@@ -84,8 +105,11 @@ def _history(body, native, codex=False):
                 if not native:
                     if kind == "redacted_thinking":
                         continue
+                    if turn.get("role") == "system" and kind == "tool_addition" and not (codex and _tool_definition(turn, block)):
+                        _load_tool(body, block.get("tool") or {})
+                        continue
                     if kind not in ("text", "image", "tool_use", "tool_result") and not (codex and _tool_definition(turn, block)):
-                        raise ValueError
+                        raise Refused(f"history block {kind!r} is not supported on this model")
                     if kind == "tool_result" and isinstance(block.get("content"), list):
                         # A PDF read earlier must not kill the whole conversation on a model that cannot take one.
                         block["content"] = [
@@ -96,7 +120,7 @@ def _history(body, native, codex=False):
                         # tool_reference: Claude Code's ToolSearch result, a name the stock translators resolve natively.
                         item.get("type") not in ("text", "image", "tool_reference") for item in block["content"]
                     ):
-                        raise ValueError
+                        raise Refused("a tool result holds content this model cannot take")
                 public.append(block)
             if blocks and not public:
                 continue
@@ -161,10 +185,10 @@ class StockCPA:
             if not messages:
                 _openai(body)
             model = re.sub(r"\[1m\]$", "", forced or body["model"], flags=re.IGNORECASE)
-            body["model"] = model
+            model = body["model"] = _undated(model, self.models)
             normalized = _models["normalize"](body, self.models)
             if normalized is body and model not in self.models:
-                raise ValueError
+                raise Refused(f"model {model[:80]!r} is not in the catalog")
             # Stock drops an OpenAI effort translated to a Messages provider; only Codex and chat rows keep it.
             target = normalized["model"]
             if not messages and (body.get("reasoning_effort") or (body.get("reasoning") or {}).get("effort")) \
@@ -189,9 +213,10 @@ class StockCPA:
                         normalized["system"] = [{"type": "text", "text": _AGY_SYSTEM}]
             normalized.pop("metadata", None)
             payload = json.dumps(normalized, allow_nan=False, separators=(",", ":")).encode()
-        except (ValueError, TypeError, AttributeError, KeyError, RecursionError):
+        except (ValueError, TypeError, AttributeError, KeyError, RecursionError) as error:
+            detail = f": {error}" if isinstance(error, Refused) else ""
             flow.response = self.http.Response.make(400, json.dumps({"type": "error", "error": {
-                "type": "invalid_request_error", "message": "Invalid or unavailable model, effort, tier or history"}}),
+                "type": "invalid_request_error", "message": "Invalid or unavailable model, effort, tier or history" + detail}}),
                 {"content-type": "application/json"})
             return
         req.headers.clear()
