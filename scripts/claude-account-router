@@ -1034,6 +1034,8 @@ def session_mod(config, forwarded, env, model_metadata=False):
     if any(arg in {"-p", "--print", "--bare", "--safe-mode", "--no-remote-control"} or
            arg.startswith("--print=") for arg in options):
         return forwarded
+    if env.get("CLAUDE_CODE_ENTRYPOINT") == "t3-code":
+        return forwarded  # T3 Code owns this session; the Mod or Remote Control would list it in HQ too.
     plugin = Path(__file__).resolve().parent / "session-mod"
     if config in (None, False):
         if not (plugin / ".claude-plugin/plugin.json").is_file():
@@ -1080,9 +1082,16 @@ def via(args, accounts, main_account, state, forwarded, extra_settings=None):
         raise ValueError("--via must be http://HOST:PORT")
     if tunnel:
         print(f"Tunnelling to the proxy through {candidates[-1]['tunnel']}", file=sys.stderr)
-        # A closed terminal or kill must still stop the tunnel (the finally below).
-        for stop in (signal.SIGTERM, signal.SIGHUP):
-            signal.signal(stop, lambda *_: sys.exit(130))
+    # A closed terminal or kill must still reach the finally below, after claude has saved and exited.
+    child = None
+
+    def stop(signum, _frame):
+        if child is None:
+            sys.exit(130)
+        child.send_signal(signum)
+
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, stop)
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({"https": args.via}),
         urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=args.via_ca)),
@@ -1129,7 +1138,12 @@ def via(args, accounts, main_account, state, forwarded, extra_settings=None):
         )
         forwarded = session_mod(getattr(args, "session_mod", None), forwarded, env, getattr(args, "model_metadata", False))
         print(f"Main account: {main_account} via {origin.hostname}:{origin.port}", file=sys.stderr)
-        return subprocess.call(["claude", "--settings", settings, *forwarded], env=env)
+        child = subprocess.Popen(["claude", "--settings", settings, *forwarded], env=env)
+        try:
+            return child.wait()
+        except BaseException:
+            child.kill()  # what subprocess.call does on Ctrl+C
+            raise
     finally:
         shutil.rmtree(login, ignore_errors=True)
         if tunnel:

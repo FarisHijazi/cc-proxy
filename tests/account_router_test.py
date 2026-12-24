@@ -4,8 +4,10 @@ import json
 import re
 import runpy
 import shutil
+import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -974,7 +976,8 @@ def test_private_session_marks_only_the_main_placeholder(tmp_path, monkeypatch, 
         launched.append(json.loads(credential.read_text())["claudeAiOauth"]["accessToken"])
         return 0
 
-    monkeypatch.setattr(names["subprocess"], "call", launch)
+    monkeypatch.setattr(names["subprocess"], "Popen", lambda command, env: __import__("types").SimpleNamespace(
+        wait=lambda: launch(command, env), kill=lambda: None))
     accounts = tmp_path / "accounts.json"
     accounts.write_text(json.dumps({"main": "work", "remote_control": "personal", "accounts": {"work": 2, "personal": 1}}))
     monkeypatch.setattr(
@@ -1023,7 +1026,8 @@ def test_via_native_chrome_is_opted_in_without_broadening_mcp_children(tmp_path,
     monkeypatch.setitem(names, "certificate_bundle", lambda ca: b"")
     monkeypatch.setitem(names, "ssl", __import__("types").SimpleNamespace(create_default_context=lambda **kwargs: None))
     monkeypatch.setattr(names["urllib"].request, "build_opener", lambda *args: Opener())
-    monkeypatch.setattr(names["subprocess"], "call", launch)
+    monkeypatch.setattr(names["subprocess"], "Popen", lambda command, env: __import__("types").SimpleNamespace(
+        wait=lambda: launch(command, env), kill=lambda: None))
     accounts = tmp_path / "accounts.json"
     accounts.write_text(json.dumps({"main": "work", "remote_control": "personal", "accounts": {"work": 2, "personal": 1}}))
     selection = ["--chrome-account", selected] if selected is not None else []
@@ -1224,3 +1228,45 @@ def test_certificate_bundle_keeps_public_roots_when_launched_from_a_routed_sessi
     bundle = launcher["certificate_bundle"](proxy_ca)
     assert bundle.count(b"BEGIN CERTIFICATE") > 50
     assert proxy_ca.read_bytes().strip() in bundle
+
+
+VIA_DRIVER = """
+import io, json, runpy, sys, types
+names = runpy.run_path(sys.argv[1])["main"].__globals__
+profile = {"account": {"email": "user@example.com", "uuid": "a"}, "organization": {"uuid": "o", "organization_type": "claude_max"}}
+names["share_user_config"] = lambda config: None
+names["certificate_bundle"] = lambda ca: b""
+names["ssl"] = types.SimpleNamespace(create_default_context=lambda **k: None)
+names["urllib"].request.build_opener = lambda *a: types.SimpleNamespace(open=lambda r, timeout: io.BytesIO(json.dumps(profile).encode()))
+sys.argv = sys.argv[1:]
+sys.exit(names["main"]())
+"""
+
+
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGHUP"])
+def test_a_stopped_via_launch_lets_claude_exit_and_leaves_no_login_folder(tmp_path, name):
+    (tmp_path / ".claude.json").write_text("{}")
+    (tmp_path / "bin").mkdir()
+    claude = tmp_path / "bin/claude"
+    claude.write_text(f"""#!/bin/sh
+trap 'sleep 0.3; echo saved > {tmp_path}/saved; exit 7' TERM HUP
+echo up > {tmp_path}/up
+for _ in $(seq 200); do sleep 0.05; done
+""")
+    claude.chmod(0o755)
+    accounts = tmp_path / "accounts.json"
+    accounts.write_text(json.dumps({"main": "work", "accounts": {"work": 1}}))
+    state = tmp_path / "state"
+    process = subprocess.Popen(
+        [sys.executable, "-c", VIA_DRIVER, str(Path(__file__).parents[1] / "scripts/claude-account-router"),
+         "--accounts-file", str(accounts), "--state-dir", str(state),
+         "--via", "http://127.0.0.1:9", "--via-ca", str(tmp_path / "ca.pem")],
+        env={"HOME": str(tmp_path), "PATH": f"{tmp_path}/bin:/usr/bin:/bin"}, stderr=subprocess.PIPE, text=True)
+    while not (tmp_path / "up").exists():
+        assert process.poll() is None, process.stderr.read()
+        time.sleep(0.05)
+    assert list(state.rglob("login-*"))
+    process.send_signal(getattr(signal, name))
+    assert process.wait(15) == 7
+    assert (tmp_path / "saved").exists()
+    assert not list(state.rglob("login-*"))

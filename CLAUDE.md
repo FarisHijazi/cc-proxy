@@ -11,14 +11,15 @@ This file is loaded every session: keep it to rules and the index. Details go in
 - **No paid API keys.** Backends use existing logins. The authorized exceptions are listed in `docs/backends.md`.
 - **Never spawn a vendor CLI per request**; call the vendor's API with the CLI's stored login. Only `agy` is exempt.
   Never route, list or chain a Cursor model to `cursor-cli`.
+- **Gemini goes to agy (`agy-api:`), never to `cursor:gemini-*`**: Cursor's plan has no Gemini usage, so it only returns 429.
 - **Nothing in a mitmproxy hook may touch the disk, a subprocess or the network**: one event loop serves everyone.
 - The Anthropic passthrough stays byte-exact. Never turn private reasoning into visible text; reject unsupported
   content explicitly.
 - Never retry after output has started, retry an uncertain write, or send a thread delta to another account.
 - Never relay the account pool header upstream or put a credential in the repo, a log or a client.
 - Unknown quota, spend or tokens is unknown, never zero.
-- HQ is the only session and action owner. Never spawn or resume a replacement Claude process, and never create a
-  second T3 deployment.
+- One owner per session: T3 Code owns the threads it starts or imports (trial, owner's decision 2026-12-24), HQ owns the
+  rest, never both. Never spawn or resume a replacement Claude process, and never create a second T3 deployment.
 - Do not rename the remaining `claude-code-proxy` strings: they are compatibility contracts.
 
 ## One owner per job: extend it, do not clone it
