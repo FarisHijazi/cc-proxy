@@ -83,6 +83,16 @@ def _load_tool(body, tool):
         body["tools"] = [*tools, {k: spec[k] for k in ("name", "description", "input_schema") if k in spec}]
 
 
+def _server_tool_text(block):
+    """A tool the provider ran itself (Z.ai's webReader on GLM); no translator takes these blocks back as history."""
+    if block["type"] == "mcp_tool_use":
+        return {"type": "text", "text": f"[Server tool {block.get('name')} called with {json.dumps(block.get('input'))}]"}
+    content = block.get("content")
+    if isinstance(content, list):
+        content = "\n".join(item["text"] if item.get("type") == "text" else f"[{item.get('type')} omitted]" for item in content)
+    return {"type": "text", "text": f"[Server tool {'error' if block.get('is_error') else 'result'}]\n{content or ''}"}
+
+
 def _undated(model, models):
     """`claude-haiku-4-5` for the catalog's `claude-haiku-4-5-20251001`."""
     dated = [m for m in models if re.fullmatch(re.escape(model) + r"-\d{8}", m)]
@@ -107,6 +117,9 @@ def _history(body, native, codex=False):
                         continue
                     if turn.get("role") == "system" and kind == "tool_addition" and not (codex and _tool_definition(turn, block)):
                         _load_tool(body, block.get("tool") or {})
+                        continue
+                    if turn.get("role") == "assistant" and kind in ("mcp_tool_use", "mcp_tool_result"):
+                        public.append(_server_tool_text(block))
                         continue
                     if kind not in ("text", "image", "tool_use", "tool_result") and not (codex and _tool_definition(turn, block)):
                         raise Refused(f"history block {kind!r} is not supported on this model")
