@@ -373,6 +373,9 @@ def codex_keeper(grants, name, auth_file):
     return CodexKeeper(codex, name, path)
 
 
+_traffic = runpy.run_path(str(Path(__file__).with_name("account_traffic.py")))
+
+
 class AccountInject:
     def __init__(self):
         self.accounts = {}
@@ -391,6 +394,7 @@ class AccountInject:
         self.upstream = None
         self.traffic_db = None
         self.traffic_days = None
+        self.traffic_metadata_only = {}
         self.disabled = set()
         self.fallback = {}
         self.session_models = {}
@@ -477,6 +481,7 @@ class AccountInject:
         # Where account_traffic.py records every flow; unset records nothing.
         self.traffic_db = data.get("traffic_db")
         self.traffic_days = data.get("traffic_days")
+        self.traffic_metadata_only = _traffic["metadata_only_senders"](data.get("traffic_metadata_only", {}))
         # Switched off (in the UI): never tried, unless a session names the alias itself.
         self.disabled = set(data.get("disabled", []))
         fallback = data.get("fallback", {})
@@ -1123,7 +1128,7 @@ class AccountInject:
 
 inject = AccountInject()
 # First, so it sees each request before the placeholder is swapped for a real token.
-traffic = runpy.run_path(str(Path(__file__).with_name("account_traffic.py")))["TrafficDB"](
-    lambda: inject.traffic_db, lambda: inject.traffic_days
+traffic = _traffic["TrafficDB"](
+    lambda: inject.traffic_db, lambda: inject.traffic_days, lambda: inject.traffic_metadata_only
 )
 addons = [traffic, inject]
