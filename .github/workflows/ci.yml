@@ -63,7 +63,7 @@ jobs:
       - name: Test native session routing in the proxy dependency environment
         run: >-
           uv run --no-project --with mitmproxy==12.2.1 --with prometheus-client==0.21.1 --with pytest
-          pytest -q tests/account_remote_links_test.py tests/account_remote_route_test.py
+          pytest -q tests/account_remote_links_test.py tests/account_remote_route_test.py tests/account_cpa_test.py tests/account_cpa_models_test.py
           tests/session_mod_launcher_test.py tests/account_traffic_test.py
           tests/claude_model_picker_test.py tests/account_insights_test.py tests/account_metrics_test.py
           tests/account_providers_test.py tests/account_agy_quota_test.py
