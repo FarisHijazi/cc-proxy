@@ -3,11 +3,6 @@
 `"traffic_db"` in the `--serve` accounts file turns on `scripts/account_traffic.py` (every flow, sender
 metadata, no credentials; read with `scripts/claude-traffic`; `"traffic_days"` prunes). See
 `docs/devlog/claude_20261027-traffic-database.md` (plain path).
-`"traffic_metadata_only": {"client_ips": [...], "client_hosts": [...], "accounts": [...], "days": 180}` lists senders
-whose prompts, images, replies and websocket frames are never written: their rows keep time, model, status, tokens and
-duration for `days`, everyone else's follow `traffic_days`. An `accounts` entry is the alias as the client sends it, before
-`renamed`. Set it on every proxy those clients can reach, the standby included; owner's decision for apps whose users'
-text passes through (2026-12-24). Rows written before the setting keep their text until `traffic_days`.
 ⚠️ **Nothing in a mitmproxy hook may touch the disk, a subprocess or the network**: every hook of every addon
 runs on ONE event loop shared by every connection of every account. `account_traffic.py` hooks only copy
 plain data into a bounded queue; its writer thread owns SQLite and drops rows when behind. Retention advances
