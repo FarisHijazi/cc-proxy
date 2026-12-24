@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Start stock CLIProxyAPI v8.1.27 on 127.0.0.1:18978 from a private, config-only setup."""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+STATE = Path.home() / ".local/state/cc-stock-cpa"
+HOST, PORT = "127.0.0.1", 18978
+# v8.1.27's embedded catalog plus claude-opus-5-6 (cloned from 5-5); delete once a CPA release lists it.
+CATALOG = Path(__file__).resolve().parent / "cpa-models-8.1.27.json"
+# Approved keyed rows: provider -> (upstream URL, model IDs). Only providers named on the command line are enabled.
+CHAT = {
+    "openrouter": (
+        "https://openrouter.ai/api/v1",
+        ["nvidia/nemotron-3.5-super-vl:free", "nvidia/nemotron-3.5-lightning:free"],
+    ),
+    "nvidia": (
+        "https://integrate.api.nvidia.com/v1",
+        ["minimaxai/minimax-m3.1-flash", "moonshotai/kimi-k3.1-pro"],
+    ),
+    "token-harbor": ("https://tokenharbor.ai/v1", ["deepseek-v4.1-flash:free", "deepseek-v4-flash:free"]),
+    "zro": ("https://zro.moonmath.ai/v1", ["deepseek-v4.1-flash"]),
+}
+MESSAGES = {
+    "zai": ("https://api.z.ai/api/anthropic", ["glm-5.4"]),
+    "minimax": ("https://api.minimax.io/anthropic", ["MiniMax-M4"]),
+    "deepseek": ("https://api.deepseek.com/anthropic", ["deepseek-v4-pro", "deepseek-flash"]),
+}
+# Settings this script owns: listener, client auth, management, logs and plugins. Legacy spellings are dropped
+# so an operator file cannot reopen them; the v8 sections are rewritten below.
+OWNED = {
+    "server", "access", "management", "observability", "plugins", "config-version",
+    "host", "port", "tls", "remote-management", "debug", "pprof", "discovery", "commercial-mode",
+    "logging-to-file", "logs-max-total-size-mb", "error-logs-max-files", "usage-statistics-enabled",
+    "request-log", "ws-auth", "trusted-proxies", "github-token",
+}
+LEGACY_ROWS = {"openai-compatibility": "openai-compatibility", "claude-api-key": "claude"}
+# Stock CPA prints masked keys ("abcd...wxyz") on upstream errors; never pass them through.
+MASKED = re.compile(rb"[^\s=\"']{1,8}\.\.\.[^\s\"',]{1,8}")
+STATS_SHA256 = "a52afbedfa79c47f942f4c5bb5a0f6212a08c701705fe4e2febc5cf29508d309"
+
+
+def private(path, kind):
+    """Exit unless path is a non-symlink owned by this user with no group or other access."""
+    st = path.lstat() if path.exists() or path.is_symlink() else None
+    ok = st and not path.is_symlink() and st.st_uid == os.getuid() and not st.st_mode & 0o077
+    ok = ok and (path.is_dir() if kind == "dir" else path.is_file())
+    if not ok:
+        sys.exit(f"Expected a private {kind} (owned by you, mode 600/700, not a symlink): {path}")
+
+
+def client_key():
+    """The stable local client key: created once, reused on every start."""
+    path = STATE / "client"
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(secrets.token_urlsafe(32))
+    except FileExistsError:
+        pass
+    private(path, "file")
+    key = path.read_text().strip()
+    if len(key) < 32:
+        sys.exit(f"Client key file is too short: {path}")
+    return key
+
+
+def operator_config(path):
+    """Load an operator-provided CPA config (JSON, a YAML subset) and drop the settings this script owns."""
+    private(path, "file")
+    try:
+        config = json.loads(path.read_text())
+    except json.JSONDecodeError:
+        sys.exit(f"Operator config must be JSON (convert YAML with yq -o=json): {path}")
+    if not isinstance(config, dict):
+        sys.exit(f"Operator config must be a JSON object: {path}")
+    legacy_clients = {"api-keys"} if isinstance(config.get("api-keys"), list) else set()
+    dropped = sorted((OWNED | legacy_clients) & config.keys())
+    if dropped:
+        print("Ignoring operator settings owned by cc-stock-cpa:", ", ".join(dropped), file=sys.stderr)
+    config = {k: v for k, v in config.items() if k not in dropped}
+    # Gemini belongs to agy: Cursor's plan has no Gemini usage, so a cursor:gemini-* route only ever returns 429.
+    groups = config.get("api-keys")
+    for row in (row for rows in (groups or {}).values() if isinstance(rows, list) for row in rows if isinstance(row, dict)):
+        refused = [m for m in row.get("models") or [] if isinstance(m, dict) and str(m.get("name")).startswith("cursor:gemini")]
+        if refused:
+            print("Refusing Gemini routes to Cursor:", ", ".join(str(m.get("alias")) for m in refused), file=sys.stderr)
+            row["models"] = [m for m in row["models"] if m not in refused]
+    oauth = config.setdefault("oauth", {})
+    if "auth-dir" in config:
+        oauth.setdefault("auth-dir", config.pop("auth-dir"))
+    if "auth-dir" in oauth:
+        auth = Path(oauth["auth-dir"])
+        if not auth.is_absolute():
+            sys.exit("Operator auth-dir must be an absolute path to an isolated directory")
+        private(auth, "dir")
+    return config
+
+
+def keyed_rows(selected, keys_dir):
+    groups = {}
+    if selected and not keys_dir:
+        sys.exit("Keyed providers need --keys-dir or CC_STOCK_CPA_KEYS_DIR (off by default)")
+    if selected:
+        private(keys_dir, "dir")
+    for name in selected:
+        base, models = (CHAT | MESSAGES)[name]
+        path = keys_dir / name
+        private(path, "file")
+        keys = [line.strip() for line in path.read_text().splitlines() if line.strip()]
+        if not keys:
+            sys.exit(f"Empty key file: {path}")
+        row = {
+            "name": name,
+            "base-url": base,
+            "headers": {"User-Agent": "local-client"},
+            "models": [{"name": m, "alias": m} for m in models],
+            "keys": [{"api-key": k} for k in keys],
+        }
+        if name in CHAT:
+            row["prefix"] = name
+        groups.setdefault("openai-compatibility" if name in CHAT else "claude", []).append(row)
+    return groups
+
+
+FALLBACK_SHA256 = "b700477ff1e133a17cb3220ce24df0c7bb9d856bb590932b8bd484d52384998f"
+RULES_SHA256 = "49a50587137e82723891a31dbef78f7a845bac86369d694a66c3d8fb6d085a2f"
+
+
+def configuration(selected, keys_dir, base, client, stats, fallback=False):
+    config = operator_config(base) if base else {}
+    rows = keyed_rows(selected, keys_dir)
+    for legacy, group in LEGACY_ROWS.items():
+        if legacy in config and group in rows:
+            sys.exit(f"Operator config uses legacy '{legacy}'; move it under api-keys.{group} (v8 layout)")
+    upstream = config.setdefault("api-keys", {})
+    for group, entries in rows.items():
+        upstream[group] = [*upstream.get(group, []), *entries]
+    oauth = config.setdefault("oauth", {})
+    oauth.setdefault("auth-dir", str(STATE / "auth"))
+    # /v1/ws registers a provider relay; never leave it unauthenticated.
+    oauth.setdefault("providers", {}).setdefault("aistudio", {})["ws-auth"] = True
+    oauth["providers"].setdefault("antigravity", {})["antigravity-credits"] = False
+    routing = config.setdefault("routing", {})
+    routing.setdefault("session-affinity", False)
+    routing.setdefault("force-model-prefix", True)
+    routing.setdefault("retry", {"request-retry": 0, "max-retry-interval": 0})
+    config.setdefault("upstream", {}).setdefault("claude", {})["disable-claude-cloak-mode"] = True
+    config.setdefault("models", {}).setdefault("catalog", str(CATALOG))
+    config.update({
+        "config-version": 8,
+        "server": {"host": HOST, "port": PORT, "commercial-mode": True,
+                   "discovery": {"enabled": False}, "tls": {"enable": False}},
+        "access": {"api-keys": [client]},
+        "management": {"allow-remote": False, "secret-key": "",
+                       "disable-control-panel": True, "disable-auto-update-panel": True},
+        "observability": {
+            "logs": {"debug": False, "logging-to-file": False, "request-log": False},
+            "usage": {"usage-statistics-enabled": stats},
+            "pprof": {"enable": False},
+        },
+        "plugins": {"enabled": False},
+    })
+    if fallback:
+        plugins = STATE / "fallback"
+        library = plugins / "model-fallback-router.so"
+        rules = STATE / "fallback.json"
+        private(plugins, "dir")
+        private(library, "file")
+        private(rules, "file")
+        shadow = plugins / ".shadow"
+        if shadow.is_symlink() or (shadow.exists() and not shadow.is_dir()) or set(plugins.iterdir()) - {shadow} != {library}:
+            sys.exit("Unexpected fallback plugin directory contents")
+        raw = rules.read_bytes()
+        if hashlib.sha256(library.read_bytes()).hexdigest() != FALLBACK_SHA256 or hashlib.sha256(raw).hexdigest() != RULES_SHA256:
+            sys.exit("Unreviewed fallback plugin or rules")
+        config["plugins"] = {"enabled": True, "dir": str(plugins), "configs": {"model-fallback-router": json.loads(raw)}}
+    elif stats:
+        plugins = STATE / "plugins"
+        library = plugins / "usage-statistics.so"
+        private(plugins, "dir")
+        shadow = plugins / ".shadow"
+        if (
+            not library.is_file()
+            or library.is_symlink()
+            or shadow.is_symlink()
+            or set(plugins.iterdir()) - {shadow} != {library}
+            or hashlib.sha256(library.read_bytes()).hexdigest() != STATS_SHA256
+        ):
+            sys.exit(f"Put only the pinned usage-statistics 0.3.4 Linux amd64 library in {plugins}")
+        config["plugins"] = {
+            "enabled": True,
+            "dir": str(plugins),
+            "configs": {"usage-statistics": {"enabled": True, "data_dir": str(STATE / "usage")}},
+        }
+    return config
+
+
+def serve(args):
+    binary = shutil.which(os.environ.get("CPA_BIN", "cli-proxy-api"))
+    if not binary:
+        sys.exit("Set CPA_BIN to the stock CLIProxyAPI v8.1.27 executable")
+    if not args.providers and not args.config:
+        sys.exit("Select keyed providers, --config, or both")
+    keys_dir = args.keys_dir or os.environ.get("CC_STOCK_CPA_KEYS_DIR", "")
+    lock = (STATE / "server.lock").open("a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("A cc-stock-cpa server is already running")
+    config = configuration(args.providers, Path(keys_dir) if keys_dir else None, args.config, client_key(), args.stats, args.fallback)
+    (STATE / "auth").mkdir(mode=0o700, exist_ok=True)
+    target = STATE / "config.yaml"
+    target.unlink(missing_ok=True)
+    # Read-only and written once per start: stock CPA cannot save over it, and nothing here edits it live.
+    with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400), "w") as f:
+        json.dump(config, f, indent=2)
+    child = subprocess.Popen(
+        [os.path.abspath(binary), "--config", str(target), "--local-model"],
+        cwd=STATE, env={"HOME": str(STATE), "PATH": "/usr/bin:/bin", "NO_PROXY": "*", "GIN_MODE": "release"},
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        pass_fds=(lock.fileno(),), start_new_session=True,
+    )
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda s, _: child.send_signal(s))
+    hidden = sorted({v.encode() for v in secrets_in(config)}, key=len, reverse=True)
+    for line in child.stdout:
+        for value in hidden:
+            line = line.replace(value, b"[redacted]")
+        sys.stdout.buffer.write(MASKED.sub(b"[redacted]", line))
+        sys.stdout.buffer.flush()
+    sys.exit(child.wait())
+
+
+def secrets_in(node):
+    """Every client and upstream key string in a config tree."""
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k in ("api-key", "api-keys", "secret-key") and isinstance(v, str) and v:
+                yield v
+            elif k == "api-keys" and isinstance(v, list):
+                yield from (x for x in v if isinstance(x, str))
+            yield from secrets_in(v) if isinstance(v, (dict, list)) else ()
+    elif isinstance(node, list):
+        for v in node:
+            yield from secrets_in(v)
+
+
+def usage():
+    db = STATE / "usage/usage.db"
+    if not db.exists():
+        sys.exit("No usage database. Start the server with --stats first.")
+    with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as con:
+        rows = con.execute(
+            "SELECT provider, model, count(*), sum(failed), sum(input_tokens), sum(output_tokens)"
+            " FROM usage_records GROUP BY provider, model ORDER BY provider, model"
+        )
+        print("Provider", "Model", "Calls", "Failures", "Input", "Output", sep="\t")
+        for row in rows:
+            print(*row, sep="\t")
+
+
+def main(argv=None):
+    os.umask(0o077)
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private(STATE, "dir")
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    server = commands.add_parser("serve")
+    server.add_argument("--keys-dir", help="private directory of <provider> key files (default: CC_STOCK_CPA_KEYS_DIR, else off)")
+    server.add_argument("--config", type=Path, help="operator-provided isolated CPA config (JSON), opt-in")
+    plugin = server.add_mutually_exclusive_group()
+    plugin.add_argument("--stats", action="store_true", help="load the pinned usage-statistics plugin")
+    plugin.add_argument("--fallback", action="store_true", help="load only the pinned fallback plugin and rules")
+    server.add_argument("providers", nargs="*", choices=sorted(CHAT | MESSAGES))
+    commands.add_parser("usage")
+    args = parser.parse_args(argv)
+    serve(args) if args.command == "serve" else usage()
+
+
+if __name__ == "__main__":
+    main()
