@@ -41,6 +41,21 @@ def test_tool_gained_mid_session_does_not_kill_the_conversation(forward, model, 
     assert "tool_addition" not in json.dumps(sent["messages"])
 
 
+@pytest.mark.parametrize("model", ["glm-5.4", "deepseek-v4.1-flash-1214", "gpt-6.1-sol"])
+def test_provider_run_tool_stays_in_the_history_as_text(forward, model):
+    """GLM answers with mcp_tool_use / mcp_tool_result for the web reader Z.ai runs; Claude Code sends them back."""
+    flow = forward(model, [{"role": "assistant", "content": [
+        {"type": "mcp_tool_use", "id": "c1", "name": "webReader", "server_name": "web_reader", "input": {"url": "https://example.com"}},
+        {"type": "mcp_tool_result", "tool_use_id": "c1", "content": [{"type": "text", "text": "page text"}]},
+        {"type": "mcp_tool_result", "tool_use_id": "c2", "content": [{"type": "text", "text": "timed out"}], "is_error": True}]},
+        {"role": "user", "content": "go on"}])
+    assert flow.response is None, flow.response and flow.response.content
+    blocks = json.loads(flow.request.content)["messages"][1]["content"]
+    assert [b["type"] for b in blocks] == ["text"] * 3
+    assert "webReader" in blocks[0]["text"] and "example.com" in blocks[0]["text"]
+    assert "page text" in blocks[1]["text"] and "error" in blocks[2]["text"]
+
+
 def test_undated_claude_id_resolves_to_the_dated_one(forward):
     assert json.loads(forward("claude-haiku-4-5").request.content)["model"] == "claude-haiku-4-5-20251001"
 
