@@ -8,9 +8,6 @@ every turn, so its `system`, `tools` and each message are stored once in `blobs`
 the request body keeps `{"$blob": hash}` in their place. Read them with
 `scripts/claude-traffic`, which puts the pieces back.
 
-Senders listed in "traffic_metadata_only" ({"client_ips", "client_hosts", "accounts", "days"}) get a row
-without any request, reply or websocket body, kept for its own "days" instead of "traffic_days".
-
 mitmproxy runs every hook on ONE event loop shared by every connection of every
 account, so the hooks only copy plain data into a bounded queue. One writer thread
 owns the database and does all decoding, redaction, deduplication, pruning and
@@ -44,7 +41,7 @@ SAFEGUARD_COLUMNS = ("stop_reason", "refusal_category")
 FLOW_COLUMNS = (
     "id, started, finished, client_ip, client_host, client_user, launch_cwd, cwd, session_id, account, "
     "served_by, model, method, url, status, error, request_headers, request_body, response_headers, "
-    "response_body, api_key, metadata_only, " + ", ".join(TOKEN_COLUMNS + TIMING_COLUMNS + SAFEGUARD_COLUMNS)
+    "response_body, api_key, " + ", ".join(TOKEN_COLUMNS + TIMING_COLUMNS + SAFEGUARD_COLUMNS)
 )
 # Anthropic SSE as every backend's translation emits it: the first chunk carrying one is the first token.
 CONTENT_DELTA = b"content_block_delta"
@@ -74,7 +71,6 @@ CREATE TABLE IF NOT EXISTS flows (
     session_id TEXT, account TEXT, served_by TEXT, model TEXT,
     method TEXT, url TEXT, status INTEGER, error TEXT,
     request_headers TEXT, request_body BLOB, response_headers TEXT, response_body BLOB, api_key TEXT,
-    metadata_only INTEGER,
     input_tokens INTEGER, cache_read_tokens INTEGER, output_tokens INTEGER,
     cache_write_tokens INTEGER, cache_write_1h_tokens INTEGER, first_byte REAL, first_token REAL,
     stop_reason TEXT, refusal_category TEXT
@@ -203,23 +199,10 @@ LIVE_EVERY_S = 5
 INFLIGHT_MAX_S = 3600
 
 
-def metadata_only_senders(config):
-    """The accounts file's "traffic_metadata_only", checked: a typo must not silently record text."""
-    lists = ("client_ips", "client_hosts", "accounts")
-    if not isinstance(config, dict) or set(config) - {*lists, "days"} or not all(
-            isinstance(config.get(k, []), list) and all(isinstance(v, str) for v in config.get(k, [])) for k in lists):
-        raise ValueError("traffic_metadata_only takes client_ips, client_hosts, accounts (lists of text) and days")
-    days = config.get("days")
-    if days is not None and (type(days) is not int or days < 1):
-        raise ValueError("traffic_metadata_only.days must be a positive whole number")
-    return config
-
-
 class TrafficDB:
-    def __init__(self, path_of, days_of=lambda: None, metadata_only_of=dict):
+    def __init__(self, path_of, days_of=lambda: None):
         self.path_of = path_of  # the accounts file's "traffic_db", read live
         self.days_of = days_of  # its "traffic_days": keep this many days, unset keeps all
-        self.metadata_only_of = metadata_only_of  # its "traffic_metadata_only"
         self.path = self.db = None
         self.pruned = 0.0
         self.prune_state = None
@@ -313,8 +296,6 @@ class TrafficDB:
                         self.db.execute(f"ALTER TABLE flows ADD COLUMN {column} {kind}")
                 if "api_key" not in present:
                     self.db.execute("ALTER TABLE flows ADD COLUMN api_key TEXT")
-                if "metadata_only" not in present:
-                    self.db.execute("ALTER TABLE flows ADD COLUMN metadata_only INTEGER")
                 self.index_pending, self.index_retry_at = True, 0.0
         return self.db
 
@@ -347,13 +328,9 @@ class TrafficDB:
         if rows:
             end = rows[-1][0]
             # Recheck age at deletion: a deduplicated blob may have been reused since the sweep began.
-            limit, limits = "?", [min(cutoff, time.time() - float(days) * 86400)]
-            if table == "flows":
-                limit = "CASE WHEN metadata_only THEN ? ELSE ? END"
-                limits.insert(0, time.time() - float(self.metadata_only_of().get("days") or days) * 86400)
             self.db.execute(
-                f"DELETE FROM {table} NOT INDEXED WHERE rowid > ? AND rowid <= ? AND {column} < {limit}",
-                (cursor, end, *limits),
+                f"DELETE FROM {table} NOT INDEXED WHERE rowid > ? AND rowid <= ? AND {column} < ?",
+                (cursor, end, min(cutoff, time.time() - float(days) * 86400)),
             )
             self.prune_state = (cutoff, upper, index, end)
         else:
@@ -382,13 +359,6 @@ class TrafficDB:
         for header, column in CLIENT_HEADERS.items():
             if header in headers:
                 meta[column] = unquote(headers.pop(header))
-        senders = self.metadata_only_of()
-        alias = supplied.removeprefix("Bearer ").removeprefix("proxy-account-").split("+")[0]
-        meta["metadata_only"] = (meta["client_ip"] in senders.get("client_ips", ())
-                                 or meta.get("client_host") in senders.get("client_hosts", ())
-                                 or alias in senders.get("accounts", ()))
-        # Outlives `traffic`, which record() pops at the 101 reply, before any frame.
-        flow.metadata["traffic_metadata_only"] = meta["metadata_only"]
         flow.metadata["traffic"] = meta
         if flow.request.method == "POST" and MODEL_CALL.search(flow.request.path):
             with self.live_lock:
@@ -488,7 +458,7 @@ class TrafficDB:
             parsed = json.loads(body or b"{}")
             if isinstance(parsed, dict) and parsed.get("model"):
                 model, cwd = parsed["model"], working_directory(parsed)
-                request_body = None if meta["metadata_only"] else self.deduplicated(parsed)
+                request_body = self.deduplicated(parsed)
         except (ValueError, AttributeError):
             pass
         tokens = stop = response_body = response_headers = served_by = None
@@ -499,8 +469,6 @@ class TrafficDB:
             response_headers, served_by = clean_headers(items), lower.get(SERVED_BY_HEADER)
             tokens = reply_tokens(response_body) if model else None
             stop = reply_stop(response_body) if model else None
-        if meta["metadata_only"]:  # the counts above needed the reply; cwd is cut from the prompt by a pattern
-            request_body = response_body = cwd = None
         values = (
             meta["id"], meta["started"], meta["finished"],
             meta["client_ip"], meta.get("client_host") or tailnet_name(meta["client_ip"]),
@@ -508,7 +476,7 @@ class TrafficDB:
             meta["session_id"], meta["account"], served_by, model,
             meta["method"], meta["url"], meta.get("status"), meta["error"],
             clean_headers(meta["request_headers"]), request_body, response_headers,
-            response_body, meta["api_key"], int(meta["metadata_only"]),
+            response_body, meta["api_key"],
             *((tokens["input"], tokens["cache_read"], tokens["output"], tokens["cache_write"], tokens["cache_write_1h"])
               if tokens else (None,) * len(TOKEN_COLUMNS)),
             meta.get("first_byte"), meta.get("first_token"),
@@ -520,7 +488,7 @@ class TrafficDB:
 
     def websocket_message(self, flow):
         path = self.path_of()
-        if not path or flow.metadata.get("traffic_metadata_only"):
+        if not path:
             return
         message = flow.websocket.messages[-1]
         self.enqueue(path, self.write_message, flow.id, message.timestamp, message.from_client, message.content)
