@@ -236,6 +236,7 @@ struct AgyConfig {
 /// Direct HTTPS to Antigravity's model endpoint on the `agy` CLI's stored session.
 #[derive(Deserialize, Clone)]
 struct AgyApiConfig {
+    pub enabled: Option<bool>,
     #[serde(rename = "tokenFile")]
     pub token_file: Option<String>,
     #[serde(rename = "baseUrl")]
@@ -1371,20 +1372,29 @@ fn agy_api_setting(env: &str, file: fn(AgyApiConfig) -> Option<String>) -> Optio
         .or_else(|| file(agy_api_file_config()?).and_then(non_blank))
 }
 
-/// Whether `agy-api` ids are listed. Off by default: Cloud Code refuses Claude
-/// Code's own system prompt in `systemInstruction`, so for this proxy's main
-/// client a listed id answers 429 unless `agy_api_system_as_user` is on. An id
-/// asked for by name still routes.
-pub fn agy_api_listed() -> bool {
-    if let Ok(raw) = std::env::var("CCP_AGY_API_LIST") {
+fn agy_api_switch(env: &str, file: fn(AgyApiConfig) -> Option<bool>) -> bool {
+    if let Ok(raw) = std::env::var(env) {
         return matches!(
             raw.trim().to_ascii_lowercase().as_str(),
             "1" | "true" | "yes" | "on"
         );
     }
-    agy_api_file_config()
-        .and_then(|agy_api| agy_api.list)
-        .unwrap_or(false)
+    agy_api_file_config().and_then(file).unwrap_or(false)
+}
+
+/// Whether the Antigravity login may be used at all. Off by default: Google restricts
+/// accounts whose login is used outside its own app (it did on 2026-12-25). While off,
+/// the session file is never read and nothing is sent to Google.
+pub fn agy_api_enabled() -> bool {
+    agy_api_switch("CCP_AGY_API_ENABLED", |c| c.enabled)
+}
+
+/// Whether `agy-api` ids are listed. Off by default: Cloud Code refuses Claude
+/// Code's own system prompt in `systemInstruction`, so for this proxy's main
+/// client a listed id answers 429 unless `agy_api_system_as_user` is on. An id
+/// asked for by name still routes.
+pub fn agy_api_listed() -> bool {
+    agy_api_enabled() && agy_api_switch("CCP_AGY_API_LIST", |c| c.list)
 }
 
 /// Whether `agy-api` sends the client's system prompt as the first part of the
@@ -1392,15 +1402,7 @@ pub fn agy_api_listed() -> bool {
 /// answers a fake 429 to Claude Code's prompt in `systemInstruction` and serves
 /// the same text in a user turn (measured 2026-12-09).
 pub fn agy_api_system_as_user() -> bool {
-    if let Ok(raw) = std::env::var("CCP_AGY_API_SYSTEM_AS_USER") {
-        return matches!(
-            raw.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        );
-    }
-    agy_api_file_config()
-        .and_then(|agy_api| agy_api.system_as_user)
-        .unwrap_or(false)
+    agy_api_switch("CCP_AGY_API_SYSTEM_AS_USER", |c| c.system_as_user)
 }
 
 /// The session file the `agy` CLI writes when no OS keyring is available.

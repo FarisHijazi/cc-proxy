@@ -56,16 +56,16 @@ def token_path():
     return os.path.join(os.path.expanduser("~"), ".gemini/antigravity-cli/antigravity-oauth-token")
 
 
-def _router_setting(env_name, section, key):
-    """A setting the Rust router reads: the environment first, else `section.key` in its config.json. Resolved
-    the way the router does it (config.rs `agy_api_setting`, `resolve_config_dir`): the value is trimmed, a blank
-    one falls through to the file, and `CCP_CONFIG_DIR` names the config dir, else XDG's (not on macOS, where
-    the router always uses ~/.config). None when neither names it."""
-    def blank(value):
-        return value.strip() if isinstance(value, str) and value.strip() else None
-    setting = blank(os.environ.get(env_name))
-    if setting:
-        return setting
+def enabled():
+    """The router's own switch (config.rs `agy_api_enabled`): off unless set, so a card never uses the login either."""
+    if "CCP_AGY_API_ENABLED" in os.environ:
+        return os.environ["CCP_AGY_API_ENABLED"].strip().lower() in ("1", "true", "yes", "on")
+    return _router_node("agyApi").get("enabled") is True
+
+
+def _router_node(section):
+    """One section of the Rust router's config.json, {} when absent. `CCP_CONFIG_DIR` names the config dir, else
+    XDG's (not on macOS, where the router always uses ~/.config)."""
     if os.environ.get("CCP_CONFIG_DIR"):
         config_dir = os.environ["CCP_CONFIG_DIR"]
     elif sys.platform == "darwin":
@@ -75,9 +75,17 @@ def _router_setting(env_name, section, key):
     try:
         with open(os.path.join(config_dir, "config.json")) as f:
             node = json.load(f).get(section)
-        return blank(node.get(key)) if isinstance(node, dict) else None
+        return node if isinstance(node, dict) else {}
     except (OSError, ValueError, AttributeError):
-        return None
+        return {}
+
+
+def _router_setting(env_name, section, key):
+    """A text setting the router reads: the environment first, else `section.key` in its config.json. As in config.rs
+    `agy_api_setting`, the value is trimmed and a blank one falls through. None when neither names it."""
+    def blank(value):
+        return value.strip() if isinstance(value, str) and value.strip() else None
+    return blank(os.environ.get(env_name)) or blank(_router_node(section).get(key))
 
 
 def api_token_path():
@@ -392,6 +400,8 @@ def agy_quota(now=None, login=None, call=rpc, login_doc=None, run=run, path=None
     `agy usage` reads and renews only the CLI's OWN session file, whatever file this card is for. So the CLI is
     run only when `path` is that file: a card for another session (`agy-api` can be pointed at one) goes straight
     to the RPCs with its own token, and never shows the CLI's account under another name."""
+    if not enabled():
+        return None
     uses_cli = login is not None  # a test's login stands for the CLI's own
     if login is not None:
         token, expired, email = login[0], login[1], (login_doc or {}).get("id_token_email")

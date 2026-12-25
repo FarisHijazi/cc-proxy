@@ -70,6 +70,7 @@ impl Fixture {
                 ("CCP_CONFIG_DIR", Some(&config)),
                 ("CCP_AGY_API_TOKEN_FILE", Some(&file)),
                 ("CCP_AGY_API_TOKEN_URL", Some(token_url)),
+                ("CCP_AGY_API_ENABLED", Some("1")),
                 ("CCP_AGY_API_CLIENT_ID", Some(TOY_CLIENT_ID)),
                 ("CCP_AGY_API_CLIENT_SECRET", Some(TOY_CLIENT_SECRET)),
             ],
@@ -411,12 +412,13 @@ fn settings_come_from_env_then_config_json_then_defaults() {
     let config = fixture.dir.path().to_string_lossy().into_owned();
     std::fs::write(
         fixture.dir.path().join("config.json"),
-        r#"{"agyApi": {"baseUrl": "http://from-file/", "tokenFile": "/from/file", "list": true, "systemAsUser": true, "clientId": "file-client-id", "clientSecret": "file-client-secret"}}"#,
+        r#"{"agyApi": {"enabled": true, "baseUrl": "http://from-file/", "tokenFile": "/from/file", "list": true, "systemAsUser": true, "clientId": "file-client-id", "clientSecret": "file-client-secret"}}"#,
     )
     .unwrap();
 
     let file_only = [
         ("CCP_CONFIG_DIR", Some(config.as_str())),
+        ("CCP_AGY_API_ENABLED", None),
         ("CCP_AGY_API_BASE_URL", None),
         ("CCP_AGY_API_TOKEN_FILE", None),
         ("CCP_AGY_API_USER_AGENT", None),
@@ -479,6 +481,7 @@ fn settings_come_from_env_then_config_json_then_defaults() {
     let empty = empty.path().to_string_lossy().into_owned();
     let defaults = [
         ("CCP_CONFIG_DIR", Some(empty.as_str())),
+        ("CCP_AGY_API_ENABLED", None),
         ("HOME", Some("/home/toy")),
         ("CCP_AGY_API_BASE_URL", None),
         ("CCP_AGY_API_TOKEN_FILE", None),
@@ -499,7 +502,7 @@ fn settings_come_from_env_then_config_json_then_defaults() {
     assert_eq!(client, (None, None), "no OAuth client is built in");
     assert!(matches!(
         with_env(&defaults, AgySessionManager::from_config),
-        Err(SessionError::NoClient)
+        Err(SessionError::Disabled)
     ));
     assert_eq!(base, "https://daily-cloudcode-pa.googleapis.com");
     assert_eq!(

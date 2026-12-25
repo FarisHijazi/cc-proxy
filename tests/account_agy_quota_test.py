@@ -26,6 +26,7 @@ def _nothing_real(monkeypatch):
     quota["reset_cli_gate"]()
     monkeypatch.setattr(quota["shutil"], "which", lambda name: None)
     monkeypatch.setenv("HOME", "/nonexistent-home-for-test")
+    monkeypatch.setenv("CCP_AGY_API_ENABLED", "1")
     for name in ("CCP_AGY_BINARY", "CCP_AGY_API_TOKEN_FILE", "CCP_CONFIG_DIR", "XDG_CONFIG_HOME"):
         monkeypatch.delenv(name, raising=False)
 
@@ -765,3 +766,18 @@ def test_settings_are_resolved_the_way_the_router_resolves_them(monkeypatch, tmp
     home_config.mkdir(parents=True)
     (home_config / "config.json").write_text(json.dumps({"agyApi": {"tokenFile": "/srv/mac-token"}}))
     assert quota["api_token_path"]() == "/srv/mac-token", "on macOS the router ignores XDG_CONFIG_HOME"
+
+
+def test_the_login_is_not_used_unless_the_router_s_switch_is_on(monkeypatch, tmp_path):
+    used = []
+    read = lambda: quota["agy_quota"](NOW, login=("tok", False), run=usage_run(used), call=plan_call(used))
+    monkeypatch.delenv("CCP_AGY_API_ENABLED")
+    monkeypatch.setenv("CCP_CONFIG_DIR", str(tmp_path))
+    assert read() is None
+    for value, on in ((False, False), ("true", False), (True, True)):
+        (tmp_path / "config.json").write_text(json.dumps({"agyApi": {"enabled": value}}))
+        assert quota["enabled"]() is on
+    (tmp_path / "config.json").write_text(json.dumps({"agyApi": {"enabled": False}}))
+    assert read() is None and used == []
+    monkeypatch.setenv("CCP_AGY_API_ENABLED", "1")
+    assert quota["enabled"]()
