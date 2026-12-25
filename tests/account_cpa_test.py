@@ -42,6 +42,19 @@ def test_tool_gained_mid_session_does_not_kill_the_conversation(forward, model, 
 
 
 @pytest.mark.parametrize("model", ["glm-5.4", "deepseek-v4.1-flash-1214", "gpt-6.1-sol"])
+def test_tool_lost_mid_session_does_not_kill_the_conversation(forward, model):
+    """Reopening a chat under another account drops tools; Claude Code records each as a tool_removal."""
+    def change(kind, name):
+        return {"role": "system", "content": [{"type": kind, "tool": {"type": "tool_reference", "name": name}}]}
+    tools = [{"name": name, "input_schema": {"type": "object"}} for name in ("Read", "Yield", "Back")]
+    flow = forward(model, [change("tool_removal", "Yield"), change("tool_removal", "Back"), change("tool_addition", "Back")], tools)
+    assert flow.response is None, flow.response and flow.response.content
+    sent = json.loads(flow.request.content)
+    assert [t["name"] for t in sent["tools"]] == ["Read", "Back"]
+    assert "tool_removal" not in json.dumps(sent["messages"])
+
+
+@pytest.mark.parametrize("model", ["glm-5.4", "deepseek-v4.1-flash-1214", "gpt-6.1-sol"])
 def test_provider_run_tool_stays_in_the_history_as_text(forward, model):
     """GLM answers with mcp_tool_use / mcp_tool_result for the web reader Z.ai runs; Claude Code sends them back."""
     flow = forward(model, [{"role": "assistant", "content": [

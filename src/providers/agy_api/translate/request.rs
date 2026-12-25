@@ -14,8 +14,8 @@ use super::{SignedPart, carried};
 use crate::anthropic::schema::MessagesRequest;
 use crate::provider::{ProviderError, ProviderErrorKind};
 use crate::providers::translate_shared::{
-    ContentBlock, ImageInput, InputSupport, ProxyReasoning, document_to_text, flatten_system_text,
-    is_anthropic_advisor_tool, normalize_content, tool_reference_text,
+    ContentBlock, ImageInput, InputSupport, ProxyReasoning, apply_tool_changes, document_to_text,
+    flatten_system_text, is_anthropic_advisor_tool, normalize_content, tool_reference_text,
 };
 
 /// Google's documented signature for a `functionCall` the model never issued, such
@@ -48,6 +48,7 @@ pub fn translate_request(
     session_id: &str,
     system_as_user: bool,
 ) -> Result<Value, ProviderError> {
+    let body = &*apply_tool_changes(body);
     SUPPORT
         .ensure(body)
         .map_err(|error| invalid(error.to_string()))?;

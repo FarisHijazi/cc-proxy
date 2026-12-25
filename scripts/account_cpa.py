@@ -81,6 +81,7 @@ def _load_tool(body, tool):
         body["tools"] = [{k: v for k, v in t.items() if k != "defer_loading"} if t.get("name") == name else t for t in tools]
     elif isinstance(spec.get("input_schema"), dict) and name:
         body["tools"] = [*tools, {k: spec[k] for k in ("name", "description", "input_schema") if k in spec}]
+    return name
 
 
 def _server_tool_text(block):
@@ -101,7 +102,7 @@ def _undated(model, models):
 
 def _history(body, native, codex=False):
     # Never send a prior provider's private reasoning to a translator as ordinary text.
-    kept = []
+    kept, removed = [], set()
     for turn in body["messages"]:
         blocks = turn.get("content")
         if isinstance(blocks, list):
@@ -116,7 +117,10 @@ def _history(body, native, codex=False):
                     if kind == "redacted_thinking":
                         continue
                     if turn.get("role") == "system" and kind == "tool_addition" and not (codex and _tool_definition(turn, block)):
-                        _load_tool(body, block.get("tool") or {})
+                        removed.discard(_load_tool(body, block.get("tool") or {}))
+                        continue
+                    if turn.get("role") == "system" and kind == "tool_removal":
+                        removed.add((block.get("tool") or {}).get("name"))
                         continue
                     if turn.get("role") == "assistant" and kind in ("mcp_tool_use", "mcp_tool_result"):
                         public.append(_server_tool_text(block))
@@ -140,6 +144,8 @@ def _history(body, native, codex=False):
             turn["content"] = public
         kept.append(turn)
     body["messages"] = kept
+    if removed:
+        body["tools"] = [t for t in body.get("tools") or [] if t.get("name") not in removed]
 
 
 def _openai(body):
