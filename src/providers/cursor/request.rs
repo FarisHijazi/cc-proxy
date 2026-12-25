@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 use super::proto::{bytes_field, string_field, structure, value, varint_field};
 use crate::anthropic::schema::MessagesRequest;
 use crate::providers::translate_shared::{
-    ContentBlock, ImageInput, InputSupport, flatten_system_text, is_anthropic_advisor_tool,
-    normalize_content, public_history_text, tool_reference_text,
+    ContentBlock, ImageInput, InputSupport, apply_tool_changes, flatten_system_text,
+    is_anthropic_advisor_tool, normalize_content, public_history_text, tool_reference_text,
 };
 
 /// Cursor takes base64 images; it cannot fetch a URL. Tool-result images ride in the
@@ -83,6 +83,7 @@ pub struct InferenceRequest {
 }
 
 pub fn translate_request(req: &MessagesRequest) -> anyhow::Result<InferenceRequest> {
+    let req = &*apply_tool_changes(req);
     INPUT_SUPPORT.ensure(req)?;
     let mut messages = Vec::new();
     if let Some(system) = flatten_system_text(req.extra.get("system")) {

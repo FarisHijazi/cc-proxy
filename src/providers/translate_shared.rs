@@ -1,6 +1,9 @@
+use std::borrow::Cow;
+use std::collections::HashSet;
+
 use serde_json::Value;
 
-use crate::anthropic::schema::MessagesRequest;
+use crate::anthropic::schema::{Message, MessagesRequest};
 
 /// A `thinking` signature this proxy minted for a non-Anthropic backend. Anthropic
 /// never issues these prefixes, so they mark reasoning that only its own backend
@@ -90,6 +93,64 @@ pub struct InputSupport {
     pub images: ImageInput,
     pub tool_result_images: ImageInput,
     pub tool_result_documents_as_text: bool,
+}
+
+/// Claude Code records tools gained or lost mid-session as `tool_addition` and
+/// `tool_removal` system blocks. Backends that only read the top-level list get
+/// the list as it stands at the end of the history, and no such blocks.
+pub fn apply_tool_changes(req: &MessagesRequest) -> Cow<'_, MessagesRequest> {
+    let is_change = |block: &Value| matches!(block_kind(block), "tool_addition" | "tool_removal");
+    let has_change = |message: &Message| {
+        message.role == "system"
+            && message
+                .content
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(is_change))
+    };
+    if !req.messages.iter().any(has_change) {
+        return Cow::Borrowed(req);
+    }
+    let mut req = req.clone();
+    let mut tools = match req.extra.remove("tools") {
+        Some(Value::Array(tools)) => tools,
+        _ => Vec::new(),
+    };
+    let mut removed = HashSet::new();
+    req.messages.retain_mut(|message| {
+        if !has_change(message) {
+            return true;
+        }
+        let blocks = message.content.as_array_mut().expect("checked above");
+        for block in blocks.iter().filter(|block| is_change(block)) {
+            let tool = &block["tool"];
+            let spec = &tool["definition"];
+            let Some(name) = tool["name"].as_str().or(spec["name"].as_str()) else {
+                continue;
+            };
+            if block_kind(block) == "tool_removal" {
+                removed.insert(name.to_string());
+                continue;
+            }
+            removed.remove(name);
+            let known = tools.iter_mut().find(|known| known["name"] == name);
+            match (known, spec.is_object()) {
+                (Some(known), true) => *known = spec.clone(),
+                (None, true) => tools.push(spec.clone()),
+                _ => {}
+            }
+        }
+        blocks.retain(|block| !is_change(block));
+        !blocks.is_empty()
+    });
+    tools.retain(|tool| {
+        !tool["name"]
+            .as_str()
+            .is_some_and(|name| removed.contains(name))
+    });
+    if !tools.is_empty() {
+        req.extra.insert("tools".into(), Value::Array(tools));
+    }
+    Cow::Owned(req)
 }
 
 impl InputSupport {
@@ -727,6 +788,45 @@ mod tests {
         assert!(!is_anthropic_advisor_tool(
             &json!({"name": "advisor", "input_schema": {}})
         ));
+    }
+
+    #[test]
+    fn tools_gained_and_lost_mid_session_become_the_final_tool_list() {
+        let tool = |name: &str| json!({"name": name, "input_schema": {"type": "object"}});
+        let gained = |tool: Value| json!({"role": "system", "content": [{"type": "tool_addition", "tool": tool}]});
+        let lost = |name: &str| {
+            json!({"role": "system", "content": [
+            {"type": "text", "text": "note"},
+            {"type": "tool_removal", "tool": {"type": "tool_reference", "name": name}}]})
+        };
+        let define = |name: &str| json!({"type": "tool_definition", "definition": tool(name)});
+        let mut req = request(json!([
+            {"role": "user", "content": "q"},
+            gained(define("New")), gained(define("Brief")), lost("Brief"), lost("Old"), lost("Back"),
+            gained(json!({"type": "tool_reference", "name": "Back"})),
+        ]));
+        req.extra.insert(
+            "tools".into(),
+            json!([tool("Read"), tool("Old"), tool("Back")]),
+        );
+        let applied = apply_tool_changes(&req);
+        let names: Vec<_> = applied.extra["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["Read", "Back", "New"]);
+        // Emptied turns go; the text beside a removal stays.
+        assert_eq!(applied.messages.len(), 4);
+        assert_eq!(
+            applied.messages[1].content,
+            json!([{"type": "text", "text": "note"}])
+        );
+        TEXT_ONLY.ensure(&applied).unwrap();
+
+        let plain = request(json!([{"role": "user", "content": "q"}]));
+        assert!(matches!(apply_tool_changes(&plain), Cow::Borrowed(_)));
     }
 
     #[test]
