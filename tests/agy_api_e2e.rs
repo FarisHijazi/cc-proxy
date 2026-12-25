@@ -87,6 +87,7 @@ impl World {
             ),
             ("CCP_AGY_API_BASE_URL", format!("http://{address}")),
             ("CCP_AGY_API_TOKEN_URL", format!("http://{address}/token")),
+            ("CCP_AGY_API_ENABLED", "1".into()),
             ("CCP_AGY_API_CLIENT_ID", "toy-client-id".into()),
             ("CCP_AGY_API_CLIENT_SECRET", "toy-client-secret".into()),
             ("CCP_SHOW_ALL_MODELS", "1".into()),
@@ -536,6 +537,34 @@ async fn count_tokens_validates_like_a_real_call() {
         world.calls("").is_empty(),
         "count_tokens never calls upstream"
     );
+}
+
+/// Switched off, the login is never used: not for a chat, not to list models.
+#[tokio::test]
+async fn nothing_reaches_google_while_the_backend_is_switched_off() {
+    let world = World::new().await;
+    world.session("toy-access-off", "toy-refresh-off", true);
+    let _list_switch = UnsetOnDrop("CCP_AGY_API_LIST");
+    unsafe { std::env::set_var("CCP_AGY_API_LIST", "1") };
+    unsafe { std::env::remove_var("CCP_AGY_API_ENABLED") };
+    let app = app(Arc::new(Registry::with_default_alias()));
+    let models = http::Request::get("/v1/models")
+        .body(Body::empty())
+        .unwrap();
+    app.clone().oneshot(models).await.unwrap();
+    let chat = json!({"model": "agy-api:toy-default", "max_tokens": 8,
+        "messages": [{"role": "user", "content": "hi"}]});
+    let chat = http::Request::post("/v1/messages")
+        .header("content-type", "application/json")
+        .body(Body::from(chat.to_string()))
+        .unwrap();
+    let reply = app.oneshot(chat).await.unwrap();
+    assert!(!reply.status().is_success());
+    let text = collect(reply.into_body()).await;
+    assert!(text.contains("switched off"), "{text}");
+    for call in ["fetchAvailableModels", "GenerateContent", "token"] {
+        assert!(world.calls(call).is_empty(), "{call} was called");
+    }
 }
 
 /// Off by default: Cloud Code refuses Claude Code's own system prompt in

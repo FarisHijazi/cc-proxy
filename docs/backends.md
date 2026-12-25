@@ -334,6 +334,9 @@ any of the three.
    lines, and OpenCode's first line. Served: paraphrases of them, the same sentences in a
    user message, and Codex or Gemini identities. So Claude Code itself gets 429 on every
    `agy-api` request and a chain walks on, unless the switch below is on.
+   - **`CCP_AGY_API_ENABLED`** (or `agyApi.enabled`), default off: Google's terms bar using the Antigravity
+     login outside its own app, and it restricted the account on 2026-12-25. While off, the router, the dashboard's
+     quota card and the stock CPA rows all leave the login alone. Do not switch it on with another account.
    - **`CCP_AGY_API_SYSTEM_AS_USER`** (or `agyApi.systemAsUser`), default off: the client's
    system text goes out verbatim as the first part of the first user turn, and no
    `systemInstruction` is sent; if the history opens with a model turn, a user turn holding

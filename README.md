@@ -879,6 +879,7 @@ Added by this fork:
 | `CCP_AGY_API_TOKEN_URL` | Token endpoint used to refresh that login. Default `https://oauth2.googleapis.com/token`. |
 | `CCP_AGY_API_CLIENT_ID`, `CCP_AGY_API_CLIENT_SECRET` | The OAuth client `agy-api` refreshes the session with. Nothing is built in: take both values from your own Antigravity install. Until both are set, `agy-api` is unavailable. |
 | `CCP_AGY_API_USER_AGENT` | `User-Agent` sent to Cloud Code. It must contain `antigravity`. |
+| `CCP_AGY_API_ENABLED` | `1` allows any use of the Antigravity login (or `agyApi.enabled` in `config.json`). Off by default: Google's terms bar using that login outside its own app, and it restricted an account over this on 2026-12-25. |
 | `CCP_AGY_API_LIST` | `1` lists the `agy-api` models. Off by default: Cloud Code refuses Claude Code's own system prompt unless `CCP_AGY_API_SYSTEM_AS_USER` is on. The ids still route when asked for by name. |
 | `CCP_AGY_API_SYSTEM_AS_USER` | `1` sends the client's system prompt as the first part of the first user turn instead of `systemInstruction`, where Cloud Code refuses Claude Code's prompt with a 429. Off by default. It applies to every client of this backend; turning it on is your call against Antigravity's terms. |
 | `CCP_CURSOR_MESSAGES_BASE_URL` | Optional loopback Anthropic Messages broker for exact `cursor:<catalog-id>` models. Unset keeps the legacy Cursor path. |

@@ -11,7 +11,8 @@ This file is loaded every session: keep it to rules and the index. Details go in
 - **No paid API keys.** Backends use existing logins. The authorized exceptions are listed in `docs/backends.md`.
 - **Never spawn a vendor CLI per request**; call the vendor's API with the CLI's stored login. Only `agy` is exempt.
   Never route, list or chain a Cursor model to `cursor-cli`.
-- **Gemini goes to agy (`agy-api:`), never to `cursor:gemini-*`**: Cursor's plan has no Gemini usage, so it only returns 429.
+- **agy (`agy-api:`) is switched off** (`agyApi.enabled`, default false): Google restricted the account on 2026-12-25 for using its
+  login here. Never switch it on or move it to another account without the owner. Gemini never goes to `cursor:gemini-*` (429).
 - **Nothing in a mitmproxy hook may touch the disk, a subprocess or the network**: one event loop serves everyone.
 - The Anthropic passthrough stays byte-exact. Never turn private reasoning into visible text; reject unsupported
   content explicitly.

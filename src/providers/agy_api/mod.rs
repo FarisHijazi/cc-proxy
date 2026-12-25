@@ -268,6 +268,9 @@ fn error_response(error: &ProviderError) -> Response {
 #[async_trait]
 impl Provider for AgyApiProvider {
     fn availability(&self) -> Availability {
+        if !crate::config::agy_api_enabled() {
+            return Availability::unavailable(SessionError::Disabled.to_string());
+        }
         if !crate::config::agy_api_listed() {
             return Availability::unavailable(
                 "agy-api is not listed because Cloud Code refuses Claude Code's own system \

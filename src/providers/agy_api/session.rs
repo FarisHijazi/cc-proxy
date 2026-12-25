@@ -57,6 +57,10 @@ pub struct AgySession {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SessionError {
     #[error(
+        "Antigravity is switched off; set CCP_AGY_API_ENABLED=1 (or agyApi.enabled in config.json) to use it"
+    )]
+    Disabled,
+    #[error(
         "the Antigravity OAuth client is not configured; set CCP_AGY_API_CLIENT_ID and \
          CCP_AGY_API_CLIENT_SECRET (or agyApi.clientId and agyApi.clientSecret in config.json) \
          to the values from your own Antigravity install"
@@ -77,7 +81,7 @@ pub enum SessionError {
 impl SessionError {
     /// Only a sign-in fixes a terminal error; every other one may pass on retry.
     pub fn is_terminal(&self) -> bool {
-        matches!(self, SessionError::SignedOut(_))
+        matches!(self, SessionError::SignedOut(_) | SessionError::Disabled)
     }
 }
 
@@ -121,6 +125,9 @@ pub struct AgySessionManager {
 
 impl AgySessionManager {
     pub fn from_config() -> Result<Self, SessionError> {
+        if !crate::config::agy_api_enabled() {
+            return Err(SessionError::Disabled);
+        }
         let (Some(client_id), Some(client_secret)) = (
             crate::config::agy_api_client_id(),
             crate::config::agy_api_client_secret(),
